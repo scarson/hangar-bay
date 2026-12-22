@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { hashKey } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { Button } from '../../../components/Button'
@@ -17,7 +18,7 @@ import {
 import { SaveSearchControl } from '../../saved-searches/components/SaveSearchControl'
 import { useContracts } from '../hooks/useContracts'
 import { ContractTable, ContractTableSkeleton } from './ContractTable'
-import { FilterRail } from './FilterRail'
+import { FilterRail, SEARCH_FIELD_ID } from './FilterRail'
 import { Pagination } from './Pagination'
 import { SegmentTabs, listTitle } from './SegmentTabs'
 
@@ -125,7 +126,19 @@ const sameRequest = (a: ContractSearch, b: ContractSearch) =>
 
 export function ContractsPage({ search, from }: { search: ContractSearch; from: '/contracts/' }) {
   const navigate = useNavigate({ from })
-  const { data, isPending, isError, isFetching, isPlaceholderData, refetch } = useContracts(search)
+  const {
+    data: fetched,
+    isPending,
+    isError,
+    isFetching,
+    isPlaceholderData,
+    refetch,
+    searchError,
+    isSearchBlocked,
+  } = useContracts(search)
+  // While the search text cannot be requested, whatever was fetched before it
+  // answers a different search, and no request is on its way to replace it.
+  const data = isSearchBlocked ? undefined : fetched
   const [filtersOpen, setFiltersOpen] = useState(false)
   const title = listTitle(search)
   useDocumentTitle(title)
@@ -156,6 +169,12 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
         sort_direction: prev.sort_direction,
       }),
     })
+
+  // Opened synchronously: the field cannot take focus while its rail is hidden.
+  const editSearch = () => {
+    flushSync(() => setFiltersOpen(true))
+    document.getElementById(SEARCH_FIELD_ID)?.focus()
+  }
 
   const handleSort = (field: SortField) =>
     update({
@@ -286,7 +305,17 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
           </p>
         ) : null}
 
-        {isPending ? (
+        {searchError !== undefined ? (
+          <div
+            role="alert"
+            className="flex flex-col items-start gap-3 rounded-md border border-danger/40 bg-danger-wash px-4 py-4"
+          >
+            <p className="text-sm text-ink">
+              {searchError} Shorten the search text to load contracts.
+            </p>
+            <Button onClick={editSearch}>Edit search</Button>
+          </div>
+        ) : isSearchBlocked || isPending ? (
           <ContractTableSkeleton />
         ) : isError ? (
           <div
@@ -298,7 +327,7 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
             </p>
             <Button onClick={() => refetch()}>Retry</Button>
           </div>
-        ) : pageOutOfRange ? (
+        ) : data === undefined || pageOutOfRange ? (
           // Transient: the effect above is navigating to the last valid page.
           <ContractTableSkeleton />
         ) : (

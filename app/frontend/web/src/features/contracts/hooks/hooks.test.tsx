@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { renderHook, waitFor } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { jsonResponse } from '../../../test/http'
@@ -636,6 +636,89 @@ describe('sameSearch compares every element, not just the first', () => {
 
       await vi.advanceTimersByTimeAsync(400)
       await waitFor(() => expect(observed()).toEqual(after))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('over-long search text', () => {
+  const TOO_LONG = 'a'.repeat(101)
+  const listCalls = (calls: string[]) => calls.filter((url) => listCall([url]))
+
+  function mount(raw: Record<string, unknown>) {
+    const calls = stubFetch((url) =>
+      /\/contracts\/taxonomy$/.test(url)
+        ? jsonResponse({ categories: [], groups: [], coverage: 'complete' })
+        : jsonResponse(PAGE),
+    )
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const hook = renderHook(
+      ({ raw }: { raw: Record<string, unknown> }) => useContracts(parseContractSearch(raw)),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+        ),
+        initialProps: { raw },
+      },
+    )
+    const readinessKnown = () =>
+      waitFor(() => expect(queryClient.getQueryState(['contracts', 'taxonomy'])?.status).toBe('success'))
+    return { calls, readinessKnown, ...hook }
+  }
+
+  it('never reaches the network from a cold load, a filter change, or a manual refetch', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const { calls, readinessKnown, result, rerender } = mount({ search: TOO_LONG })
+      await readinessKnown()
+      expect(result.current.searchError).toBe('Search must be 100 characters or fewer.')
+      expect(result.current.isSearchBlocked).toBe(true)
+
+      rerender({ raw: { search: TOO_LONG, min_price: 5 } })
+      await act(() => vi.advanceTimersByTimeAsync(400))
+      // Never attempted, as opposed to attempted and refused: text that is still
+      // being corrected must not leave a failed request behind.
+      expect(result.current).toMatchObject({ status: 'pending', fetchStatus: 'idle' })
+
+      // refetch() ignores `enabled`, so it exercises the query function's own guard.
+      const refetched = await act(() => result.current.refetch())
+      expect(refetched.error).toEqual(new Error('Search must be 100 characters or fewer.'))
+      expect(listCalls(calls)).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('blocks from the moment the live text is invalid until the corrected text settles', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const { calls, result, rerender } = mount({ search: 'rifter' })
+      await waitFor(() => expect(result.current.data?.total).toBe(1))
+      expect(result.current).toMatchObject({ searchError: undefined, isSearchBlocked: false })
+      const beforePaste = listCalls(calls).length
+
+      // Live text invalid, effective text still the valid one.
+      rerender({ raw: { search: TOO_LONG } })
+      expect(result.current).toMatchObject({
+        searchError: 'Search must be 100 characters or fewer.',
+        isSearchBlocked: true,
+      })
+      await act(() => result.current.refetch())
+      expect(listCalls(calls)).toHaveLength(beforePaste)
+      await act(() => vi.advanceTimersByTimeAsync(400))
+
+      // Live text valid, effective text still the invalid one.
+      rerender({ raw: { search: 'a'.repeat(100) } })
+      expect(result.current).toMatchObject({ searchError: undefined, isSearchBlocked: true })
+      await act(() => result.current.refetch())
+      await act(() => vi.advanceTimersByTimeAsync(100))
+      expect(listCalls(calls)).toHaveLength(beforePaste)
+
+      await act(() => vi.advanceTimersByTimeAsync(300))
+      await waitFor(() => expect(listCalls(calls)).toHaveLength(beforePaste + 1))
+      expect(result.current).toMatchObject({ searchError: undefined, isSearchBlocked: false })
+      expect(new URL(listCalls(calls).at(-1)!).searchParams.get('search')).toBe('a'.repeat(100))
     } finally {
       vi.useRealTimers()
     }

@@ -568,6 +568,115 @@ describe('page correction belongs to the response it was computed from', () => {
   })
 })
 
+describe('over-long search text', () => {
+  const TOO_LONG = 'a'.repeat(101)
+  const GUIDANCE = 'Search must be 100 characters or fewer. Shorten the search text to load contracts.'
+  const listCalls = (calls: string[]) =>
+    calls.filter((url) => new URL(url).pathname === '/api/v1/contracts/')
+  const searchField = () => screen.getByRole('searchbox', { name: 'Search' })
+
+  it('explains a shared over-long URL instead of loading, failing, or rewriting it', async () => {
+    const calls = stubFetch(withTaxonomy(anonymousMe(() => jsonResponse(listPage([ROW])))))
+
+    const { router, queryClient } = renderApp(`/contracts?search=${TOO_LONG}&min_price=5&page=9`)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(GUIDANCE)
+    // The list only ever waits for readiness, so once that is known a request
+    // that was going to be sent has been.
+    await waitFor(() =>
+      expect(queryClient.getQueryState(['contracts', 'taxonomy'])?.status).toBe('success'),
+    )
+    await act(async () => {})
+    expect(listCalls(calls)).toEqual([])
+    expect(screen.queryByRole('status', { name: 'Loading contracts' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+    expect(router.state.location.search).toMatchObject({ search: TOO_LONG, min_price: 5, page: 9 })
+    expect(searchField()).toHaveValue(TOO_LONG)
+  })
+
+  it('leads from the message to the field, opening the collapsed filters', async () => {
+    // Below lg the rail holding the field is hidden behind the Filters button,
+    // so the message has to be readable without it and has to lead back to it.
+    stubFetch(withTaxonomy(anonymousMe(() => jsonResponse(listPage([ROW])))))
+    renderApp(`/contracts?search=${TOO_LONG}`)
+    const message = await screen.findByRole('alert')
+    const disclosure = screen.getByRole('button', { name: /^Filters/ })
+    expect(disclosure).toHaveAttribute('aria-expanded', 'false')
+    expect(document.getElementById('filter-rail')).not.toContainElement(message)
+
+    await userEvent.click(within(message).getByRole('button', { name: 'Edit search' }))
+
+    expect(disclosure).toHaveAttribute('aria-expanded', 'true')
+    expect(searchField()).toHaveFocus()
+  })
+
+  it('takes stale results down on an over-long paste and loads the corrected text', async () => {
+    const calls = stubFetch(
+      withTaxonomy(
+        anonymousMe((url) => {
+          const search = new URL(url).searchParams.get('search')!
+          return jsonResponse(
+            listPage([{ ...ROW, primary_label: `Matches ${search}` }], { total: 200 }),
+          )
+        }),
+      ),
+    )
+    const { router } = renderApp('/contracts?search=rifter&min_price=5')
+    await screen.findByText('Matches rifter')
+    const beforePaste = listCalls(calls).length
+    const expectNoResults = () => {
+      expect(screen.queryByText('Matches rifter')).not.toBeInTheDocument()
+      expect(screen.queryByText('200 matching')).not.toBeInTheDocument()
+      expect(screen.queryByText(/Data as of/)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /^Auction/ })).not.toBeInTheDocument()
+      expect(screen.queryByRole('navigation', { name: 'Pagination' })).not.toBeInTheDocument()
+      expect(screen.queryByText(/match your filters/)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+      expect(listCalls(calls)).toHaveLength(beforePaste)
+    }
+
+    vi.useFakeTimers()
+    try {
+      const settle = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+      expect(screen.getByRole('button', { name: /^Auction/ })).toBeInTheDocument()
+
+      fireEvent.change(searchField(), { target: { value: TOO_LONG } })
+      await settle(0)
+      expect(screen.getByRole('alert')).toHaveTextContent(GUIDANCE)
+      expectNoResults()
+      await settle(400)
+      expect(screen.getByRole('alert')).toHaveTextContent(GUIDANCE)
+      expectNoResults()
+
+      // A filter changed meanwhile is kept for the corrected request, not sent.
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Ships only' }))
+      await settle(400)
+      expect(router.state.location.search).toMatchObject({ search: TOO_LONG, ships_only: false })
+      expectNoResults()
+
+      // Corrected, but the over-long text is still the one the query holds.
+      fireEvent.change(searchField(), { target: { value: 'a'.repeat(100) } })
+      await settle(100)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.getByRole('status', { name: 'Loading contracts' })).toBeInTheDocument()
+      expectNoResults()
+
+      // The debounce fires and sends the request; the second step delivers it.
+      await settle(300)
+      await settle(50)
+      expect(screen.getByText(`Matches ${'a'.repeat(100)}`)).toBeInTheDocument()
+      expect(screen.getByText('200 matching')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(listCalls(calls)).toHaveLength(beforePaste + 1)
+    const sent = new URL(listCalls(calls).at(-1)!).searchParams
+    expect(sent.get('search')).toBe('a'.repeat(100))
+    expect(sent.get('min_price')).toBe('5')
+    expect(sent.has('is_ship_contract')).toBe(false)
+  })
+})
+
 describe('ContractDetailPage', () => {
   it('renders a contract with its items', async () => {
     stubFetch(anonymousMe(() => jsonResponse(CONTRACT)))

@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen, waitFor, waitForElementToBeRemoved } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { jsonResponse } from '../../../test/http'
+import { emptyContractPage, jsonResponse, taxonomyResponse } from '../../../test/http'
 import { renderApp } from '../../../test/renderApp'
 import { summarizeSearch } from './SavedSearchesPage'
 
@@ -83,6 +83,40 @@ describe('SavedSearchesPage', () => {
     await userEvent.click(screen.getByRole('button', { name: /apply/i }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/contracts'))
     expect(router.state.location.searchStr).toContain('sort_by=price')
+  })
+
+  it('applies a stored over-long search with its other criteria, explained and correctable', async () => {
+    const tooLong = 'a'.repeat(101)
+    const stored = {
+      ...SAVED[0],
+      search_parameters: { ...SAVED[0].search_parameters, search: tooLong, region_ids: [10000002] },
+    }
+    const calls = stubFetch((url) => {
+      if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (/\/me\/notifications\//.test(url)) return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
+      if (/\/me\/saved-searches\//.test(url)) return jsonResponse([stored])
+      if (/\/contracts\/taxonomy$/.test(url)) return jsonResponse(taxonomyResponse())
+      return jsonResponse(emptyContractPage())
+    })
+    const listCalls = () => calls.filter((c) => /\/api\/v1\/contracts\/\?/.test(c.url))
+    const { router, queryClient } = renderApp('/saved-searches')
+    await screen.findByText('Cheap frigates')
+    await userEvent.click(screen.getByRole('button', { name: /apply/i }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Search must be 100 characters or fewer.')
+    expect(router.state.location.pathname).toBe('/contracts')
+    expect(router.state.location.search).toMatchObject({ search: tooLong, max_price: 5000000, region_ids: [10000002], sort_by: 'price' })
+    await waitFor(() => expect(queryClient.getQueryState(['contracts', 'taxonomy'])?.status).toBe('success'))
+    await act(async () => {})
+    expect(listCalls()).toEqual([])
+
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search' }), { target: { value: 'rifter' } })
+    await waitFor(() => expect(listCalls()).toHaveLength(1))
+    const sent = new URL(listCalls()[0].url).searchParams
+    expect(sent.get('search')).toBe('rifter')
+    expect(sent.get('max_price')).toBe('5000000')
+    expect(sent.getAll('region_ids')).toEqual(['10000002'])
+    expect(sent.get('sort_by')).toBe('price')
   })
 
   it('renames a saved search (PUT with the new name)', async () => {

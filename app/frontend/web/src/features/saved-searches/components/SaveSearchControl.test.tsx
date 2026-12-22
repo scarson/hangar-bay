@@ -1,17 +1,19 @@
 // ABOUTME: SaveSearchControl integration over the real /contracts route — hidden when anonymous; posts search-minus-page; 409 inline.
 // ABOUTME: Asserts the POSTed wire payload (TEST-5), incl. the sub-MIN_SEARCH_LENGTH search-drop that mirrors toApiQuery.
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { anonymousMe, emptyContractPage, jsonResponse } from '../../../test/http'
 import { renderApp } from '../../../test/renderApp'
+import { parseContractSearch } from '../../contracts/filters'
+import { toSavedSearchParameters } from './SaveSearchControl'
 
 interface Call { url: string; method?: string; body?: string }
 
 const AUTHED = { character_id: 91000001, character_name: 'Sesta Hound' }
 const EMPTY_PAGE = emptyContractPage()
 
-function stubFetch(handler: (url: string, call: Call) => Response): Call[] {
+function stubFetch(handler: (url: string, call: Call) => Response | Promise<Response>): Call[] {
   const calls: Call[] = []
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input as Request
@@ -133,5 +135,153 @@ describe('SaveSearchControl', () => {
     await userEvent.type(screen.getByLabelText(/search name/i), 'Dupe')
     await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
     expect(await screen.findByText(/name already exists/i)).toBeInTheDocument()
+  })
+
+  // The failure a save reports decides what the user does next, so each asserts
+  // its guidance and that the typed name survives to be corrected or resent.
+  const LIMIT_DETAIL = 'Saved search limit reached (maximum 50).'
+  const INVALID = 'The search name or criteria are invalid. Use a name of 100 characters or fewer, review the criteria, and save again.'
+  const RETRY = 'Could not save the search. Try again.'
+  const validationDetail = (...loc: string[]) => ({
+    detail: [{ type: 'string_too_long', loc: ['body', ...loc], msg: 'String should have at most 100 characters', input: 'SUBMITTED-INPUT' }],
+  })
+  it.each([
+    { label: 'the count limit', name: 'Mine', answer: () => jsonResponse({ detail: LIMIT_DETAIL }, 400), message: `${LIMIT_DETAIL} Remove a saved search before saving another.` },
+    { label: 'an over-long name', name: 'n'.repeat(101), answer: () => jsonResponse(validationDetail('name'), 422), message: INVALID },
+    { label: 'criteria the server rejects', name: 'Mine', answer: () => jsonResponse(validationDetail('search_parameters', 'search'), 422), message: INVALID },
+    { label: 'a 422 with an unreadable body', name: 'Mine', answer: () => new Response('<html>', { status: 422 }), message: INVALID },
+    { label: 'a 400 with an unreadable body', name: 'Mine', answer: () => new Response('<html>', { status: 400 }), message: RETRY },
+    { label: 'a server failure', name: 'Mine', answer: () => jsonResponse({ detail: 'Internal Server Error' }, 500), message: RETRY },
+    { label: 'a network failure', name: 'Mine', answer: () => { throw new TypeError('Failed to fetch') }, message: RETRY },
+  ])('explains $label and keeps the name', async ({ name, answer, message }) => {
+    stubFetch((url) => {
+      if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (/\/me\/saved-searches\//.test(url)) return answer()
+      return jsonResponse(EMPTY_PAGE)
+    })
+    renderApp('/contracts')
+    await userEvent.click(await screen.findByRole('button', { name: /save search/i }))
+    fireEvent.change(screen.getByLabelText(/search name/i), { target: { value: name } })
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    expect((await screen.findByRole('alert')).textContent).toBe(message)
+    expect(screen.getByLabelText(/search name/i)).toHaveValue(name)
+  })
+
+  it('drops the previous failure on a fresh attempt and on cancel', async () => {
+    let answer: () => Response | Promise<Response> = () => jsonResponse({ detail: LIMIT_DETAIL }, 400)
+    stubFetch((url) => {
+      if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (/\/me\/saved-searches\//.test(url)) return answer()
+      return jsonResponse(EMPTY_PAGE)
+    })
+    renderApp('/contracts')
+    await userEvent.click(await screen.findByRole('button', { name: /save search/i }))
+    await userEvent.type(screen.getByLabelText(/search name/i), 'Mine')
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await screen.findByRole('alert')
+
+    let fail: (() => void) | undefined
+    answer = () => new Promise<Response>((resolve) => { fail = () => resolve(jsonResponse({ detail: 'duplicate' }, 409)) })
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(fail).toBeDefined())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    fail!()
+    expect(await screen.findByRole('alert')).toHaveTextContent('A saved search with that name already exists.')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await userEvent.click(screen.getByRole('button', { name: /save search/i }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+})
+
+describe('SaveSearchControl criteria limits', () => {
+  const CEILING = 1_000_000_000_000_000
+  const TOO_LONG = 'a'.repeat(101)
+  const isSave = (call: Call) => /\/me\/saved-searches\//.test(call.url) && call.method === 'POST'
+
+  function stubSavable() {
+    return stubFetch((url) => {
+      if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (/\/me\/saved-searches\//.test(url)) return jsonResponse({ id: 1, name: 'Mine', search_parameters: {}, created_at: 'x', updated_at: 'x' }, 201)
+      return jsonResponse(EMPTY_PAGE)
+    })
+  }
+
+  it.each([
+    {
+      label: 'a minimum price above the saved ceiling',
+      query: `min_price=${CEILING + 1}&region_ids=10000002`,
+      message: 'Minimum price must be between 0 and 1,000,000,000,000,000 ISK to save this search.',
+      field: 'Minimum price',
+      corrected: String(CEILING),
+      saved: { min_price: CEILING, region_ids: [10000002] },
+    },
+    {
+      label: 'a maximum price above the saved ceiling',
+      query: `max_price=${CEILING + 1}&region_ids=10000002`,
+      message: 'Maximum price must be between 0 and 1,000,000,000,000,000 ISK to save this search.',
+      field: 'Maximum price',
+      corrected: String(CEILING),
+      saved: { max_price: CEILING, region_ids: [10000002] },
+    },
+    {
+      label: 'over-long search text',
+      query: `search=${TOO_LONG}&region_ids=10000002`,
+      message: 'Search must be 100 characters or fewer to save this search.',
+      field: 'Search',
+      corrected: 'a'.repeat(100),
+      saved: { search: 'a'.repeat(100), region_ids: [10000002] },
+    },
+  ])('names $label, sends nothing, and saves once corrected', async ({ query, message, field, corrected, saved }) => {
+    const calls = stubSavable()
+    renderApp(`/contracts?${query}`)
+    await userEvent.click(await screen.findByRole('button', { name: /save search/i }))
+    const form = screen.getByRole('form', { name: 'Save this search' })
+    await userEvent.type(within(form).getByLabelText(/search name/i), 'Mine')
+
+    expect(within(form).getByRole('alert').textContent).toBe(message)
+    expect(within(form).getByRole('button', { name: 'Save' })).toBeDisabled()
+    // A disabled button does not stop a submit event that reaches the form.
+    fireEvent.submit(form)
+    await act(async () => {})
+    expect(calls.filter(isSave)).toEqual([])
+    expect(within(form).getByLabelText(/search name/i)).toHaveValue('Mine')
+
+    fireEvent.change(screen.getByLabelText(field, { exact: true }), { target: { value: corrected } })
+    await waitFor(() => expect(within(form).getByRole('button', { name: 'Save' })).toBeEnabled())
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument()
+    expect(within(form).getByLabelText(/search name/i)).toHaveValue('Mine')
+    await userEvent.click(within(form).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(calls.filter(isSave)).toHaveLength(1))
+    const payload = JSON.parse(calls.find(isSave)!.body!)
+    expect(payload.name).toBe('Mine')
+    expect(payload.search_parameters).toMatchObject(saved)
+  })
+
+  it('names every bound that needs correcting', async () => {
+    stubSavable()
+    renderApp(`/contracts?min_price=${CEILING + 1}&max_price=${CEILING + 2}`)
+    await userEvent.click(await screen.findByRole('button', { name: /save search/i }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Minimum price must be between')
+    expect(alert).toHaveTextContent('Maximum price must be between')
+  })
+
+  it('still browses with a price above the saved ceiling', async () => {
+    const calls = stubSavable()
+    renderApp(`/contracts?min_price=${CEILING + 1}`)
+    await screen.findByRole('button', { name: /save search/i })
+    await waitFor(() => expect(calls.some((c) => /\/contracts\/\?/.test(c.url))).toBe(true))
+    const list = calls.find((c) => /\/contracts\/\?/.test(c.url))!
+    expect(new URL(list.url).searchParams.get('min_price')).toBe('1000000000000001')
+  })
+
+  it('serializes over-long text whole rather than saving a wider search', () => {
+    const parameters = toSavedSearchParameters(parseContractSearch({ search: TOO_LONG }))
+    expect(parameters.search).toBe(TOO_LONG)
+  })
+
+  it('omits two astral characters, which the server counts as too short', () => {
+    expect(toSavedSearchParameters(parseContractSearch({ search: '\u{1F680}'.repeat(2) })).search).toBeUndefined()
   })
 })

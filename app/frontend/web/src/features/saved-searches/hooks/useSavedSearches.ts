@@ -1,7 +1,7 @@
 // ABOUTME: TanStack Query hooks for F005 saved searches — list query + create/rename/delete mutations.
 // ABOUTME: Every hook routes non-2xx through raiseApiError (invalidates ['auth','me'] on 401); mutations invalidate ['savedSearches'] on 2xx.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, raiseApiError, type SavedSearch } from '../../../lib/api/client'
+import { api, extractDetail, raiseApiError, type SavedSearch } from '../../../lib/api/client'
 import type { components } from '../../../lib/api/schema'
 import { useCurrentUser } from '../../auth/hooks/useCurrentUser'
 
@@ -28,8 +28,8 @@ export function useCreateSavedSearch() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: async (body: SavedSearchCreate) => {
-      const { data, response } = await api.POST('/me/saved-searches/', { body })
-      if (!response.ok) raiseApiError(queryClient, response.status)
+      const { data, error, response } = await api.POST('/me/saved-searches/', { body })
+      if (!response.ok) raiseApiError(queryClient, response.status, extractDetail(error))
       return data
     },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['savedSearches'] }),
