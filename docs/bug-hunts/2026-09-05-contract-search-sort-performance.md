@@ -13,7 +13,7 @@ The Name sort orders by the headline each row displays, computed by `_primary_la
 - **The plan has the intended shape.** In every Name-sort case the headline lookup ran exactly once per matching contract, through `ix_contract_items_contract_id`. It never scanned the items table per contract and never multiplied with the joined item rows.
 - No statement reached the 30-second timeout. No index, migration or schema change was made.
 
-The cost to watch is linear growth in lookups. Each reads about three to eight buffers, so an unfiltered Name sort touches about 30,000 buffers at 10,000 contracts where the previous plan touched 1,821. Every read here was served from memory or the operating system's cache. On a server whose items table does not fit in memory, those lookups become scattered reads.
+The cost to watch is linear growth in lookups. Each reads about three to eight buffers, so an unfiltered Name sort touches about 30,000 buffers at 10,000 contracts where the previous plan touched 1,821. The corpora here fit in memory. On a server whose items table does not fit in memory, those lookups become scattered reads.
 
 ## Method
 
