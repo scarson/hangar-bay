@@ -51,6 +51,12 @@ esi_error_budget_remaining = Gauge(
 )
 esi_error_budget_remaining.set(float("nan"))
 
+esi_governor_wait_seconds_total = Counter(
+    "hangar_bay_esi_governor_wait_seconds_total",
+    "Time ESI requests were held back to stay within its rate limits, by lane.",
+    ["lane"],
+)
+
 ingest_items_fetched_total = Counter(
     "hangar_bay_ingest_items_fetched_total",
     "Item rows returned by complete item fetches, before persistence.",

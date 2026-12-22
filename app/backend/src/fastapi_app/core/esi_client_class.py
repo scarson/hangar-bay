@@ -12,14 +12,16 @@ import httpx
 import redis.asyncio as aioredis
 
 from .deadline import Deadline
+from .esi_governor import EsiGovernor, lane_for
 from .exceptions import (
+    ESIBudgetExhaustedError,
     ESIDeadlineExceededError,
     ESIRequestFailedError,
     ESISweepInconsistentError,
     ESIWorkStoppedError,
 )
 from .config import Settings
-from .metrics import esi_requests_total
+from .metrics import esi_governor_wait_seconds_total, esi_requests_total
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,10 @@ RATE_LIMIT_SLEEP_CEILING = 60.0
 # The most one attempt may take from sending the request to reading the last byte. httpx's
 # own limits apply to each read, so a response arriving in a trickle never meets them.
 ESI_ATTEMPT_TIMEOUT_SECONDS = 60.0
+
+# How many times one request may be held back by the governor. The budget it waits for can be
+# spent again by others while it sleeps, so without a limit it might never be sent.
+MAX_GOVERNOR_WAITS = 3
 
 # TTL for a page whose response describes no freshness lifetime we can read.
 DEFAULT_CACHE_TTL_SECONDS = 600
@@ -181,8 +187,8 @@ def _rate_limit_wait(retry_after: Optional[str], attempt: int, backoff_factor: f
     negative, or non-finite header must not translate into an unbounded sleep
     (float("inf") parses, and asyncio.sleep honors it: an unclamped value can wedge
     the singleton ingestion job until restart). Note 420 (error limit) does not carry
-    Retry-After at all — it always takes the fallback schedule; reading
-    X-Esi-Error-Limit-Reset is deferred to the rate-limit governor phase.
+    Retry-After at all — it always takes the fallback schedule here. EsiGovernor reads
+    X-Esi-Error-Limit-Reset instead, and a client that has one waits by that.
     """
     try:
         wait = float(retry_after)
@@ -212,6 +218,7 @@ class ESIClient:
         rate_limit_wait_budget: float = RATE_LIMIT_SLEEP_CEILING,
         caller: str = "ingestion",
         deadline: Optional[Deadline] = None,
+        governor: Optional[EsiGovernor] = None,
     ):
         self.settings = settings
         self._http_client = http_client
@@ -225,7 +232,8 @@ class ESIClient:
         # can still spend ~1.5s per ESI call retrying before it gives up.
         # Background ingestion (its own managed clients, no override) keeps the full 60s
         # patience; the request-scoped dependency overrides this down to fail user
-        # requests fast (core/dependencies.py).
+        # requests fast (core/dependencies.py). It limits each of the governor's waits
+        # in the same way.
         self.rate_limit_wait_budget = rate_limit_wait_budget
         # Who this client's requests are counted for: "ingestion" or "request".
         self.caller = caller
@@ -234,6 +242,9 @@ class ESIClient:
         # attempt's own. A client that outlives one piece of work has it reassigned by the
         # job that owns it, which is safe only because no other work uses that client.
         self.deadline = deadline
+        # What ESI's rate limits allow, shared with every other client in the process.
+        # None holds nothing back.
+        self.governor = governor
 
     @property
     def http_client(self) -> httpx.AsyncClient:
@@ -584,7 +595,8 @@ class ESIClient:
         exceeds this client's rate_limit_wait_budget — the caller must stop retrying now,
         failing fast rather than holding the connection through ESI's cool-down, instead
         of sleeping. Otherwise this sleeps (skipped on the final attempt) and the caller
-        retries as usual.
+        retries as usual. Where the governor holds the next attempt back, that wait
+        replaces this one.
         """
         exc = httpx.HTTPStatusError(
             f"Rate limited '{response.status_code}'", request=response.request, response=response,
@@ -597,9 +609,32 @@ class ESIClient:
         wait = _rate_limit_wait(retry_after, attempt, backoff_factor)
         if wait > self.rate_limit_wait_budget:
             return exc, True
-        if attempt < max_retries - 1:
+        if attempt < max_retries - 1 and self._governor_wait_seconds(path) <= 0:
             await self._sleep(wait)
         return exc, False
+
+    def _governor_wait_seconds(self, path: str) -> float:
+        """How long ESI's rate limits hold a request to this path back, 0 if they do not."""
+        if self.governor is None:
+            return 0.0
+        route = esi_route_label(path)
+        return self.governor.wait_needed(lane_for(route, self.caller), route)
+
+    async def _wait_for_governor(self, path: str) -> None:
+        """Hold a request until ESI's rate limits allow it, or refuse to send it at all."""
+        lane = lane_for(esi_route_label(path), self.caller)
+        waits = 0
+        while (wait := self._governor_wait_seconds(path)) > 0:
+            if waits == MAX_GOVERNOR_WAITS or wait > self.rate_limit_wait_budget:
+                raise ESIBudgetExhaustedError(
+                    message=f"ESI's rate limits hold {path} back for another {wait:.0f}s"
+                )
+            logger.info(
+                "Holding %s requests to ESI for %.0fs, to stay within its rate limits.", lane, wait
+            )
+            await self._sleep(wait)
+            esi_governor_wait_seconds_total.labels(lane).inc(wait)
+            waits += 1
 
     async def _sleep(self, seconds: float) -> None:
         """Wait, or raise at once when the deadline would arrive first."""
@@ -617,8 +652,10 @@ class ESIClient:
         Its response or error is passed on untouched. An attempt cut off by its own limit
         raises httpx.ReadTimeout, like any other slow response. One cut off by the
         deadline, or not begun because none of it was left, raises
-        ESIDeadlineExceededError, which no caller here retries.
+        ESIDeadlineExceededError, which no caller here retries. Nor is the
+        ESIBudgetExhaustedError retried that means ESI's rate limits left no room for it.
         """
+        await self._wait_for_governor(path)
         route = esi_route_label(path)
         time_left = math.inf if self.deadline is None else self.deadline.remaining()
         if time_left <= 0:
@@ -641,6 +678,8 @@ class ESIClient:
         esi_requests_total.labels(
             route, self.caller, esi_outcome_label(response.status_code)
         ).inc()
+        if self.governor is not None:
+            self.governor.observe(route, response.status_code, response.headers)
         return response
 
     async def _get_with_transient_retry(

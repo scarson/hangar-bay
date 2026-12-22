@@ -20,6 +20,7 @@ The request-counting section uses the same controlled transport and reads the co
 back from the Prometheus registry. The region-sweep section scripts the exact pages ESI
 serves, in order, because what matters there is which generation each one came from.
 The deadline section moves a clock by hand, so its waits and time limits cost nothing.
+The error-budget section does the same for a client that shares a rate-limit governor.
 """
 
 import asyncio
@@ -42,7 +43,9 @@ from fastapi_app.core.esi_client_class import (
     esi_outcome_label,
     esi_route_label,
 )
+from fastapi_app.core.esi_governor import EsiGovernor
 from fastapi_app.core.exceptions import (
+    ESIBudgetExhaustedError,
     ESIDeadlineExceededError,
     ESIRequestFailedError,
     ESISweepInconsistentError,
@@ -2078,3 +2081,241 @@ async def test_cancelling_an_attempt_is_not_mistaken_for_a_timeout():
             await call
 
     assert _counted_since(before) == {}
+
+
+# --- the shared error budget -------------------------------------------------
+# The governor says how long to wait, and the client does the waiting. A wait the caller
+# has no patience or no time for must cost neither: no sleep and no request.
+
+
+def _limit_headers(remain: int, reset: int) -> dict[str, str]:
+    return {"X-Esi-Error-Limit-Remain": str(remain), "X-Esi-Error-Limit-Reset": str(reset)}
+
+
+def _one_item_page(**headers: str) -> httpx.Response:
+    return httpx.Response(200, json=[ITEM_ROWS[0]], headers={"X-Pages": "1", **headers})
+
+
+def _governor_waited() -> dict[str, float]:
+    return {
+        lane: metric_value("hangar_bay_esi_governor_wait_seconds_total", lane=lane)
+        for lane in label_values("hangar_bay_esi_governor_wait_seconds_total", "lane")
+    }
+
+
+class _GovernedTime:
+    """One governor and a clock that sleeping moves, for clients that share them."""
+
+    def __init__(self, clock: Clock):
+        self.clock = clock
+        self.governor = EsiGovernor(lambda: clock.now)
+        self.slept: list[float] = []
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.clock.advance(seconds)
+
+
+@pytest.fixture
+def governed(monkeypatch):
+    time = _GovernedTime(Clock(monkeypatch))
+    monkeypatch.setattr(ESI_SLEEP, time.sleep)
+    return time
+
+
+async def test_every_lane_has_a_wait_series_from_startup():
+    """increase() cannot see the first jump of a series that appears holding a value."""
+    assert set(_governor_waited()) == {"interactive", "discovery", "enrichment"}
+
+
+async def test_a_client_waits_for_the_window_to_end_before_its_next_request(governed, caplog):
+    """The figure one response carries holds back the request after it."""
+    caplog.set_level(logging.INFO, logger="fastapi_app.core.esi_client_class")
+    sent_at = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_at.append(governed.clock.now)
+        return _one_item_page(**_limit_headers(50, 20))
+
+    waited = _governor_waited()
+    async with _client_over(respond, governor=governed.governor) as client:
+        await client.get_contract_items(ITEM_CONTRACT_ID)
+        governed.clock.advance(5)
+        await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    assert sent_at == [1000, 1020]
+    assert governed.slept == [15]
+    assert _governor_waited() == waited | {"enrichment": waited["enrichment"] + 15}
+    client_log = [r for r in caplog.records if r.name == "fastapi_app.core.esi_client_class"]
+    assert [(r.levelname, r.getMessage()) for r in client_log] == [
+        ("INFO", "Holding enrichment requests to ESI for 15s, to stay within its rate limits.")
+    ]
+
+
+async def test_discovery_goes_on_while_enrichment_is_held(governed):
+    governed.governor.observe("contract_items", 404, _limit_headers(50, 20))
+
+    async with _client_over(
+        lambda request: _contract_page([1], 1), governor=governed.governor
+    ) as client:
+        assert await client.get_public_contracts(SWEEP_REGION) == [{"contract_id": 1}]
+
+    assert governed.slept == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda client: client.get_universe_type(587),
+        lambda client: client.resolve_names(["Tristan"]),
+    ],
+    ids=["get", "post"],
+)
+async def test_a_request_client_fails_fast_when_the_budget_is_spent(governed, call):
+    """A user is told at once, instead of waiting out ingestion's errors."""
+    governed.governor.observe("contract_items", 404, _limit_headers(5, 20))
+    requests = []
+
+    async with _client_over(
+        requests.append, governor=governed.governor, caller="request", rate_limit_wait_budget=1.0
+    ) as client:
+        with pytest.raises(ESIBudgetExhaustedError) as excinfo:
+            await call(client)
+
+    assert excinfo.value.status_code == 420
+    assert (requests, governed.slept) == ([], [])
+
+
+async def test_a_user_is_served_from_the_budget_ingestion_may_not_touch(governed):
+    governed.governor.observe("contract_items", 404, _limit_headers(6, 20))
+
+    async with _client_over(
+        lambda request: httpx.Response(200, json=TYPE_PAYLOAD),
+        governor=governed.governor, caller="request", rate_limit_wait_budget=1.0,
+    ) as client:
+        assert await client.get_universe_type(587) == TYPE_PAYLOAD
+
+    assert governed.slept == []
+
+
+async def test_a_refused_request_client_does_not_ask_again(governed):
+    """After a 420 every further attempt in the window is refused too, and counts as an error."""
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(420, headers=_limit_headers(0, 20))
+
+    async with _client_over(
+        respond, governor=governed.governor, caller="request", rate_limit_wait_budget=1.0
+    ) as client:
+        with pytest.raises(ESIBudgetExhaustedError):
+            await client.get_universe_type(587)
+
+    assert (len(requests), governed.slept) == (1, [])
+
+
+@pytest.mark.parametrize(
+    "refusal, slept",
+    [
+        (httpx.Response(420, headers={"X-Esi-Error-Limit-Reset": "33"}), [33]),
+        (httpx.Response(420), [60]),
+        (httpx.Response(429, headers={"Retry-After": "12"}), [12]),
+        (httpx.Response(429), [0.5]),
+    ],
+    ids=["420", "420-without-reset", "429", "429-without-retry-after"],
+)
+async def test_a_refusal_is_waited_out_once(governed, refusal, slept):
+    """The governor's wait stands in for the client's own backoff, not in addition to it.
+    Where the refusal gives the governor nothing to go on, the backoff still applies."""
+    responses = [refusal, _one_item_page()]
+
+    async with _client_over(
+        lambda request: responses.pop(0), governor=governed.governor
+    ) as client:
+        assert await client.get_contract_items(ITEM_CONTRACT_ID) == [ITEM_ROWS[0]]
+
+    assert governed.slept == slept
+
+
+async def test_waits_are_bounded_when_the_budget_never_recovers(governed, monkeypatch):
+    """Waiting is no use if other users of our address spend each window as it opens."""
+    slept = []
+
+    async def sleep_through_a_clock_that_stands_still(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(ESI_SLEEP, sleep_through_a_clock_that_stands_still)
+    governed.governor.observe("contract_items", 404, _limit_headers(0, 20))
+    requests = []
+
+    async with _client_over(requests.append, governor=governed.governor) as client:
+        with pytest.raises(ESIBudgetExhaustedError):
+            await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    assert (requests, slept) == ([], [20, 20, 20])
+
+
+async def test_the_third_wait_may_be_the_one_that_helps(governed, monkeypatch):
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 3:
+            governed.clock.advance(seconds)
+
+    monkeypatch.setattr(ESI_SLEEP, sleep)
+    governed.governor.observe("contract_items", 404, _limit_headers(0, 20))
+
+    async with _client_over(
+        lambda request: _one_item_page(), governor=governed.governor
+    ) as client:
+        assert await client.get_contract_items(ITEM_CONTRACT_ID) == [ITEM_ROWS[0]]
+
+    assert slept == [20, 20, 20]
+
+
+@pytest.mark.parametrize("seconds_left", [20, 5])
+async def test_a_governor_wait_is_clipped_by_the_run_deadline(governed, seconds_left):
+    governed.governor.observe("contract_items", 404, _limit_headers(0, 20))
+    waited = _governor_waited()
+    requests = []
+
+    async with _client_over(
+        requests.append, governor=governed.governor, deadline=Deadline.after(seconds_left)
+    ) as client:
+        with pytest.raises(ESIDeadlineExceededError):
+            await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    assert (requests, governed.slept) == ([], [])
+    assert _governor_waited() == waited
+
+
+async def test_a_deadline_passed_while_waiting_stops_the_request(governed, monkeypatch):
+    """The wait fitted when it began. Waking late must not let the request go out anyway."""
+
+    async def oversleep(seconds):
+        governed.clock.advance(seconds + 5)
+
+    monkeypatch.setattr(ESI_SLEEP, oversleep)
+    governed.governor.observe("contract_items", 404, _limit_headers(0, 20))
+    requests = []
+
+    async with _client_over(
+        requests.append, governor=governed.governor, deadline=Deadline.after(22)
+    ) as client:
+        with pytest.raises(ESIDeadlineExceededError):
+            await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    assert requests == []
+
+
+async def test_a_cached_object_needs_no_budget(governed):
+    governed.governor.observe("contract_items", 420, {})
+    async with _client_over(
+        lambda request: httpx.Response(500), governor=governed.governor
+    ) as client:
+        client.redis_client.get = AsyncMock(return_value=json.dumps(TYPE_PAYLOAD).encode())
+        assert await client.get_universe_type(587) == TYPE_PAYLOAD
+
+    assert governed.slept == []

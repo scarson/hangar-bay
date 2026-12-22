@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable, Mapping
 from enum import StrEnum
 
-from .metrics import esi_error_budget_remaining
+from .metrics import esi_error_budget_remaining, esi_governor_wait_seconds_total
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +16,12 @@ class Lane(StrEnum):
     INTERACTIVE = "interactive"
     DISCOVERY = "discovery"
     ENRICHMENT = "enrichment"
+
+
+# Each lane's series exists from startup because increase() cannot see the first jump of
+# one that appears already holding a value.
+for _lane in Lane:
+    esi_governor_wait_seconds_total.labels(_lane)
 
 
 # A lane stops sending once ESI reports this many errors or fewer left in the window.
