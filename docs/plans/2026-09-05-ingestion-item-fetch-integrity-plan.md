@@ -108,7 +108,7 @@ notes and commit messages.
 
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
-| 1 — Complete uncached item reads | ⬜ Not started | — | Task 1 |
+| 1 — Complete uncached item reads | 🚧 In progress | — | Task 1 |
 | 2 — Actual 304 and failure boundaries | ⬜ Not started | — | Task 2; depends on Task 1 |
 
 ### Deviations
@@ -158,7 +158,7 @@ The worktree-local `--basetemp` avoids an observed host-temp permissions failure
 
 ## Phase 1 — Complete uncached item reads
 
-**Execution Status:** ⬜ NOT STARTED
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:32Z on branch `claude/item-fetch-integrity`.
 
 ### Task 1: Return complete item pages without a cache dependency
 
