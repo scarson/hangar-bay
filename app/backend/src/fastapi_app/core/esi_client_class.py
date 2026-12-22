@@ -55,7 +55,8 @@ SWEEP_EXPIRY_SETTLE_SECONDS = 2.0
 _ESI_ROUTES = (
     ("contract_items", re.compile(r"^(?:/v\d+)?/contracts/public/items/")),
     ("region_contracts", re.compile(r"^(?:/v\d+)?/contracts/public/")),
-    ("universe_static", re.compile(r"^(?:/v\d+)?/universe/(?:types|groups|categories|stations)/")),
+    ("universe_static", re.compile(r"^(?:/v\d+)?/universe/(?:types|groups|categories)/")),
+    ("universe_stations", re.compile(r"^(?:/v\d+)?/universe/stations/")),
     ("universe_resolve", re.compile(r"^(?:/v\d+)?/universe/(?:names|ids)/")),
 )
 

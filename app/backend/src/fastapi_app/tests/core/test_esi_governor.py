@@ -66,6 +66,7 @@ def _fail(
     [
         ("region_contracts", "ingestion", Lane.DISCOVERY),
         ("universe_resolve", "ingestion", Lane.DISCOVERY),
+        ("universe_stations", "ingestion", Lane.DISCOVERY),
         ("other", "ingestion", Lane.DISCOVERY),
         ("contract_items", "ingestion", Lane.ENRICHMENT),
         ("universe_static", "ingestion", Lane.ENRICHMENT),
