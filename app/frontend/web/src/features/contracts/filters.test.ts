@@ -399,6 +399,15 @@ describe('DEFAULT_DIRECTION per field', () => {
       const parsed = parseContractSearch({ sort_by: field })
       expect(parsed.sort_by).toBe('date_issued')
       expect(parsed.sort_direction).toBe('desc')
+
+      // The courier list has no column to show this order in, so a shared link that
+      // asks for it opens in the segment's fallback order, which Time left discloses.
+      const courier = parseContractSearch({
+        sort_by: field,
+        sort_direction: 'desc',
+        contract_type: 'courier',
+      })
+      expect(courier.sort_by).toBe('date_expired')
     },
   )
 

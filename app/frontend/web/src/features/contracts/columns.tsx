@@ -14,7 +14,6 @@ import {
   formatJumps,
   formatRewardPerJump,
   formatRewardPerVolume,
-  formatVolume,
   locationLabel,
   routeLabel,
   timeRemaining,
@@ -297,6 +296,8 @@ function jumpsCell(contract: Contract): ReactNode {
 /**
  * Couriers. A hauling job's money is in the reward against the collateral, and
  * its shape is the route and the cargo — none of which the sale columns carry.
+ * Collateral and volume are on the contract page only: with them the table is wider
+ * than its container on every screen, and Deadline and Time left scroll out of sight.
  * Reward per m³ and reward per jump are both figures for comparing offers, not
  * haulage quotes, and a row whose distance is unknown says so rather than
  * implying one (F008 spec §15.2, the display rules for courier distance).
@@ -317,24 +318,6 @@ export const COURIER_COLUMNS: Column[] = [
     align: 'right',
     cellClass: 'text-data text-ink',
     cell: (contract) => formatIsk(contract.reward),
-  },
-  {
-    key: 'collateral',
-    label: 'Collateral',
-    align: 'right',
-    hiddenClass: 'max-lg:hidden',
-    cellClass: 'text-data text-ink-dim',
-    cell: (contract) => formatIsk(contract.collateral),
-  },
-  {
-    key: 'volume',
-    label: 'Volume',
-    align: 'right',
-    hiddenClass: 'max-lg:hidden',
-    cellClass: 'text-data text-ink-dim',
-    // Not formatIsk: a sub-1 m³ cargo would render as "0" beside a non-zero
-    // Reward/m³ computed from it, which reads as a division by nothing.
-    cell: (contract) => formatVolume(contract.volume),
   },
   {
     key: 'reward_per_volume',
@@ -366,9 +349,8 @@ export const COURIER_COLUMNS: Column[] = [
   },
   {
     key: 'days_to_complete',
-    // Never hidden at a breakpoint, unlike Collateral and Volume below: the
-    // detail page carries those two, but the days a hauler has to deliver in
-    // appear nowhere else in the app, so hiding the column deletes a field
+    // Never hidden at a breakpoint: the days a hauler has to deliver in appear
+    // nowhere else in the app, so hiding the column deletes a field
     // Criterion 5.3 requires. "7d" is also the narrowest cell in the set.
     label: 'Deadline',
     // The server sorts on it (§6.2), so the header must disclose it — a sort

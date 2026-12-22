@@ -644,16 +644,18 @@ describe('courier contracts', () => {
     expect(row.queryByText('Exchange')).not.toBeInTheDocument()
   })
 
-  it('shows the courier badge and its collateral on the detail view', async () => {
+  it('shows the courier badge, collateral and volume on the detail view', async () => {
     stubFetch(anonymousMe(() => jsonResponse(COURIER)))
 
     renderApp('/contracts/505')
 
     expect(await screen.findByText('Courier')).toBeInTheDocument()
     expect(screen.queryByText('Exchange')).not.toBeInTheDocument()
-    // Collateral is filterable and sortable, so it has to be readable too.
+    // The courier list shows neither figure, so this page is where a hauler reads them.
     expect(screen.getByText('Collateral')).toBeInTheDocument()
     expect(screen.getByText(/8,000,000,000/)).toBeInTheDocument()
+    expect(screen.getByText('Volume')).toBeInTheDocument()
+    expect(screen.getByText('899,999 m³')).toBeInTheDocument()
   })
 
   it('renders a contract ESI sent without a start location without printing "null"', async () => {
@@ -1329,10 +1331,11 @@ describe('per-segment column sets', () => {
     })
   })
 
-  it('gives the courier segment route, money, cargo, distance, both rates and deadline', async () => {
-    // Criterion 5.3 in full, plus 5.4's rate and the distance beside its tier
+  it('gives the courier segment route, reward, distance, both rates and deadline', async () => {
+    // Criterion 5.3's list columns, plus 5.4's rate and the distance beside its tier
     // (F008 spec §15.2). There is no Location column: the origin is half the
-    // route, and repeating it would cost a column the deadline needs.
+    // route, and repeating it would cost a column the deadline needs. Collateral and
+    // volume are on the contract page, which has room for them.
     stubFetch(anonymousMe(typedPage))
 
     renderApp('/contracts?contract_type=courier')
@@ -1342,8 +1345,6 @@ describe('per-segment column sets', () => {
       'Contract',
       'Route',
       'Reward',
-      'Collateral',
-      'Volume',
       'Reward/m³',
       'Jumps',
       'Reward/jump',
@@ -1356,8 +1357,6 @@ describe('per-segment column sets', () => {
       rush.getByText('Airaken V - Moon 6 - Impro Warehouse → Amarr VIII (Oris) - Emperor Family Academy'),
     ).toBeInTheDocument()
     expect(rush.getByText('80,000,000')).toBeInTheDocument()
-    expect(rush.getByText('8,000,000,000')).toBeInTheDocument()
-    expect(rush.getByText('899,999')).toBeInTheDocument()
     expect(rush.getByText('88.89')).toBeInTheDocument()
     expect(rush.getByText('High-sec')).toBeInTheDocument()
     expect(rush.getByText('2,352,941')).toBeInTheDocument()
@@ -1424,8 +1423,6 @@ describe('per-segment column sets', () => {
       'Contract',
       'Route',
       'Reward',
-      'Collateral',
-      'Volume',
       'Reward/m³',
       'Jumps',
       'Reward/jump',

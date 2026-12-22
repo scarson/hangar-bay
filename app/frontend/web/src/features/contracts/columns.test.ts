@@ -57,7 +57,7 @@ describe('columnsFor', () => {
 
   it('never hides a blueprint column at a breakpoint', () => {
     // Criterion 2.2 states the display with no breakpoint exemption, and unlike
-    // Collateral or Volume these three are the reason to look at the row.
+    // Location or Issued these three are the reason to look at the row.
     const blueprint = columnsFor('item_exchange', true).filter((c) => BLUEPRINT_KEYS.includes(c.key))
     expect(blueprint).toHaveLength(BLUEPRINT_KEYS.length)
     for (const column of blueprint) expect(column.hiddenClass).toBeUndefined()
@@ -113,8 +113,6 @@ describe('responsive column visibility', () => {
     // Stand down on small screens; each is recoverable from the detail page.
     location: 'max-lg:hidden',
     issued: 'max-sm:hidden',
-    collateral: 'max-lg:hidden',
-    volume: 'max-lg:hidden',
   }
 
   const everyColumn = () =>

@@ -82,6 +82,22 @@ test('hidden explanations in a long list do not stretch the page', async ({ page
   expect(overflow.right).toBeLessThanOrEqual(0)
 })
 
+test('every courier column is in view on a 1440px screen', async ({ page }) => {
+  // The last two columns, Deadline and Time left, are the ones a too-wide table
+  // scrolls out of sight. 1440px is where the page reaches its full width.
+  test.skip(test.info().project.name === 'mobile', 'this is about the desktop layout')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await interceptContractList(page, pageOf(COURIER_CONTRACTS))
+  await page.goto(COURIERS_URL)
+  await expect(rowLinks(page)).toHaveCount(COURIER_CONTRACTS.length)
+  await page.evaluate(() => document.fonts.ready)
+
+  const hidden = await page
+    .getByRole('table')
+    .evaluate((table) => table.parentElement!.scrollWidth - table.parentElement!.clientWidth)
+  expect(hidden).toBe(0)
+})
+
 for (const { header, field, first, firstOrder, thenOrder } of [
   {
     header: 'Reward/jump',
