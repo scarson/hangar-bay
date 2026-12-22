@@ -9,6 +9,7 @@ from ..models import User
 from ..schemas.account import SavedSearchCreate, SavedSearchSchema, SavedSearchUpdate
 from ..schemas.auth import ErrorDetail
 from ..services import saved_search_service
+from .path_ids import RowId
 
 router = APIRouter(prefix="/me/saved-searches", tags=["Saved Searches"])
 
@@ -46,7 +47,7 @@ async def create_saved_search(
     responses={**_UNAUTH, **_NOT_FOUND, **_DUPLICATE},
 )
 async def rename_saved_search(
-    search_id: int,
+    search_id: RowId,
     payload: SavedSearchUpdate,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -60,7 +61,7 @@ async def rename_saved_search(
     responses={**_UNAUTH, **_NOT_FOUND},
 )
 async def delete_saved_search(
-    search_id: int,
+    search_id: RowId,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):

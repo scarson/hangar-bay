@@ -15,16 +15,22 @@ IntegerColumnValue = Annotated[int, Field(ge=-INTEGER_MAX - 1, le=INTEGER_MAX)]
 BigIntegerColumnValue = Annotated[int, Field(ge=-BIGINT_MAX - 1, le=BIGINT_MAX)]
 
 MAX_PAGE_SIZE = 100
+# The last page whose row offset is still a BIGINT at the largest page size.
+MAX_PAGE = BIGINT_MAX // MAX_PAGE_SIZE + 1
 
 
-def reject_nul(value: str) -> str:
-    """PostgreSQL text cannot hold U+0000, not even as a bound search term."""
+def require_storable(value: str) -> str:
+    """PostgreSQL text cannot hold U+0000, not even as a bound search term, nor half of a
+    surrogate pair, which JSON can escape but UTF-8 cannot encode. Pydantic refuses the second
+    by itself only for a string with no validator like this one attached."""
     if "\x00" in value:
         raise ValueError("must not contain NUL characters")
+    if any("\ud800" <= character <= "\udfff" for character in value):
+        raise ValueError("must be valid Unicode text")
     return value
 
 
-QueryableText = Annotated[str, AfterValidator(reject_nul)]
+StorableText = Annotated[str, AfterValidator(require_storable)]
 
 
 class ContractItemSchema(BaseModel):
@@ -368,7 +374,7 @@ class ContractFilters(BaseModel):
     """
 
     # Text search
-    search: Optional[QueryableText] = Field(
+    search: Optional[StorableText] = Field(
         default=None,
         min_length=3,
         # Bounded: the box carries ship and contract names, and without a
@@ -504,8 +510,7 @@ class ContractFilters(BaseModel):
     page: int = Field(
         default=1,
         ge=1,
-        # The last page whose row offset is still a BIGINT at the largest page size.
-        le=BIGINT_MAX // MAX_PAGE_SIZE + 1,
+        le=MAX_PAGE,
         description="Page number.",
     )
     size: int = Field(
