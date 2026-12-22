@@ -1,11 +1,10 @@
-<!-- ABOUTME: Implementation plan for courier reward-per-jump; every phase past 0 is blocked on Sam's -->
-<!-- ABOUTME: jump-count data-source decision, and Phase 0 exists to confirm or falsify the recommendation. -->
+<!-- ABOUTME: Implementation plan for courier reward-per-jump, built on a solar-system map crawled from ESI. -->
+<!-- ABOUTME: Not user-complete until the full crawl is run and its data file committed; see the notice at the top. -->
 
 # Reward per Jump Implementation Plan
 
 > **For Claude:** REQUIRED SUB-SKILL: Use `superpowers:executing-plans` to implement this plan
-> task-by-task. **Do not start Phase 1 or later** until the spec's Decision 1 is answered — see
-> the blocking note below.
+> task-by-task.
 
 **Goal:** Give the F008 courier tab an honest ISK-per-jump figure: a jump count for every courier
 whose endpoints can be resolved, the reward divided by it, and a per-row statement of which
@@ -14,29 +13,45 @@ security tier the route actually achieved.
 **Architecture:** Courier endpoints are a small, heavily-repeating set of station pairs (115 Forge
 couriers collapse to 39 distinct system pairs), so jump counts are a bounded lookup, not a
 pathfinding service. Endpoint→system resolution already exists in `background_aggregation.py` and
-already covers both ends. What this plan adds is the jump count between two systems, a cache for
-it keyed by system pair, denormalized `jumps` / `reward_per_jump` columns the list can sort on,
-and the courier-tab surfaces that read them.
+already covers both ends. What this plan adds is a committed solar-system map, a search over it, two
+jump counts stored per contract, and the API and courier-tab surfaces derived from them.
 
 **Tech Stack:** FastAPI · SQLAlchemy 2.0 async · Alembic · Valkey · React 19 + TanStack
 Router/Query · pytest · vitest + Playwright
 
 ---
 
-## ⛔ Blocking status
+## Not user-complete until the full crawl is run
 
-**Phase 0 is partially complete: Task 0.1 is done; Task 0.2 awaits access to its required live
-snapshot. Phases 1–4 remain blocked on Sam's data-source and licensing decision.**
+**The code can ship without its data, and without its data it shows nothing.** The jump counts come
+from `app/backend/src/fastapi_app/data/solar_systems.tsv`, which this plan does not produce. Until
+that file exists every jump count is unknown, both courier columns read "—", and ingestion logs one
+line saying why.
 
-The spec [`2026-08-10-reward-per-jump-spec.md`](../specs/2026-08-10-reward-per-jump-spec.md) asks
-Sam four questions. Decision 1 — **do jump counts come from ESI's `/route/` endpoint, or from an
-adjacency graph we vendor and search ourselves?** — changes which tasks exist, not just how they
-are written. This plan is written for the spec's recommendation (**vendor and search ourselves**)
-and carries an explicit delta in [Appendix A](#appendix-a--what-changes-if-sam-chooses-esi-route)
-for the alternative.
+**What remains is one human step.** The full crawl is about 8,500 systems and 14,000 stargates. CCP
+asks API clients to identify themselves with a contact, and that contact is Sam's to supply:
 
-Phase 0 deliberately front-loads the two things that could falsify that recommendation, so
-discovering a problem costs one phase rather than the whole wave.
+```bash
+cd app/backend
+export ESI_USER_AGENT="<app name and a contact Sam chooses>"   # the script refuses to run without it
+pdm run generate-solar-system-map --all                        # resumable: rerun after any stop
+pdm run pytest src/fastapi_app/tests/services/test_solar_system_map_acceptance.py
+```
+
+The last command runs the checks that are **skipped, not passed,** until then: Jita to Amarr is 11
+jumps by the shortest route and 34 staying in high-sec, 5,268 systems have stargates, and they form
+components of 5,228, 27, 7 and 6. Commit both generated files only if it passes. Live couriers pick
+up counts on the next ingestion run after the deploy; no resweep or version bump is needed.
+
+**There is a clock on this.** CCP removed these ESI routes at compatibility date `2026-11-19`. They
+still answer at `2026-07-21`, with no published end date. If they stop answering first, replace
+`esi_source.py` with a reader for CCP's Static Data Export; the file format and everything after it
+stay as they are.
+
+Decision 1 was settled on 2026-12-22: see the spec's
+[decision record](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22). The
+rejected alternative, buying counts from ESI's `/route/`, is kept in
+[Appendix A](#appendix-a--what-changes-if-sam-chooses-esi-route).
 
 ---
 
@@ -107,17 +122,17 @@ notes and commit messages.
 
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
-| 0 — Falsify or confirm the data source | ⏸ Partially complete | — (phase incomplete) | Task 0.1 complete in [edge-list findings PR #185](https://github.com/scarson/hangar-bay/pull/185), source `733e7b1`, merge `793b16f`; [Task 0.2 ranking measurement](#task-02-measure-whether-the-denominator-choice-actually-reorders-anything) awaits the required live snapshot |
-| 1 — Route graph and jump counts | ⬜ Not started | — | blocked on Decision 1 |
-| 2 — Ingestion wiring and denormalization | ⬜ Not started | — | blocked on Phase 1 |
-| 3 — API surface | ⬜ Not started | — | blocked on Phase 2 |
-| 4 — Courier tab | ⬜ Not started | — | blocked on Phase 3 |
-
-**Overall:** 0/5 phases shipped. Phase 0 has 1/2 tasks complete; Task 0.2 is deferred pending
-access to its required live snapshot. Phases 1–4 remain blocked on the spec's Decision 1.
+| 0 — Falsify or confirm the data source | ✅ Closed | `733e7b1` | Task 0.1 done in [edge-list findings PR #185](https://github.com/scarson/hangar-bay/pull/185), merge `793b16f`. Task 0.2 superseded: Sam decided the question it was to inform |
+| 1 — Solar-system map and jump counts | ⬜ Not started | — | |
+| 2 — Storage and ingestion | ⬜ Not started | — | |
+| 3 — API surface | ⬜ Not started | — | |
+| 4 — Courier tab | ⬜ Not started | — | |
+| 5 — Full crawl and acceptance | ⛔ Needs Sam | — | Needs a User-Agent contact that is Sam's to choose |
 
 ### Deviations
-- _None yet._
+- 2026-12-22: Phases 1 and 2 reworked for [Decision 1's outcome](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22): a map crawled from ESI replaces the vendored Fuzzwork CSVs.
+- 2026-12-22: [Task 2.1](#task-21-schema) stores the two counts Decision 3 names; the ratio and the tier are derived on read instead of stored.
+- 2026-12-22: Task 1.4's comparison against ESI's `/route/` is dropped. It existed to validate a third party's edge list; the edges now come from CCP, and [Phase 5](#phase-5--full-crawl-and-acceptance) checks known distances instead.
 
 ### Discoveries
 - 2026-09-05: [Task 0.1's edge-list findings](#task-01-obtain-and-check-the-adjacency-edge-list) were already merged; the plan's unstarted status did not reflect that evidence.
@@ -150,8 +165,8 @@ Every task below assumes these have been read once, at the start of the session:
 
 ## Phase 0 — Falsify or confirm the data source
 
-**Execution Status:** ⏸ DEFERRED — Task 0.1 completed 2026-08-10; Task 0.2 is deferred
-pending [access to the required live snapshot](#task-02-measure-whether-the-denominator-choice-actually-reorders-anything).
+**Execution Status:** ✅ CLOSED 2026-12-22 — Task 0.1 completed 2026-08-10; Task 0.2 superseded by
+Sam's Decision 1.
 
 Phase 0 answers two questions that decide whether the spec's recommendation survives. It writes no
 production code and ships no feature. **Its output is evidence for Sam, not an implementation.**
@@ -200,7 +215,9 @@ repository in this task.** Vendoring is a distribution decision and it is Sam's.
 
 ### Task 0.2: Measure whether the denominator choice actually reorders anything
 
-**Execution Status:** ⏸ DEFERRED — access to the required live snapshot is unavailable.
+**Execution Status:** SUPERSEDED 2026-12-22, never run. It measured whether the denominator choice
+mattered enough to justify the graph; Sam chose the graph. Nothing below depends on it. What follows
+is the task as it stood.
 
 The 2026-09-05 access check found no available Render API key or production database connection
 in the process or expected root/backend environment files. A public contract-list request returned
@@ -258,396 +275,140 @@ the same defect as a suppressed one.
 
 ---
 
-## Phase 1 — Route graph and jump counts
+## Phase 1 — Solar-system map and jump counts
 
-**Execution Status:** ⏸ DEFERRED pending Sam's answer to the spec's Decision 1 (whether jump
-counts are computed from a vendored adjacency graph or fetched from ESI's `/route/` endpoint), and
-pending Phase 0's two findings, which may change that answer. See
-[the spec's §2](../specs/2026-08-10-reward-per-jump-spec.md) — its Decision 1 section is where the
-answer will be recorded. A follow-up dispatch verifies by reading that section, not by grepping.
+**Execution Status:** ⬜ Not started.
 
-*Written for the recommended option. If Sam chooses ESI, replace this phase with
-[Appendix A](#appendix-a--what-changes-if-sam-chooses-esi-route).*
+Three parts that meet only at a file, so the source can change without touching the rest:
 
-### Task 1.1: Vendor the graph data
+| Part | Lives in | Knows about |
+|---|---|---|
+| Fetch | `app/backend/tools/route_graph/esi_source.py` | ESI |
+| Data file | `app/backend/src/fastapi_app/data/` | nothing but its own format |
+| Loader and search | `app/backend/src/fastapi_app/services/route_graph.py` | the file |
 
-**Files:**
-- Create: `app/backend/src/fastapi_app/data/solar_system_jumps.csv.gz` and
-  `app/backend/src/fastapi_app/data/solar_system_security.csv.gz` — **use these exact paths and
-  names even if Task 0.1 sourced the data differently**; if Task 0.1 found a single joined file is
-  better, collapse to `app/backend/src/fastapi_app/data/solar_systems.csv.gz` and say so in the
-  Deviations subsection. Do not invent a third layout.
-- Create: `app/backend/src/fastapi_app/data/README.md` — provenance, source URL, fetch date,
-  licensing position, and the refresh procedure
-- Create: `app/backend/src/fastapi_app/services/route_graph.py`
-- Test: `app/backend/src/fastapi_app/tests/services/test_route_graph.py`
-
-**Read Task 0.1's findings note before starting.** It carries the actual row counts, the component
-enumeration, and the security-source decision this task builds on.
-
-**Tasks 1.1 → 1.2 → 1.3 → 1.4 all modify `route_graph.py` and its one test file. They are strictly
-sequential and MUST NOT be parallelized across agents.**
-
-**BEFORE starting work:**
-1. Invoke `superpowers:test-driven-development`
-2. Read `docs/pitfalls/testing-pitfalls.md`
-
-Follow TDD: write failing test → implement → verify green. Cover the error paths and edge cases as
-you write the tests — that is part of writing them, not a separate audit afterwards.
-
-**Step 1: Write the failing tests.** Two: one over a *known* piece of EVE geography rather than
-over the loader's own output (TEST-27 — an expectation derived from the thing it constrains agrees
-with every value that thing can take), and one proving the two vendored files agree with each
-other.
-
-The second matters because Task 0.1 checked the SOURCE files, and what ships is a transformed
-artifact. A security file truncated or mis-parsed during that transformation leaves systems with no
-security value, every one of which then silently fails the high-sec predicate — corrupting
-`high_sec_jumps_between` and the tier for whole regions while the adjacency test stays green:
-
-```python
-def test_every_system_in_the_graph_has_a_security_value():
-    graph = load_solar_system_graph()
-    missing = {system for system in graph if security_of(system) is None}
-    assert missing == set(), f"{len(missing)} systems have no security status"
-```
-
-
-```python
-def test_the_graph_carries_a_known_new_eden_adjacency():
-    graph = load_solar_system_graph()
-    # Jita (30000142) neighbours Perimeter (30000144) — a hand-checked fact about
-    # the map, not a value read back out of the file under test.
-    assert 30000144 in graph[30000142]
-    assert 30000142 in graph[30000144]  # the edge list is directed; both rows must exist
-```
-
-**Step 2: Run it and watch it fail** for the right reason — `load_solar_system_graph` undefined,
-not a missing data file. Run:
-`cd app/backend && ./.venv/Scripts/pytest.exe src/fastapi_app/tests/services/test_route_graph.py -q`
-
-**Step 3: Implement** the loader. Load once at module import into a module-level dict; the file is
-static and the parse cost must not be paid per call.
-
-**Step 4: Run and confirm green.**
-
-**Step 5: Commit.** `feat(api): vendor the solar-system adjacency graph`
-
-**Do NOT:** add a runtime download, a refresh job, or a cache-invalidation mechanism. The file is
-static and its refresh procedure is a documented human step, per the README this task writes.
-
-### Task 1.2: Shortest-path jump counts
+### Task 1.1: The data file format, its writer and its loader
 
 **Files:**
-- Modify: `app/backend/src/fastapi_app/services/route_graph.py`
-- Test: `app/backend/src/fastapi_app/tests/services/test_route_graph.py`
+- Create: `app/backend/src/fastapi_app/data/README.md` — the format reference and refresh procedure
+- Create: `app/backend/tools/route_graph/data_file.py` — the writer
+- Create: `app/backend/src/fastapi_app/services/route_graph.py` — the loader
+- Test: `app/backend/tools/route_graph/tests/test_data_file.py`,
+  `app/backend/src/fastapi_app/tests/services/test_route_graph.py`
 
-**BEFORE starting work:** as Task 1.1.
+`solar_systems.tsv` holds one row per system: id, security status, neighbour ids. Everything that
+varies between two runs over the same map (source, source version, time) goes in
+`solar_systems.provenance.json`, so regenerating an unchanged map leaves the TSV byte-identical and a
+refresh diff shows only what CCP changed. The sidecar also carries the counts, which is how the
+loader detects a truncated file, and whether the map is complete.
 
-**Step 1: Write the failing tests.** Four cases, and the fourth is the one a naive implementation
-gets wrong:
+The loader **never raises into ingestion**. Absent, empty, or unusable data gives an empty map whose
+every answer is "unknown", with one log line per process. It refuses, as unusable:
 
-```python
-def test_the_same_system_is_zero_jumps():
-    assert jumps_between(30000142, 30000142) == 0
+- a partial map (a one-constellation proof run) — it would report real routes as non-existent;
+- counts that disagree with the sidecar;
+- a neighbour with no row of its own, which has no security status and would silently fail the
+  high-sec test;
+- a one-way link, since every stargate in New Eden is paired and the search relies on it.
 
-def test_an_adjacent_system_is_one_jump():
-    assert jumps_between(30000142, 30000144) == 1
+The writer and loader are deliberately separate implementations, joined by a round-trip test.
 
-def test_jita_to_amarr_is_eleven_jumps():
-    # The spike measured this against live ESI: 11 under `shortest`.
-    assert jumps_between(30000142, 30002187) == 11
+### Task 1.2: The two jump counts
 
-def test_a_system_in_another_component_is_unreachable():
-    # Pochven is gate-isolated (filament entry only), so there is no route.
-    # None is the honest answer and it is NOT the same as 0.
-    assert jumps_between(30000142, A_POCHVEN_SYSTEM_ID) is None
-```
+**Files:** `services/route_graph.py`, `tests/services/test_route_graph.py`
 
-`A_POCHVEN_SYSTEM_ID` is a module constant this task defines. **Take its value from Task 0.1's
-component analysis** — that step already enumerates the four components, so the Pochven member ids
-are in hand. Do NOT guess an id from memory; a wrong id makes this test pass for the wrong reason
-(an id absent from the graph is also unreachable). Assert the id is present in the graph before
-asserting it is unreachable, so the test cannot pass vacuously (TEST-15).
+Breadth-first search over the whole map, and over the systems at or above
+`HIGH_SEC_MINIMUM = 0.45`, a named constant. Tests use small hand-built maps, each encoding a real
+case: a disconnected component, a high-sec route longer than the shortest, no high-sec route, one
+system for both ends (0, not unknown), a system missing from the map (unknown, not 0), and the 0.45
+cutoff from both sides. Answers are memoized per unordered pair for the life of the process, because
+the map is static; the test counts searches, since equal answers cannot reveal a missing memo
+(TEST-25). Mutation-verify the search, the cutoff and the memo separately.
 
-**Step 2: Run and watch them fail.** Confirm the failure is `jumps_between` undefined.
-
-**Step 3: Implement** breadth-first search over the adjacency dict, returning `None` when the
-frontier exhausts without reaching the destination.
-
-**Step 4: Run and confirm green.**
-
-**Step 5: Mutation-verify** (TEST-12). Replace the BFS body with `return 1` and confirm the
-Jita→Amarr and unreachable tests both go red while the adjacency test stays green. Take the
-snapshot BESIDE the file being mutated, guard the mutation target with an `assert <target> in
-text`, put the restore in a `finally`, and check `git status` afterwards — an unexpected `M` on a
-source file is a stop-everything signal.
-
-**Step 6: Commit.** `feat(api): compute solar-system jump counts by breadth-first search`
-
-### Task 1.3: High-security-only jump counts
+### Task 1.3: The ESI crawl
 
 **Files:**
-- Modify: `app/backend/src/fastapi_app/services/route_graph.py`
-- Test: `app/backend/src/fastapi_app/tests/services/test_route_graph.py`
+- Create: `app/backend/tools/route_graph/esi_source.py`, `app/backend/tools/route_graph/generate.py`
+- Test: `app/backend/tools/route_graph/tests/test_esi_source.py`, `tests/test_generate.py` beside it
+- Modify: `app/backend/pyproject.toml` (a `generate-solar-system-map` script), `app/backend/.gitignore`
 
-**BEFORE starting work:** as Task 1.1.
+Requirements, each with a test against a mock transport:
 
-The metric the courier tab defaults to. This is the same BFS over a subgraph filtered to systems
-at security ≥ `HIGH_SEC_MINIMUM`.
+- **Identity.** The User-Agent comes from the `ESI_USER_AGENT` environment variable and nowhere
+  else, `src/.env` included. Unset or blank, the script exits before any request.
+- **Scope is explicit.** `--all` or `--constellation ID`; no default. A constellation run is marked
+  incomplete and cannot be written over the committed file.
+- **Polite.** Bounded concurrency. On 420 or 429 it stops: no further request is sent, the resume
+  time (`Retry-After`, else `X-Esi-Error-Limit-Reset`) is recorded, and a rerun before then is
+  refused.
+- **Resumable.** Each answer is appended to a checkpoint as it arrives, and a rerun requests only
+  what is missing. A half-written last line is discarded.
+- **All or nothing.** The data file is written only from a finished crawl.
+- **Deterministic.** Output does not depend on response order.
+- **Its own compatibility date**, pinned at `2026-07-21` and deliberately not read from `Settings`:
+  the app will move past `2026-11-19`, where these routes no longer exist, and the crawl must not
+  follow it.
 
-**Step 1: Write the failing tests:**
-
-```python
-def test_the_high_sec_route_is_the_shortest_one_that_never_leaves_high_sec():
-    # The spike found ESI returns 45 for this pair while a fully high-sec 34-jump
-    # route exists. Ours must find the 34 — that divergence is the whole reason
-    # this function exists rather than a stored ESI `secure` count.
-    assert high_sec_jumps_between(30000142, 30002187) == 34
-
-def test_a_destination_with_no_high_sec_route_is_unreachable_rather_than_long():
-    # Jita -> 1DQ1-A (30004759): ESI's `secure` returns an 81-jump route still
-    # crossing 23 low/null systems. The honest answer is that no high-sec route
-    # exists. Confirm the id against Task 0.1's data before relying on it; if it
-    # does not match, use any null-sec system the graph carries and say which.
-    assert high_sec_jumps_between(30000142, 30004759) is None
-    # Not vacuous: the same pair IS reachable without the security constraint.
-    assert jumps_between(30000142, 30004759) is not None
-
-def test_the_security_cutoff_sits_where_eve_displays_it():
-    # Ahbazon is 0.421, which EVE displays as 0.4 and treats as low-sec.
-    assert is_high_sec(0.45) is True
-    assert is_high_sec(0.421) is False
-```
-
-**Step 2: Run and watch them fail.**
-
-**Step 3: Implement.** `HIGH_SEC_MINIMUM = 0.45` as a **named module constant, never a literal at
-the comparison site** — the spec flags the cutoff as something worth being able to find and
-reconsider.
-
-**Step 4: Run and confirm green.**
-
-**Step 5: Mutation-verify** that changing `HIGH_SEC_MINIMUM` to `0.4` fails
-`test_the_security_cutoff_sits_where_eve_displays_it` while the plain-BFS tests stay green.
-
-**Step 6: Commit.** `feat(api): compute shortest all-high-sec jump counts`
-
-### Task 1.4: Prove the graph against CCP's own answer
-
-**Files:**
-- Create: `app/backend/src/fastapi_app/tests/services/test_route_graph_matches_esi.py`
-
-**BEFORE starting work:** as Task 1.1.
-
-This is the task that converts "we wrote a BFS" into evidence, and it is the spec's stated reason
-for preferring our own graph over buying counts.
-
-**This task needs an ESI seam that does not exist under the vendored-graph option.** `ESIClient`
-has no route method, and at the pinned compatibility date `2026-07-21` the route endpoint is
-`POST /route/{origin_system_id}/{destination_system_id}` returning `{"route": [...]}` — the legacy
-`GET` returning a bare array is already a 404 for us, so the list-shaped helper the spike described
-does not apply. Write the smallest thing that answers the question:
-
-**Step 1:** Add a route call to `ESIClient` sufficient for this comparison — POST shape, object
-response, `preference: Shorter`. Do NOT build the caching, the fan-out, or the other two
-preferences; nothing in the shipped feature calls this under Option B, and it exists to check the
-graph.
-
-**Step 2:** Write the comparison over **the full set of distinct system pairs in the live courier
-population for the ingested regions** — not a hand-picked sample. Record the pair count in the test
-output. Fewer than 20 pairs means the snapshot is wrong; stop and find out why rather than
-proceeding with a weak check.
-
-**Step 3: Keep it out of the default lane, mechanically.** The `esi_live` marker declared in
-`pyproject.toml` is a *label*; nothing in the pytest configuration deselects it, so a marked test
-runs in ordinary CI and makes real network calls. Add an explicit opt-in — a `--esi-live` flag
-whose absence skips, or a `-m "not esi_live"` default in `addopts` — and state in the test's
-docstring exactly how to run it. Verify by running the default lane and confirming the test reports
-as skipped, not passed (a passing test here means the guard does not work).
-
-**Step 4:** Run it against live ESI. **Any disagreement STOPS this plan** — report it rather than
-adjusting the expectation. A graph that disagrees with CCP on shortest-path is wrong in a way the
-high-sec count would inherit silently.
-
-**Step 5: Commit.** `test(api): pin our jump counts against ESI's own shortest routes`
-
-**Never use the `vcr` marker here.** Per TEST-14 it replays a cassette and never reaches the code
-under test, which would make this comparison assert against a recording of itself.
-
-**After completing Phase 1:**
-
-Review the batch once, from a perspective the individual tasks did not apply. Run further rounds
-only while the previous round produced material findings; stop when one produces none.
+**Prove it on one constellation only**, under 100 requests, output to a scratch directory. Do NOT run
+`--all`.
 
 ---
 
-## Phase 2 — Ingestion wiring and denormalization
+## Phase 2 — Storage and ingestion
 
-**Execution Status:** ⏸ DEFERRED pending Phase 1 shipping (a working `jumps_between` /
-`high_sec_jumps_between` pair, whichever data source Decision 1 selects). See Phase 1's Execution
-Status banner above.
+**Execution Status:** ⬜ Not started.
 
 ### Task 2.1: Schema
 
-**Files:**
-- Modify: `app/backend/src/fastapi_app/models/contracts.py`
-- Create: one migration under `app/backend/src/alembic/versions/`
-- Test: `app/backend/src/fastapi_app/tests/test_migrations.py`
+**Files:** `models/contracts.py`, one migration, `tests/test_migrations.py`
 
-Add to `Contract`: `jumps` (nullable int), `reward_per_jump` (nullable float), and
-`route_security_tier` (nullable str — the per-row disclosure F008 §15.2 requires). All nullable:
-~9–10% of couriers can never have a jump count because an endpoint is a player structure, and that
-is structural.
+Two nullable integers on `Contract`, the two counts Decision 3 names:
 
-**What `jumps` means, stated here because every later task depends on it and "the default is
-high-security-preferred" does not by itself say.** `jumps` is the count for the route the contract
-would actually be flown on, and `route_security_tier` says which route that was. The three cases
-are exhaustive and MUST be implemented exactly as written:
+| Case | `shortest_jumps` | `high_sec_jumps` | Served `jumps` | Served `route_security_tier` |
+|---|---|---|---|---|
+| An all-high-sec route exists | shortest | shortest all-high-sec | the high-sec count | `high_sec` |
+| A route exists, but not in high-sec | shortest | NULL | the shortest count | `crosses_low_sec` |
+| No route, an unresolvable endpoint, or no map | NULL | NULL | null | null |
 
-| Case | `jumps` | `route_security_tier` |
-|---|---|---|
-| An all-high-sec route exists | the **high-sec** count | `'high_sec'` |
-| No high-sec route exists, but a route does | the **shortest** count | `'crosses_low_sec'` |
-| No route at all, **or** an endpoint is unresolvable | `NULL` | `NULL` |
+The middle row falls back rather than reporting unknown because a null-sec delivery is a real job
+with a real distance; hiding it would be worse than disclosing its tier. The last row folds three
+causes together, so UI copy must not name one. A reason field is deferred until a surface needs it.
 
-**The last row folds two different situations together, and the UI copy must respect that.** An
-endpoint that could not be resolved to a system (the player-owned-structure case) and a resolved
-pair with no gate route between them (EVE's map has four disconnected components — Pochven and two
-Jove pockets) both store NULL. v1 does NOT distinguish them: the jumps cell reads the same for
-both, and the copy stays generic ("no route available") rather than naming the structure cause,
-which would be a confident falsehood for the second. A `route_unknown_reason` column is **deferred,
-not rejected** — add it when a surface actually needs to tell the two apart.
+No third tier for null-sec: that needs the systems on the path, not its length, and a threshold
+nobody has chosen.
 
-The middle row is the case that would otherwise be silently invented by whoever implements it
-first. Falling back to the shortest count is deliberate: a null-sec delivery is a real courier
-contract with a real jump count, and storing NULL for it would hide it from the ranking entirely
-rather than disclose its risk — which is the opposite of what the per-row disclosure is for.
+No index. The figure is sorted on within the courier segment, a few hundred rows, which is how
+`reward_per_volume` already works.
 
-`route_security_tier` takes exactly those two non-NULL values, `'high_sec'` and
-`'crosses_low_sec'`. **Do NOT add a third tier for null-sec**: distinguishing low from null needs a
-second threshold nobody has chosen, and the disclosure's job is "did this leave high-sec," which
-two values answer. If a third tier is later wanted, that is a decision, not an implementation
-detail.
+**One migration** (DEPLOY-5: confirm `alembic heads` prints one line). Adding a nullable column is a
+catalogue change with no table rewrite, but it still takes an exclusive lock, so set `lock_timeout`
+(DEPLOY-4). The downgrade drops derived data that the next run rebuilds, so it needs no refusal
+guard; say so in the docstring.
 
-Index `reward_per_jump` — the courier tab sorts on it.
+### Task 2.2: Stamp the counts during ingestion
 
-**Migration rules this repo already enforces**, visible in the two prior migrations: a downgrade
-that could lose data states its refusal rather than failing incidentally; `SET lock_timeout` and
-`LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` precede any guard so the check and the alteration cannot
-be split by a concurrent writer; and the guard must render correctly under `alembic downgrade
---sql`. A downgrade here only drops columns, so no refusal guard is needed — but say so in the
-migration docstring rather than leaving the reader to infer it.
+**Files:** `services/background_aggregation.py`, `tests/services/test_background_aggregation.py`
 
-**Test:** extend the migration suite with a clean-downgrade test asserting the columns are gone,
-reading `information_schema.columns`, and asserting their PRESENCE first (TEST-15 — an empty result
-from a query that never could have matched is not evidence of absence). Restore head in a
-`finally`: `blank_migrated_sync_connection` is **session-scoped** (TEST-23), one database shared by
-every consumer.
+`_build_one_contract_row` adds both keys to every row, filled only for couriers: `bulk_upsert` takes
+its column set from the first row, so a batch led by a row without them would drop them for all.
 
-**Commit:** `feat(api): store courier jump counts and reward per jump`
+**Existing rows need no backfill.** Ingestion re-upserts every listed contract on every run, so live
+couriers gain counts on the first run after the map lands. Contracts no longer listed are not shown.
+Do not bump `ENRICHMENT_VERSION`: it re-fetches items, which is unrelated.
 
-### Task 2.2: Stamp jumps during ingestion
+**NULL overwrites on conflict (SQLA-5).** The counts are a pure function of two system ids, which are
+themselves protected by the station read-back, and of the committed map. A NULL therefore means the
+answer is now unknown, not that a lookup failed. Do not add them to `NAME_COLUMNS_PRESERVED_ON_NULL`.
 
-**Files:**
-- Modify: `app/backend/src/fastapi_app/services/background_aggregation.py`
-- Test: `app/backend/src/fastapi_app/tests/services/test_background_aggregation.py`
-
-**BEFORE starting work:** as Task 1.1.
-
-`_build_one_contract_row` already stamps `start_location_system_id` and `end_location_system_id`
-from the `station_to_system` map. Add the jump count and the ratio alongside them.
-
-**Step 1: Write the failing tests.** Five, and each names a distinct failure:
-
-```python
-async def test_a_high_sec_courier_stores_the_high_sec_count_and_says_so(db_session):
-    """Task 2.1's first row: jumps is the high-sec count, tier is 'high_sec'."""
-async def test_a_courier_with_no_high_sec_route_falls_back_to_the_shortest_count(db_session):
-    """Task 2.1's MIDDLE row, and the one an implementer will otherwise invent.
-    jumps is the shortest count and the tier says 'crosses_low_sec' — NOT NULL, which
-    would hide a real contract from the ranking instead of disclosing its risk."""
-async def test_a_courier_with_an_unresolvable_endpoint_stores_null_jumps_and_null_tier(db_session): ...
-async def test_a_same_system_courier_stores_zero_jumps_and_a_null_ratio(db_session):
-    """Zero jumps is a measurement; reward/0 is undefined, not infinity."""
-async def test_a_courier_ESI_sent_no_reward_for_stores_a_null_ratio(db_session):
-    """ESI marks `reward` optional, so the NUMERATOR can be absent as easily as the
-    denominator (TEST-22 — reconcile the writer against the spec's `required` array,
-    not against payloads the author has happened to see). A jump count still stores;
-    only the ratio is NULL."""
-async def test_a_non_courier_contract_carries_the_keys_with_null_values(db_session):
-    """"Never gets a jump count" means NULL values, never absent keys.
-
-    bulk_upsert derives the updated column set from values[0], so a batch whose first
-    row omits these three keys writes none of them for ANY row in that batch — an
-    order-dependent data loss that appears only when a non-courier sorts first. Every
-    row carries all three keys; couriers fill them."""
-
-async def test_a_mixed_batch_led_by_a_non_courier_still_stores_the_couriers_jumps(db_session):
-    """The batch-order hazard above, exercised: a non-courier FIRST and a courier
-    second, in one _process_contracts call."""
-async def test_a_re_sighted_courier_whose_route_CHANGED_updates_all_three_columns(db_session):
-    """The upsert's ON CONFLICT arm is the path production uses — every contract is
-    re-fetched each run, so a fresh insert exercises the arm that runs once in a
-    contract's life and skips the one that runs hourly (TEST-26).
-
-    The second sighting must carry a DIFFERENT destination, so the three derived
-    columns have to change. Re-writing identical values passes even when jumps,
-    reward_per_jump and route_security_tier are absent from the conflict update
-    entirely — the stale-derived-data bug this test exists to catch.
-
-    Assert all three move together: a contract whose route changed but whose stored
-    tier still describes the old one is worse than no tier at all."""
-```
-
-**Step 2–4:** RED for the right reason, implement, GREEN. **When a TDD test goes GREEN
-immediately, or RED on the first try, verify the REASON before believing it.**
-
-**Step 5: Mutation-verify** three things separately, because they fail differently: remove the
-divide-by-zero guard (the same-system test must go red, the others green); make the tier always
-`'high_sec'` (only the fall-back test goes red); and make the fall-back store NULL instead of the
-shortest count (again only the fall-back test). A single mutation covering all three would not
-show that each is independently constrained.
-
-**Step 6: Commit.** `feat(api): stamp jump counts and reward per jump during ingestion`
-
-**Do NOT** add `jumps` to `NAME_COLUMNS_PRESERVED_ON_NULL`. A NULL jump count means the route is
-not resolvable *this run*, and that is a fact about the contract, not a degraded lookup to be
-papered over — the same reasoning that keeps `date_completed` out of that set (TEST-26's entry
-records what happened when a column was added to it for plausible-sounding reasons).
-
-### Task 2.3: Cache the pair→jumps lookup
-
-**Files:**
-- Modify: `app/backend/src/fastapi_app/services/background_aggregation.py`
-- Test: `app/backend/src/fastapi_app/tests/services/test_background_aggregation.py`
-
-**BEFORE starting work:** as Task 1.1.
-
-Under the vendored-graph option this is an in-process memo per run, not a table: BFS over ~8,490
-nodes is cheap, but recomputing the same pair once per contract is waste with no upside.
-
-**Test:** result equality cannot see a memo at all — the same answer comes back either way
-(TEST-25: pick an observable that DIFFERS under the mutation). Count the route computations
-instead: wrap the jump function, feed **two distinct pairs each appearing on two contracts**, and
-assert exactly two computations for four contracts. Two distinct pairs, not one, because with a
-single pair a memo and a per-contract cache are indistinguishable (TEST-24).
-
-**Decide and state the key normalization.** Jumps are symmetric, so `(A, B)` and `(B, A)` are the
-same question. Normalize the key to a sorted tuple and add a case proving a reversed pair reuses
-the memo — or, if you deliberately do not normalize, say why in the docstring. Leaving it
-unstated is how two callers get different answers for one route.
-
-**Commit:** `perf(api): memoize jump counts per system pair within a run`
-
-**After completing Phase 2:** review the batch once, per the rule above.
+**Tests:** each table row above; a same-system courier (0); a non-courier (NULL); a mixed batch led by
+a non-courier; a re-sighted courier whose destination changed; a courier stored before the map
+existed; and ingestion with no map at all.
 
 ---
 
 ## Phase 3 — API surface
 
-**Execution Status:** ⏸ DEFERRED pending Phase 2 shipping (jump counts persisted on contract
-rows). See Phase 2's Execution Status banner above.
+**Execution Status:** ⬜ Not started.
 
 ### Task 3.1: Expose the fields and the sorts
 
@@ -658,8 +419,10 @@ rows). See Phase 2's Execution Status banner above.
 
 **BEFORE starting work:** as Task 1.1.
 
-Add `jumps`, `reward_per_jump` and `route_security_tier` to the contract response schema, and
-`reward_per_jump` to `SortableContractFields` beside the existing `reward_per_volume`.
+Add `jumps`, `shortest_jumps`, `reward_per_jump` and `route_security_tier` to the contract response
+schema, all optional, and `jumps` and `reward_per_jump` to `SortableContractFields` beside the
+existing `reward_per_volume`. The ratio is `reward / jumps`, NULL at zero jumps, computed in SQL for
+the sort and once more for the row, exactly as `reward_per_volume` is.
 
 **The NULL-placement decision is the spec's Decision 4(a) and is not the executor's to re-open:**
 unknown-jump rows sort **last under ascending and descending alike**. That deliberately breaks sort
@@ -711,8 +474,7 @@ change, the service change, the tests, and both regenerated files:
 
 ## Phase 4 — Courier tab
 
-**Execution Status:** ⏸ DEFERRED pending Phase 3 shipping (the fields present in the generated
-typed client). See Phase 3's Execution Status banner above.
+**Execution Status:** ⬜ Not started.
 
 ### Task 4.1: The jumps and ISK/jump cells
 
@@ -746,6 +508,9 @@ it('renders no rate where the server derived none', () => {
   expect(formatRewardPerJump(null)).toBe('—')
 })
 ```
+
+An unknown count carries the hint "Jump count unknown", which holds for all three causes in Task
+2.1's last row.
 
 **Commit:** `feat(web): render courier jumps and ISK per jump`
 
@@ -806,6 +571,25 @@ npx eslint . && npx tsc -b && npm run test && npm run test:future-clock && npm r
 it. Same for `package-lock.json` unless a dependency change is deliberate.
 
 **After completing Phase 4:** review the batch once, per the rule above.
+
+---
+
+## Phase 5 — Full crawl and acceptance
+
+**Execution Status:** ⛔ NEEDS SAM — blocked on a User-Agent contact, which is Sam's to supply. The
+commands are in [the notice at the top](#not-user-complete-until-the-full-crawl-is-run).
+
+**Files:**
+- Create (by the script): `app/backend/src/fastapi_app/data/solar_systems.tsv` and
+  `solar_systems.provenance.json`
+- Test: `app/backend/src/fastapi_app/tests/services/test_solar_system_map_acceptance.py`, written in
+  Phase 1; it skips with an explicit reason while the file is absent
+
+The expected figures were measured on 2026-08-10 from a different source (see
+[the spec's edge-list findings](../specs/2026-08-10-reward-per-jump-spec.md#phase-0-task-01--the-edge-list-actually-fetched-2026-08-10)),
+so they are an independent check on the crawl. **If one fails, stop and find out why** before changing
+an expectation: CCP does occasionally add stargates, and that is a legitimate reason, but it has to be
+the actual one.
 
 ---
 

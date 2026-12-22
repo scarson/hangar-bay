@@ -1,10 +1,12 @@
-<!-- ABOUTME: Spec for courier reward-per-jump, asking Sam four decisions and recording what is already settled. -->
+<!-- ABOUTME: Spec for courier reward-per-jump: the four decisions, how each was settled, and the reasoning. -->
 <!-- ABOUTME: The jump-count data source is the architectural one; the rest follow from it. -->
 
 # Reward per jump — spec
 
 **Date:** 2026-08-10
-**Status:** **Awaiting Sam's decision. Nothing here is implemented.**
+**Status:** **Decided 2026-12-22.** All four decisions are settled; see
+[Decisions recorded](#decisions-recorded-2026-12-22). The sections below keep the original argument,
+including the options that were not taken.
 **Supersedes nothing.** It consumes two prior artifacts and does not restate them:
 
 - [`2026-08-01-courier-route-jumps-spike.md`](2026-08-01-courier-route-jumps-spike.md) — the bounded
@@ -15,6 +17,55 @@
 - **F008 spec §15.2** (`design/features/F008-Type-Aware-Contract-Browsing.md`, "Policy: courier
   contracts") — the decision that couriers are first-class, plus the list of facts the follow-on
   inherits and the display rules it is required to settle explicitly.
+
+---
+
+## Decisions recorded (2026-12-22)
+
+| Decision | Outcome |
+|---|---|
+| 1 — where jump counts come from | **Our own graph search, over a map built from ESI's universe endpoints** by a codegen script, the way `app/frontend/web/scripts/generate-regions.mjs` builds the region list. Not Fuzzwork's dump, and not ESI's `/route/` at runtime. |
+| 2 — the ESI compatibility interaction | Moot for `/route/`, which nothing calls. It returns in a different form: see the removal note below. |
+| 3 — which counts to store | The recommendation: two, `shortest` and `high_sec_only`. |
+| 4 — display rules | The recommendation: unknown sorts last in both directions; unknown reads "—" and zero reads "0"; disclosure is two-tier. |
+
+**What Decision 1 changes in the argument below.** §2's Option B assumed a vendored third-party CSV,
+and its open licensing question was about redistributing Fuzzwork's file. Taking the map from CCP's
+own API removes the third party. The rest of the case for Option B stands unchanged: our
+`high_sec_only` count is a true shortest path where ESI's `secure` is an upper bound.
+
+One licensing question is narrower but not closed: CCP's developer agreement grants use and
+distribution of game data "within an Application" and says nothing about source repositories. The
+committed `regions.ts` already rests on the same reading.
+
+**CCP has already removed the source routes from its newest compatibility date.** From `2026-11-19`
+the static `/universe/systems`, `/universe/systems/{id}`, `/universe/stargates/{id}` and
+`/universe/constellations/{id}` routes are gone; CCP's replacement is the Static Data Export (SDE)
+over HTTP. They still answer at `2026-07-21`, the date this project sends, and CCP has published no
+end date for that. So the data path is three parts that meet only at a file:
+
+1. **Fetch** — source-specific, and the only part that knows ESI exists
+   (`app/backend/tools/route_graph/esi_source.py`).
+2. **Data file** — `solar_systems.tsv` plus a provenance sidecar, in a format that names no source
+   concept ([format reference](../../../app/backend/src/fastapi_app/data/README.md)).
+3. **Loader and search** — `fastapi_app/services/route_graph.py`, which reads the file and nothing else.
+
+Moving to the SDE later replaces the first part alone.
+
+**The full crawl has not been run.** It is roughly 8,500 systems and 14,000 stargates, and CCP asks
+clients to identify themselves with a contact, which is Sam's to supply. Until it is run and its
+output committed there is no map, every jump count is unknown, and the courier tab shows "—" in both
+columns. That is a supported state, not an error.
+
+**Two refinements to the recommendations, made while implementing them:**
+
+- **The two counts are what is stored; everything else is derived from them.** §6 proposed storing
+  one selected `jumps` figure plus the ratio and the tier, which would have dropped the second count
+  Decision 3 keeps. `jumps`, `reward_per_jump` and `route_security_tier` are computed on read, as
+  `reward_per_volume` already is, so they cannot disagree with the counts behind them.
+- **Unknown has a third cause: no map.** §5(b)'s suggested copy, "no route available", would be a
+  claim about New Eden when the truth is that the map has not been generated. The copy is
+  "Jump count unknown", which is true of all three causes.
 
 ---
 
