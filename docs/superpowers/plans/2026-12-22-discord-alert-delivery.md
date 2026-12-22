@@ -13,7 +13,7 @@
 |---|---|
 | 1. Parse webhook URLs | Done |
 | 2. Keep webhook tokens out of logs | Done |
-| 3. Schema | Not started |
+| 3. Schema | Done |
 | 4. Send safely | Not started |
 | 5. Build the message | Not started |
 | 6. Webhook API | Not started |
