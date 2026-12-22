@@ -1,5 +1,6 @@
 # ABOUTME: Writes the solar-system map file and its provenance sidecar, whatever the source.
 # ABOUTME: The format is documented in src/fastapi_app/data/README.md, next to the output.
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -56,6 +57,7 @@ def write_solar_systems(
         + " ".join(str(neighbour) for neighbour in sorted(s.neighbour_ids))
         for s in ordered
     ]
+    content = ("\n".join([HEADER, *rows]) + "\n").encode("utf-8")
     sidecar = {
         "format_version": FORMAT_VERSION,
         "source": provenance.source,
@@ -66,8 +68,9 @@ def write_solar_systems(
         "system_count": len(ordered),
         "connected_system_count": sum(1 for s in ordered if s.neighbour_ids),
         "link_count": sum(len(s.neighbour_ids) for s in ordered) // 2,
+        "content_sha256": hashlib.sha256(content).hexdigest(),
     }
-    path.write_text("\n".join([HEADER, *rows]) + "\n", encoding="utf-8", newline="\n")
+    path.write_bytes(content)
     path.with_suffix(".provenance.json").write_text(
         json.dumps(sidecar, indent=2) + "\n", encoding="utf-8", newline="\n"
     )

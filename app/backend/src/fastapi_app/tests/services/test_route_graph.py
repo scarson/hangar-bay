@@ -1,5 +1,6 @@
 # ABOUTME: Tests the solar-system map loader and jump-count search on small hand-built maps.
 # ABOUTME: The real map's known distances are checked in test_solar_system_map_acceptance.py.
+import hashlib
 import json
 import logging
 
@@ -220,6 +221,8 @@ def _write_map(
 ):
     path = directory / "solar_systems.tsv"
     path.write_bytes((newline.join([header, *rows]) + newline).encode())
+    # Always matches the rows given, so that a test of any other rule reaches that rule.
+    written = "\n".join([header, *rows]) + "\n"
     fields = {
         "format_version": 1,
         "complete": True,
@@ -228,6 +231,7 @@ def _write_map(
         "generated_at": "2026-12-22T00:00:00+00:00",
         "system_count": len(rows),
         "link_count": 2,
+        "content_sha256": hashlib.sha256(written.encode()).hexdigest(),
     }
     fields.update(provenance)
     (directory / "solar_systems.provenance.json").write_text(json.dumps(fields))
@@ -283,7 +287,7 @@ def test_an_empty_file_makes_every_count_unknown(tmp_path, caplog, content):
         # A one-constellation proof run would report real routes as non-existent.
         (VALID_ROWS, {"complete": False}, "partial"),
         (VALID_ROWS, {"format_version": 2}, "format version"),
-        # A truncated checkout or a hand edit.
+        # A writer that recorded a size it did not write.
         (VALID_ROWS[:-1], {"system_count": 4}, "system"),
         (VALID_ROWS, {"link_count": 3}, "link"),
         # A neighbour with no row has no security status, so it would silently fail the
@@ -303,6 +307,26 @@ def test_an_unusable_file_makes_every_count_unknown(
     _assert_unusable(path, caplog, logging.ERROR, reason)
 
 
+@pytest.mark.parametrize(
+    "written, damaged",
+    [
+        # Still a well-formed map with the same rows and links: only the hash can tell.
+        ("1\t0.9\t", "1\t0.09\t"),
+        ("3\t1.0\t1", "3\t1.0\t1 "),
+        ("9\t-0.99\t\n", ""),
+    ],
+    ids=["a security value", "whitespace alone", "a lost row"],
+)
+def test_a_map_changed_after_it_was_written_is_refused(
+    tmp_path, caplog, written, damaged
+):
+    path = _write_map(tmp_path)
+    content = path.read_text()
+    assert content.count(written) == 1
+    path.write_text(content.replace(written, damaged))
+    _assert_unusable(path, caplog, logging.ERROR, "content")
+
+
 def test_a_different_header_is_not_read_as_this_format(tmp_path, caplog):
     path = _write_map(tmp_path, header="solarSystemID\tsecurity\tneighbours")
     _assert_unusable(path, caplog, logging.ERROR, "header")
@@ -317,6 +341,15 @@ def test_a_map_without_readable_provenance_is_not_trusted(tmp_path, caplog, side
     else:
         provenance.write_text(sidecar)
     _assert_unusable(path, caplog, logging.ERROR, "provenance")
+
+
+def test_a_map_whose_provenance_records_no_hash_is_not_trusted(tmp_path, caplog):
+    path = _write_map(tmp_path)
+    provenance = tmp_path / "solar_systems.provenance.json"
+    fields = json.loads(provenance.read_text())
+    del fields["content_sha256"]
+    provenance.write_text(json.dumps(fields))
+    _assert_unusable(path, caplog, logging.ERROR, "content_sha256")
 
 
 def test_the_process_loads_the_committed_file_once(tmp_path, monkeypatch, caplog):

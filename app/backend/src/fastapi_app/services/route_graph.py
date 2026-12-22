@@ -1,5 +1,6 @@
 # ABOUTME: Counts stargate jumps between solar systems, over the committed map in fastapi_app/data/.
 # ABOUTME: Reads only that file (format: data/README.md); with no usable file every count is unknown.
+import hashlib
 import json
 import logging
 import math
@@ -122,9 +123,15 @@ class SolarSystemMap:
 def _read_provenance(path: Path) -> dict:
     try:
         provenance = json.loads(path.read_text(encoding="utf-8"))
-        version, complete, _, _ = (
+        version, complete, _, _, _ = (
             provenance[key]
-            for key in ("format_version", "complete", "system_count", "link_count")
+            for key in (
+                "format_version",
+                "complete",
+                "system_count",
+                "link_count",
+                "content_sha256",
+            )
         )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise UnusableMap(f"its provenance file is unreadable: {exc!r}") from exc
@@ -133,6 +140,17 @@ def _read_provenance(path: Path) -> dict:
     if complete is not True:
         raise UnusableMap("it is a partial map")
     return provenance
+
+
+def _check_content(text: str, provenance: dict) -> None:
+    """The map must be exactly what the writer wrote. A changed security value breaks no
+    other rule, yet reroutes everything through that system.
+
+    `text` has been read with line endings normalized to the writer's, so a checkout that
+    converted them still matches.
+    """
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != provenance["content_sha256"]:
+        raise UnusableMap("its content is not what its provenance file recorded")
 
 
 def _read_rows(lines: list[str]) -> tuple[dict[int, float], dict[int, frozenset[int]]]:
@@ -185,7 +203,7 @@ def load_solar_system_map(path: Path) -> SolarSystemMap:
     them must not cost the ingestion run. Each outcome logs exactly one line.
     """
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         logger.warning(
             "Courier jump counts are unknown: %s has not been generated "
@@ -197,12 +215,14 @@ def load_solar_system_map(path: Path) -> SolarSystemMap:
         logger.error("Courier jump counts are unknown: %s is unreadable: %r", path, exc)
         return SolarSystemMap({}, {})
 
+    lines = text.splitlines()
     if not any(lines[1:]):
         logger.warning("Courier jump counts are unknown: %s is empty.", path)
         return SolarSystemMap({}, {})
 
     try:
         provenance = _read_provenance(path.with_suffix(".provenance.json"))
+        _check_content(text, provenance)
         security, neighbours = _read_rows(lines)
         _check_links(neighbours)
         _check_counts(neighbours, provenance)

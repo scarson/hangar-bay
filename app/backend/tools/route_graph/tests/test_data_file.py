@@ -1,5 +1,6 @@
 # ABOUTME: Tests the solar-system map writer, including that the application's loader reads its output.
 # ABOUTME: The format itself is documented in src/fastapi_app/data/README.md.
+import hashlib
 import json
 from datetime import datetime, timezone
 
@@ -56,6 +57,7 @@ def test_the_sidecar_records_where_the_map_came_from_and_its_size(tmp_path):
         "system_count": 4,
         "connected_system_count": 3,
         "link_count": 2,
+        "content_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
     }
 
 
