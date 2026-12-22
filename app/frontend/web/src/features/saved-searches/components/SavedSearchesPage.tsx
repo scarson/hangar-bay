@@ -147,8 +147,10 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
     if (remove.isError) remove.reset()
   }
   const renameFailure = rename.error !== null ? rowFailureMessage('rename', rename.error) : null
-  const failure =
-    renameFailure ?? (remove.error !== null ? rowFailureMessage('delete', remove.error) : null)
+  const deleteFailure = remove.error !== null ? rowFailureMessage('delete', remove.error) : null
+  // Both can stand at once: a delete can fail while a failed rename is being
+  // corrected. One message is enough when they say the same thing.
+  const failures = [...new Set([renameFailure, deleteFailure])].filter((message) => message !== null)
   const failureId = `saved-search-failure-${saved.id}`
 
   const apply = () =>
@@ -239,9 +241,9 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
       ) : null}
       {/* Beside the rename form and the confirmation, not inside either: a failure
           can land after its own controls have closed. */}
-      {failure !== null ? (
+      {failures.length > 0 ? (
         <p id={failureId} role="alert" aria-live="polite" className="w-full text-xs text-danger">
-          {failure}
+          {failures.join(' ')}
         </p>
       ) : null}
     </li>

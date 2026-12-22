@@ -321,6 +321,23 @@ describe('SavedSearchesPage row failures', () => {
     expect(writes()).toHaveLength(1)
   })
 
+  it('shows a delete failure that arrives while a rename failure is on the row', async () => {
+    let failDelete: (() => void) | undefined
+    const write: { answer: Answer } = {
+      answer: () => new Promise<Response>((resolve) => { failDelete = () => resolve(jsonResponse({ detail: 'boom' }, 500)) }),
+    }
+    const { first } = await openRows(write)
+    await confirmDelete(first)
+    await waitFor(() => expect(failDelete).toBeDefined())
+    write.answer = () => jsonResponse({ detail: 'duplicate' }, 409)
+    await submitRename(first, 'Second search')
+    expect(await first.findByRole('alert')).toHaveTextContent('A saved search with that name already exists.')
+
+    failDelete!()
+    await waitFor(() => expect(first.getByRole('alert')).toHaveTextContent('Could not delete this search. Try again.'))
+    expect(first.getByRole('alert')).toHaveTextContent('A saved search with that name already exists.')
+  })
+
   describe('a rename cancelled while its request is in flight', () => {
     /** Submits a rename that answers only when told to, then cancels it. */
     async function cancelRenameInFlight() {
