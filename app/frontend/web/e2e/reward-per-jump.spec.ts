@@ -44,10 +44,12 @@ test('each courier row says how far, and along which kind of route', async ({ pa
   await page.goto(COURIERS_URL)
   await expect(rowLinks(page)).toHaveCount(COURIER_CONTRACTS.length)
 
-  await expect(await cellUnder(page, LONG_WAY_ROUND, 'Jumps')).toHaveText('34High-sec')
+  await expect(await cellUnder(page, LONG_WAY_ROUND, 'Jumps')).toHaveText(
+    '34High-sec. Shortest route is 11 jumps, not all high-sec',
+  )
   await expect(await cellUnder(page, LONG_WAY_ROUND, 'Reward/jump')).toHaveText('3,529,412')
 
-  await expect(await cellUnder(page, THROUGH_LOW_SEC, 'Jumps')).toHaveText('9Leaves high-sec')
+  await expect(await cellUnder(page, THROUGH_LOW_SEC, 'Jumps')).toHaveText('9Not all high-sec')
   await expect(await cellUnder(page, THROUGH_LOW_SEC, 'Reward/jump')).toHaveText('5,000,000')
 
   await expect(await cellUnder(page, UNKNOWN_DISTANCE, 'Jumps')).toHaveText('—Jump count unknown')
@@ -55,6 +57,29 @@ test('each courier row says how far, and along which kind of route', async ({ pa
 
   // High-sec is not a promise of safety, so the page may never make one.
   await expect(page.getByRole('region', { name: 'Contract results' }).getByText(/safe/i)).toHaveCount(0)
+})
+
+test('hidden explanations in a long list do not stretch the page', async ({ page }) => {
+  // The rows scroll inside their own box. Visually hidden text is absolutely positioned,
+  // so without a positioned cell around it, it escapes that box and lengthens the page.
+  const rows = Array.from({ length: 50 }, (_, i) => ({
+    ...(i % 2 ? UNKNOWN_DISTANCE : LONG_WAY_ROUND),
+    contract_id: 990_000 + i,
+  }))
+  await interceptContractList(page, pageOf(rows))
+  await page.goto(COURIERS_URL)
+  await expect(rowLinks(page)).toHaveCount(rows.length)
+
+  const overflow = await page.evaluate(() => {
+    const app = document.querySelector('#root')!.getBoundingClientRect()
+    const root = document.documentElement
+    return {
+      below: root.scrollHeight - Math.max(root.clientHeight, Math.ceil(app.bottom + scrollY)),
+      right: root.scrollWidth - root.clientWidth,
+    }
+  })
+  expect(overflow.below).toBeLessThanOrEqual(0)
+  expect(overflow.right).toBeLessThanOrEqual(0)
 })
 
 for (const { header, field, first, firstOrder, thenOrder } of [

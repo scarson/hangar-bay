@@ -255,16 +255,17 @@ export const AUCTION_COLUMNS: Column[] = [
 /**
  * What each tier says about the counted route. Neither says "safe": staying in
  * high-sec is a fact about the systems on the way, not a promise about the trip.
+ * The second covers a route that dips out of high-sec and one that was never in it.
  */
 const TIER_LABELS: Record<RouteSecurityTier, string> = {
   high_sec: 'High-sec',
-  crosses_low_sec: 'Leaves high-sec',
+  crosses_low_sec: 'Not all high-sec',
 }
 
 /**
  * A distance never appears without the kind of route it was counted along. Where
- * keeping to high-sec is the long way round, the label's title gives the shortest
- * count too.
+ * keeping to high-sec is the long way round, the label gives the shortest count too:
+ * as a title for a pointer, and as visually hidden text for a screen reader.
  */
 function jumpsCell(contract: Contract): ReactNode {
   const { jumps, shortest_jumps: shortest, route_security_tier: tier } = contract
@@ -278,7 +279,7 @@ function jumpsCell(contract: Contract): ReactNode {
   }
   const detour =
     shortest != null && shortest < jumps
-      ? `Shortest route is ${formatJumps(shortest)} jumps, leaving high-sec`
+      ? `Shortest route is ${formatJumps(shortest)} jumps, not all high-sec`
       : undefined
   return (
     <>
@@ -286,6 +287,7 @@ function jumpsCell(contract: Contract): ReactNode {
       {tier ? (
         <div className="text-xs whitespace-nowrap text-ink-faint" title={detour}>
           {TIER_LABELS[tier]}
+          {detour ? <span className="sr-only">. {detour}</span> : null}
         </div>
       ) : null}
     </>
@@ -349,7 +351,9 @@ export const COURIER_COLUMNS: Column[] = [
     label: 'Jumps',
     sortField: 'jumps',
     align: 'right',
-    cellClass: 'text-data text-ink-dim',
+    // relative: the cell's visually hidden text is absolutely positioned, and with
+    // no positioned ancestor it escapes the table's scroll box and lengthens the page.
+    cellClass: 'relative text-data text-ink-dim',
     cell: jumpsCell,
   },
   {

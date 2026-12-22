@@ -1457,15 +1457,14 @@ describe('per-segment column sets', () => {
       reward_per_jump: 1_234_567,
     })
 
-    expect(jumps).toHaveTextContent(/^34High-sec$/)
-    expect(within(jumps).getByText('High-sec')).toHaveAttribute(
-      'title',
-      'Shortest route is 11 jumps, leaving high-sec',
-    )
+    // In the text as well as the title: a title reaches neither a keyboard, a touch
+    // screen, nor most screen readers.
+    expect(jumps).toHaveTextContent(/^34High-sec\. Shortest route is 11 jumps, not all high-sec$/)
+    expect(within(jumps).getByTitle('Shortest route is 11 jumps, not all high-sec')).toBeVisible()
     expect(rate).toHaveTextContent(/^1,234,567$/)
   })
 
-  it('says when the only route leaves high-sec', async () => {
+  it('says when no route stays in high-sec', async () => {
     const { jumps } = await distanceCells({
       jumps: 42,
       shortest_jumps: 42,
@@ -1473,9 +1472,20 @@ describe('per-segment column sets', () => {
       reward_per_jump: 1_904_762,
     })
 
-    expect(jumps).toHaveTextContent(/^42Leaves high-sec$/)
+    expect(jumps).toHaveTextContent(/^42Not all high-sec$/)
     // The count is already the shortest, so there is no other route to mention.
-    expect(within(jumps).getByText('Leaves high-sec')).not.toHaveAttribute('title')
+    expect(within(jumps).getByText('Not all high-sec')).not.toHaveAttribute('title')
+  })
+
+  it('does not claim that a delivery within one low-sec system leaves high-sec', async () => {
+    const { jumps } = await distanceCells({
+      jumps: 0,
+      shortest_jumps: 0,
+      route_security_tier: 'crosses_low_sec',
+      reward_per_jump: null,
+    })
+
+    expect(jumps).toHaveTextContent(/^0Not all high-sec$/)
   })
 
   it('shows a delivery within one system as zero jumps with no rate', async () => {
