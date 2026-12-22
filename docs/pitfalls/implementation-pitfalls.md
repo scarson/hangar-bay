@@ -29,7 +29,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5 | §4.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-6 | §4.C |
 | 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6 | §5.C |
 | 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
@@ -422,6 +422,20 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Stands:** **Open, not urgent.** We send `2026-07-21`, where every route is still served. CCP has published no end date for older compatibility dates; its [versioning post](https://developers.eveonline.com/blog/changing-versions-v42-was-getting-out-of-hand) of 2025-07-10 says only that "we will aim to maintain at least one year's backwards compatibility", with exceptions announced separately. The monitor's snapshot records the six affected endpoints as absent in its newest view only, and `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a date bump ever carries that absence into the view we depend on.
 
+### ESI-6: A contract's `price` is not what it costs when the contract also requests items
+
+**The Flaw:** An item exchange can ask for items as well as ISK. ESI reports the ISK in `price` on the contract and the items as rows of the separate items route with `is_included: false`, so nothing on the contract itself says the price is partial. Code that reads `price` alone, or that correctly restricts itself to offered items and stops there, states half of the cost as if it were all of it.
+
+**Why It Matters:** The error favours the trap. A contract offering an Orca for 1 ISK plus 494 PLEX is the cheapest Orca on a price sort and passes every max-price check, so the worst offer on the market is presented as the best one, in the list and in a watcher's alert.
+
+**The Fix:**
+*   Wherever a contract's price is shown or sent, say when it also requests items. API clients read `requested_item_row_count`; backend code uses a correlated EXISTS on `is_included = false` (`watchlist_matcher._requests_items`), not a second join, which would multiply rows (SQLA-3).
+*   State the fact, not the count: one row can hold 494 PLEX, so "+ 1 item" understates it.
+*   Keep "none requested" apart from "not known". A contract whose items are not fetched has no rows of either kind, and `requested_item_row_count` is NULL for it rather than 0.
+*   Treat a price comparison as a separate decision. Sorting, max-price filters and watchlist bounds still compare the ISK figure only.
+
+**Where It Bit Us:** The contract list and the watchlist alerts, found on a live contract on 2026-12-22. F008 Criterion 6.3 already required requested items to be summarized separately, but only the "never merged" half was built: every derived field excluded them and none reported them.
+
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
 **The Flaw:** `Number('   ')` is `0`. A junk filter written as `typeof v === 'string' && v !== '' ? Number(v) : NaN` therefore lets a whitespace-only value through as a legitimate zero. Where 0 is itself a valid value for the field — every numeric query param here: `min_price`, `max_price`, `min_runs`, `min_me`, `min_te` and their maxima — nothing downstream can tell the accident from a deliberate zero.
@@ -447,6 +461,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A conclusion about what ESI does or does not offer is drawn from a spec fetched with an explicit `X-Compatibility-Date`** — a header-less fetch answers for the oldest published date, currently 2020-01-01 (ESI-4)
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
+- [ ] **Every place that shows, sends or compares a contract's price accounts for requested items** — the ISK figure is only part of the cost when any item row has `is_included = false` (ESI-6)
 
 ---
 
@@ -638,6 +653,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 
 - Added DEPLOY-7. Recorded pre-emptively. Two independent plan reviews on the same day found the same mistake, one in the ingestion topology plan and one in the static data migration plan: each promised a rollback to the previous SHA for a change that carried a migration.
 
+## 2026-12-22 — ESI-6 added: a contract's price is partial when it also requests items
+
+- Added ESI-6. It earned an entry because the same omission was made independently in two places, the list and the alert text, and each new surface that quotes a price can repeat it.
+
 ## 2026-12-22 — ESI-5 added: static universe lookups removed at compatibility date 2026-11-19
 
 - Added ESI-5. The spec monitor had been red since 2026-11-20 with six `ENDPOINT_MISSING` notes, all in its newest-date view. The snapshot now accepts them as advance notice, because the date we send still serves every route.
@@ -791,6 +810,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-3 | ESI omits fields rather than sending falsy values; `== False` matches nothing | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-4 | No `X-Compatibility-Date` pins the client to the oldest published date | MEDIUM | VALIDATED | External Integrations (ESI) |
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
+| ESI-6 | A contract's `price` is not what it costs when the contract also requests items | HIGH | VALIDATED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |
@@ -799,6 +819,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-6 | Dependabot does not index pdm.lock; backend deps need a direct OSV/pip-audit pass | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-7 | Rolling back to a SHA that lacks an applied migration aborts the deploy with the faulty code live | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
+| WEB-2 | A formatter borrowed from another quantity rounds a measurement into a false claim | MEDIUM | VALIDATED | Frontend State & Rendering |
 | ORCH-1 | Analysis Dispatches Must Persist Findings | HIGH | VALIDATED | Orchestration |
 
 Severity levels: `CRITICAL` (production data loss / security), `HIGH` (correctness bug under predictable conditions), `MEDIUM` (correctness bug under edge cases), `LOW` (cleanliness / clarity / dev-loop hazard).
