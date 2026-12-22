@@ -310,10 +310,10 @@ async def test_callback_upsert_integrity_error_rolls_back_not_500(
     # miniature: two concurrent same-character callbacks both insert character_id
     # -> IntegrityError.
     #
-    # auth_client's default get_db override returns the begin()-wrapped db_session,
-    # which never runs get_db's post-yield commit — the exact step that 500s. So
-    # model production get_db faithfully here: a plain session (no begin() wrapper)
-    # that commits after the request and rolls back + re-raises on error, on the
+    # auth_client's default get_db override returns the test's own db_session, which
+    # never runs get_db's post-yield commit — the exact step that 500s. So model
+    # production get_db faithfully here: a separate session that commits after the
+    # request and rolls back + re-raises on error, on the
     # same test engine (tables already created by the db_session fixture).
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -458,6 +458,32 @@ async def test_login_is_committed_before_its_session_exists(auth_client, configu
         await auth_client.get("/auth/sso/callback", params={"state": state, "code": "C"}, follow_redirects=False)
 
     assert owners_seen == ["OWN1", "OWN2"]
+
+
+@pytest.mark.asyncio
+async def test_login_without_a_session_store_redirects_error_and_keeps_the_transfer(auth_client, configured_sso, httpx_mock, rsa_keypair, monkeypatch, db_session):
+    """The login commits first, so a transfer is recorded even when no session can be made."""
+    from fastapi_app.api import auth as auth_api
+    from fastapi_app.models import User
+    priv, pub = rsa_keypair
+    _inject_jwks(monkeypatch, pub)
+    db_session.add(User(character_id=91000001, character_name="Sesta Hound", owner_hash="OWN1"))
+    await db_session.commit()
+
+    async def session_store_down(*args, **kwargs):
+        raise ConnectionError("valkey unavailable")
+
+    monkeypatch.setattr(auth_api, "create_session", session_store_down)
+    httpx_mock.add_response(url=TOKEN_URL, json={"access_token": _sign_access_token(priv, owner="OWN2"), "expires_in": 1200, "token_type": "Bearer"})
+    await _seed_state(auth_client, state="s1")
+    auth_client.cookies.set("hb_sso_state", "s1")
+    resp = await auth_client.get("/auth/sso/callback", params={"state": "s1", "code": "C"}, follow_redirects=False)
+
+    assert resp.status_code == 302 and "sso=error" in resp.headers["location"]
+    assert settings.SESSION_COOKIE_NAME not in resp.cookies
+    async with AsyncSession(db_session.bind) as other_connection:
+        assert await other_connection.scalar(
+            select(User.owner_hash).where(User.character_id == 91000001)) == "OWN2"
 
 
 @pytest.mark.asyncio

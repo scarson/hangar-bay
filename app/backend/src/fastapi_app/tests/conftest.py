@@ -78,10 +78,11 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-    # Closing the session rolls back whatever the test left uncommitted.
     session_maker = async_sessionmaker(engine, expire_on_commit=False)
     async with session_maker() as session:
         yield session
+        # Writes rows a test added but never flushed, so an invalid one fails its test.
+        await session.commit()
 
     # Drop all tables after the test is done.
     async with engine.begin() as conn:
