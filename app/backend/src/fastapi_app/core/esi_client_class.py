@@ -3,15 +3,16 @@ import json
 import logging
 import math
 import re
+from dataclasses import dataclass
 from functools import partial
-from typing import Any, Awaitable, Callable, Dict, List, Optional
-from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
 import redis.asyncio as aioredis
 
-from .exceptions import ESIRequestFailedError
+from .exceptions import ESIRequestFailedError, ESISweepInconsistentError
 from .config import Settings
 from .metrics import esi_requests_total
 
@@ -26,6 +27,13 @@ RATE_LIMIT_SLEEP_CEILING = 60.0
 
 # TTL for a page whose response describes no freshness lifetime we can read.
 DEFAULT_CACHE_TTL_SECONDS = 600
+
+# A region list is replaced as a whole when it expires, so a sweep that straddles the
+# moment reads two different lists. A sweep about to is held until just after instead,
+# and one that did anyway starts again, this many times in all.
+SWEEP_MAX_ATTEMPTS = 3
+SWEEP_EXPIRY_GUARD_SECONDS = 30.0
+SWEEP_EXPIRY_SETTLE_SECONDS = 2.0
 
 # Metric labels for the routes this client calls. First match wins: the item route sits
 # beneath the region route.
@@ -113,6 +121,91 @@ def _freshness_from_cache_control(
     except ValueError:
         age = 0
     return max(max_age - max(age, 0), 0)
+
+
+def _parse_http_date(value: Optional[str]) -> Optional[datetime]:
+    """An HTTP date header as an aware datetime, or None when absent or unreadable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _remaining_freshness_seconds(headers: Mapping[str, str]) -> Optional[float]:
+    """Seconds until this response's content expires, or None if it does not say.
+
+    Cache-Control wins where it states a lifetime (pitfall ESI-2: `Expires` is being
+    retired route by route). Otherwise it is Expires less Date, both read off ESI's
+    clock, so an error in ours cannot shift it. Negative when already elapsed.
+    """
+    directives = _parse_cache_control(headers.get("Cache-Control"))
+    freshness = _freshness_from_cache_control(directives, headers.get("Age"))
+    if freshness is not None:
+        return float(freshness)
+    expires = _parse_http_date(headers.get("Expires"))
+    answered = _parse_http_date(headers.get("Date"))
+    if expires is None or answered is None:
+        return None
+    return (expires - answered).total_seconds()
+
+
+def _expiry_wait_seconds(headers: Mapping[str, str]) -> Optional[float]:
+    """How long to hold a sweep so that it starts just after the list is replaced.
+
+    None when the expiry is comfortably far off, already past, or not stated.
+    """
+    remaining = _remaining_freshness_seconds(headers)
+    if remaining is None or not 0 <= remaining <= SWEEP_EXPIRY_GUARD_SECONDS:
+        return None
+    return remaining + SWEEP_EXPIRY_SETTLE_SECONDS
+
+
+def _without_repeated_contracts(
+    contracts: list[dict[str, Any]], path: str
+) -> list[dict[str, Any]]:
+    """The contracts in order, each id once: one upsert cannot write the same row twice."""
+    by_id: dict[int, dict[str, Any]] = {}
+    for contract in contracts:
+        by_id.setdefault(contract["contract_id"], contract)
+    repeated = len(contracts) - len(by_id)
+    if repeated:
+        logger.warning("Dropped %s repeated contracts from the sweep of %s.", repeated, path)
+    return list(by_id.values())
+
+
+@dataclass(frozen=True)
+class _SweepGeneration:
+    """What page 1 of a region sweep says about the list the later pages belong to."""
+
+    total_pages: int
+    last_modified: Optional[str]
+    # When ESI will replace the list, on ESI's own clock. Read only when there is no
+    # Last-Modified, and None when the response gives no lifetime worth trusting.
+    expires_at: Optional[datetime]
+
+    @classmethod
+    def of_first_page(cls, headers: Mapping[str, str], total_pages: int) -> "_SweepGeneration":
+        answered = _parse_http_date(headers.get("Date"))
+        remaining = _remaining_freshness_seconds(headers)
+        # A sweep only reaches here this close to expiry if waiting did not help, which
+        # means the lifetime does not describe when the list changes.
+        if answered is None or remaining is None or remaining <= SWEEP_EXPIRY_GUARD_SECONDS:
+            expires_at = None
+        else:
+            expires_at = answered + timedelta(seconds=remaining)
+        return cls(total_pages, headers.get("Last-Modified"), expires_at)
+
+    def includes(self, headers: Mapping[str, str]) -> bool:
+        """Whether a later page came from the same list as page 1, as far as can be told."""
+        if self.last_modified is not None:
+            return headers.get("Last-Modified") == self.last_modified
+        answered = _parse_http_date(headers.get("Date"))
+        if self.expires_at is None or answered is None:
+            return True
+        return answered < self.expires_at
 
 
 def _rate_limit_wait(retry_after: Optional[str], attempt: int, backoff_factor: float) -> float:
@@ -364,9 +457,70 @@ class ESIClient:
         return bool(total_pages_header and page >= int(total_pages_header))
 
     async def get_public_contracts(self, region_id: int) -> list[dict[str, Any]]:
-        """Fetches all public contracts for a specific region, handling pagination."""
+        """Fetches every public contract of a region as of one moment, or raises.
+
+        Never returns part of the list. Ingestion takes a contract missing from it as
+        delisted and hides it, so a truncated list, or one pieced together from before
+        and after a refresh, would take live contracts off the site. When this raises,
+        the region's contracts stay as they were.
+        """
         path = f"/v1/contracts/public/{region_id}/"
-        return await self.get_esi_data_with_etag_caching(path, all_pages=True, ignore_404=True)
+        attempt = 1
+        while True:
+            try:
+                return await self._sweep_region(path)
+            except ESISweepInconsistentError as error:
+                if attempt == SWEEP_MAX_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Sweep %s/%s of %s was inconsistent: %s",
+                    attempt, SWEEP_MAX_ATTEMPTS, path, error.message,
+                )
+            attempt += 1
+
+    async def _sweep_region(self, path: str) -> list[dict[str, Any]]:
+        """Read every page of a region list once, raising if they do not fit together."""
+        first_page = f"{path}?page=1"
+        response = await self._get_with_transient_retry(first_page)
+        contracts, total_pages = self._read_page(response, "region")
+        wait = _expiry_wait_seconds(response.headers)
+        if total_pages > 1 and wait is not None:
+            # Once only: a lifetime that never moves on must not stall ingestion.
+            await asyncio.sleep(wait)
+            response = await self._get_with_transient_retry(first_page)
+            contracts, total_pages = self._read_page(response, "region")
+        if not contracts and total_pages > 1:
+            raise ESISweepInconsistentError(200, f"Page 1 of {path} is empty")
+
+        generation = _SweepGeneration.of_first_page(response.headers, total_pages)
+        if total_pages > 1 and generation.last_modified is None:
+            logger.warning(
+                "%s sent no Last-Modified, so its pages cannot be matched to one "
+                "generation; relying on the page total and expiry alone.",
+                path,
+            )
+        for page in range(2, total_pages + 1):
+            contracts.extend(await self._get_later_sweep_page(path, page, generation))
+        return _without_repeated_contracts(contracts, path)
+
+    async def _get_later_sweep_page(
+        self, path: str, page: int, generation: _SweepGeneration
+    ) -> list[dict[str, Any]]:
+        """One page after the first, or ESISweepInconsistentError if it does not belong."""
+        response = await self._get_with_transient_retry(f"{path}?page={page}")
+        # Page 1 promised this page, so its absence means the list has changed since.
+        if response.status_code in (204, 304, 404):
+            raise ESISweepInconsistentError(
+                response.status_code, f"Page {page} of {path} is missing"
+            )
+        contracts, total_pages = self._read_page(response, "region")
+        if not contracts:
+            raise ESISweepInconsistentError(200, f"Page {page} of {path} is empty")
+        if total_pages != generation.total_pages or not generation.includes(response.headers):
+            raise ESISweepInconsistentError(
+                200, f"Page {page} of {path} is from another generation than page 1"
+            )
+        return contracts
 
     async def get_contract_items(self, contract_id: int) -> list[dict[str, Any]]:
         """Fetches every item of a public contract, or raises.
@@ -391,7 +545,7 @@ class ESIClient:
             response = await self._get_with_transient_retry(page_path)
             if response.status_code == 204 and page == 1:
                 return []
-            page_items, response_pages = self._read_contract_item_page(response)
+            page_items, response_pages = self._read_page(response, "item")
             if total_pages is not None and response_pages != total_pages:
                 raise ESIRequestFailedError(200, f"Inconsistent X-Pages for {page_path}")
             total_pages = response_pages
@@ -407,10 +561,10 @@ class ESIClient:
             raise ESIRequestFailedError(200, f"Repeated item records for {path}")
         return items
 
-    def _read_contract_item_page(
-        self, response: httpx.Response
+    def _read_page(
+        self, response: httpx.Response, kind: str
     ) -> tuple[list[dict[str, Any]], int]:
-        """One item page's rows and the page total it advertises.
+        """One page's rows and the page total it advertises. `kind` names it in errors.
 
         ESI does not document X-Pages as required, so failing without it is this
         client's own policy: completeness cannot be established any other way.
@@ -418,14 +572,14 @@ class ESIClient:
         path = response.request.url.raw_path.decode("ascii")
         if response.status_code != 200:
             raise ESIRequestFailedError(
-                response.status_code, f"Unexpected item response for {path}"
+                response.status_code, f"Unexpected {kind} response for {path}"
             )
         try:
             payload = response.json()
         except ValueError as exc:
-            raise ESIRequestFailedError(200, f"Invalid item JSON for {path}") from exc
+            raise ESIRequestFailedError(200, f"Invalid {kind} JSON for {path}") from exc
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
-            raise ESIRequestFailedError(200, f"Invalid item array for {path}")
+            raise ESIRequestFailedError(200, f"Invalid {kind} array for {path}")
         try:
             total_pages = int(response.headers.get("X-Pages"))
         except (TypeError, ValueError) as exc:

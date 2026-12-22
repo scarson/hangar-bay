@@ -16,8 +16,9 @@ The next section covers contract item pages, which are read without the cache an
 must be complete: real `httpx` responses over a controlled transport, because the
 item reader decides completeness from the status, headers and body of each one.
 
-The request-counting section at the end uses the same controlled transport and reads
-the counter back from the Prometheus registry.
+The request-counting section uses the same controlled transport and reads the counter
+back from the Prometheus registry. The region-sweep section scripts the exact pages ESI
+serves, in order, because what matters there is which generation each one came from.
 """
 
 import json
@@ -38,7 +39,7 @@ from fastapi_app.core.esi_client_class import (
     esi_outcome_label,
     esi_route_label,
 )
-from fastapi_app.core.exceptions import ESIRequestFailedError
+from fastapi_app.core.exceptions import ESIRequestFailedError, ESISweepInconsistentError
 from fastapi_app.tests.metric_samples import label_values, metric_value
 
 pytestmark = pytest.mark.asyncio
@@ -1395,7 +1396,8 @@ async def test_route_label_never_contains_an_id(call, route):
     def respond(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.startswith("/v1/contracts/") or path.startswith("/v1/killmails/"):
-            return httpx.Response(200, json=[ITEM_ROWS[0]], headers={"X-Pages": "1"})
+            row = {**ITEM_ROWS[0], "contract_id": ITEM_CONTRACT_ID}
+            return httpx.Response(200, json=[row], headers={"X-Pages": "1"})
         return httpx.Response(200, json=[] if path == "/v3/universe/names/" else {"name": "x"})
 
     before = _request_counts("request")
@@ -1411,3 +1413,370 @@ async def test_route_label_ignores_the_version_prefix():
     """A route-version bump must not move a route's requests to another series."""
     assert esi_route_label("/contracts/public/items/1/?page=2") == "contract_items"
     assert esi_route_label("/v12/contracts/public/10000002/?page=2") == "region_contracts"
+
+
+# --- region sweeps: one whole generation, or a failure ----------------------
+# A contract missing from a returned list is taken as delisted and leaves the site. So a
+# sweep must return every contract of one ESI generation or raise: a raise leaves the
+# region's contracts as they were.
+
+SWEEP_REGION = 10000002
+ESI_NOW = datetime(2026, 12, 22, 14, 10, 0, tzinfo=timezone.utc)
+GENERATION_1 = "Tue, 22 Dec 2026 14:05:41 GMT"
+GENERATION_2 = "Tue, 22 Dec 2026 14:35:41 GMT"
+# Exactly what ESI answers for a page past the end (probed live 2026-12-22).
+PAGE_GONE = {"status_code": 404, "json": {"error": "Requested page does not exist!"}}
+
+
+def _contract_page(
+    contract_ids: list[int],
+    pages: int | str,
+    *,
+    last_modified: str | None = GENERATION_1,
+    fresh_for: float | None = 1200,
+    answered_at: datetime = ESI_NOW,
+    **extra_headers: str,
+) -> httpx.Response:
+    """A region page with the headers the live route sends. None leaves a header out."""
+    headers = {
+        "X-Pages": str(pages),
+        "Cache-Control": "public",
+        "Date": format_datetime(answered_at, usegmt=True),
+        **extra_headers,
+    }
+    if last_modified is not None:
+        headers["Last-Modified"] = last_modified
+    if fresh_for is not None:
+        headers["Expires"] = format_datetime(
+            answered_at + timedelta(seconds=fresh_for), usegmt=True
+        )
+    return httpx.Response(200, json=[{"contract_id": i} for i in contract_ids], headers=headers)
+
+
+async def _sweep(
+    script: list[tuple[int, httpx.Response]],
+) -> tuple[list[int] | Exception, list[float]]:
+    """Sweep a region over `script`: the (page, response) pairs ESI serves, in order.
+
+    Returns (contract ids or the error raised, seconds slept). Asking for any page out
+    of the scripted order, or leaving part of the script unread, fails the test, and so
+    do a conditional header and any Redis access.
+    """
+    remaining = list(script)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/v1/contracts/public/{SWEEP_REGION}/"
+        assert "if-none-match" not in request.headers
+        assert "if-modified-since" not in request.headers
+        requested = int(request.url.params["page"])
+        assert remaining, f"page {requested} was asked for after the script ended"
+        page, response = remaining.pop(0)
+        assert requested == page
+        return response
+
+    sleep = AsyncMock()
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net", transport=httpx.MockTransport(respond)
+    ) as http_client:
+        client = ESIClient(_item_settings(), http_client, _NoCacheAccess())
+        with patch("fastapi_app.core.esi_client_class.asyncio.sleep", new=sleep):
+            try:
+                rows = await client.get_public_contracts(SWEEP_REGION)
+                outcome = [row["contract_id"] for row in rows]
+            except ESIRequestFailedError as error:
+                outcome = error
+    assert remaining == [], "the sweep stopped before reading every scripted page"
+    return outcome, [call.args[0] for call in sleep.await_args_list]
+
+
+def _loud_messages(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def _whole_sweep(first_id: int, last_modified: str) -> list[tuple[int, httpx.Response]]:
+    """Two pages of one generation, holding first_id and first_id + 1."""
+    return [
+        (1, _contract_page([first_id], 2, last_modified=last_modified)),
+        (2, _contract_page([first_id + 1], 2, last_modified=last_modified)),
+    ]
+
+
+async def test_region_sweep_returns_every_page_of_one_generation(caplog):
+    result = await _sweep([
+        (1, _contract_page([11, 12], 3)),
+        (2, _contract_page([13, 14], 3)),
+        (3, _contract_page([15], 3)),
+    ])
+
+    assert result == ([11, 12, 13, 14, 15], [])
+    assert _loud_messages(caplog) == []
+
+
+async def test_a_region_with_no_contracts_is_an_empty_list_not_a_failure(caplog):
+    """The live answer for an empty region is 200, an empty array and one page."""
+    assert await _sweep([(1, _contract_page([], 1))]) == ([], [])
+    assert _loud_messages(caplog) == []
+
+
+async def test_a_generation_change_mid_sweep_restarts_the_sweep(caplog):
+    """Pages of two generations do not fit together: a contract can sit on both, or on
+    neither. The rows read before the change must not survive into the result."""
+    result = await _sweep([
+        (1, _contract_page([11], 2)),
+        (2, _contract_page([12], 2, last_modified=GENERATION_2)),
+        *_whole_sweep(21, GENERATION_2),
+    ])
+
+    assert result == ([21, 22], [])
+    assert _loud_messages(caplog) == [
+        "Sweep 1/3 of /v1/contracts/public/10000002/ was inconsistent: Page 2 of "
+        "/v1/contracts/public/10000002/ is from another generation than page 1"
+    ]
+
+
+async def test_a_sweep_that_never_settles_raises(caplog):
+    """Three attempts, then the region fails; no attempt's rows are ever returned."""
+    torn = [
+        (1, _contract_page([11], 2)),
+        (2, _contract_page([12], 2, last_modified=GENERATION_2)),
+    ]
+
+    outcome, slept = await _sweep([*torn, *torn, *torn])
+
+    assert isinstance(outcome, ESISweepInconsistentError)
+    assert slept == []
+    # The last inconsistency is the caller's to report, so only two restarts are logged.
+    assert [message.split(" of ")[0] for message in _loud_messages(caplog)] == [
+        "Sweep 1/3", "Sweep 2/3",
+    ]
+
+
+@pytest.mark.parametrize(
+    "middle_page",
+    [
+        pytest.param(lambda: _contract_page([], 3), id="empty"),
+        pytest.param(lambda: httpx.Response(204), id="204"),
+        pytest.param(lambda: httpx.Response(304), id="304"),
+        pytest.param(lambda: httpx.Response(**PAGE_GONE), id="404"),
+    ],
+)
+async def test_a_missing_middle_page_never_truncates_the_list(middle_page):
+    """Each of these once read as the end of the list, which hid every contract from
+    there on. They mean the list changed under the sweep, so it starts again."""
+    result = await _sweep([
+        (1, _contract_page([11], 3)),
+        (2, middle_page()),
+        *_whole_sweep(21, GENERATION_2),
+    ])
+
+    assert result == ([21, 22], [])
+
+
+async def test_a_changed_page_total_restarts_the_sweep():
+    """The same Last-Modified throughout, so only the page total can give it away."""
+    result = await _sweep([
+        (1, _contract_page([11], 3)),
+        (2, _contract_page([12], 2)),
+        *_whole_sweep(21, GENERATION_1),
+    ])
+
+    assert result == ([21, 22], [])
+
+
+async def test_a_later_page_that_loses_last_modified_restarts_the_sweep():
+    """Page 1 named its generation, so a page that names none cannot be matched to it."""
+    result = await _sweep([
+        (1, _contract_page([11], 2)),
+        (2, _contract_page([12], 2, last_modified=None)),
+        *_whole_sweep(21, GENERATION_1),
+    ])
+
+    assert result == ([21, 22], [])
+
+
+async def test_an_empty_first_page_that_advertises_more_restarts_the_sweep():
+    """An empty page 1 means an empty region only when it is also the last page."""
+    result = await _sweep([(1, _contract_page([], 2)), *_whole_sweep(21, GENERATION_1)])
+
+    assert result == ([21, 22], [])
+
+
+@pytest.mark.parametrize(
+    "first_page, status",
+    [
+        pytest.param({"status_code": 204}, 204, id="204"),
+        pytest.param({"status_code": 304}, 304, id="304"),
+        pytest.param(PAGE_GONE, 404, id="404"),
+        pytest.param({"status_code": 200, "json": []}, 200, id="no-page-total"),
+        pytest.param(
+            {"status_code": 200, "text": "<html>", "headers": {"X-Pages": "1"}}, 200, id="not-json"
+        ),
+    ],
+)
+async def test_an_unusable_first_page_fails_the_region_at_once(first_page, status):
+    """None of these is how ESI says "no contracts here", so none may read as that. A
+    second attempt would not help either: nothing contradicts an earlier page."""
+    outcome, _ = await _sweep([(1, httpx.Response(**first_page))])
+
+    assert type(outcome) is ESIRequestFailedError
+    assert outcome.status_code == status
+
+
+async def test_an_outage_mid_sweep_fails_the_region_without_restarting_it():
+    """The retry budget is already spent on the page. Reading 31 good pages again to
+    reach the same outage would triple the load on an ESI that is struggling."""
+    outage = [(2, httpx.Response(503))] * 3
+
+    outcome, slept = await _sweep([(1, _contract_page([11], 2)), *outage])
+
+    assert type(outcome) is ESIRequestFailedError
+    assert outcome.status_code == 503
+    assert slept == [0.5, 1.0]  # the page's own backoff, nothing else
+
+
+@pytest.mark.parametrize("seconds_left, wait", [(0, 2.0), (10, 12.0), (30, 32.0)])
+async def test_a_sweep_starting_near_expiry_waits_it_out(seconds_left, wait):
+    """Reading on would straddle the refresh. Page 1 is read again after it, so the
+    sweep starts on the new generation."""
+    result = await _sweep([
+        (1, _contract_page([11], 2, fresh_for=seconds_left)),
+        *_whole_sweep(21, GENERATION_2),
+    ])
+
+    assert result == ([21, 22], [wait])
+
+
+async def test_a_sweep_starting_clear_of_expiry_does_not_wait():
+    result = await _sweep([
+        (1, _contract_page([11], 2, fresh_for=31)),
+        (2, _contract_page([12], 2, fresh_for=30)),
+    ])
+
+    assert result == ([11, 12], [])
+
+
+async def test_a_single_page_region_never_waits_for_expiry():
+    """One page cannot straddle anything, however close it is to expiring."""
+    assert await _sweep([(1, _contract_page([11], 1, fresh_for=5))]) == ([11], [])
+
+
+async def test_a_page_still_near_expiry_after_the_wait_is_swept_anyway():
+    """One wait per sweep: a lifetime that never moves on must not stall ingestion."""
+    result = await _sweep([
+        (1, _contract_page([11], 2, fresh_for=5)),
+        (1, _contract_page([11], 2, fresh_for=5)),
+        (2, _contract_page([12], 2, fresh_for=5)),
+    ])
+
+    assert result == ([11, 12], [7.0])
+
+
+@pytest.mark.parametrize("clock_skew", [timedelta(hours=-1), timedelta(0), timedelta(hours=1)])
+async def test_expiry_uses_the_response_date_not_the_local_clock(clock_skew):
+    """Both ends of the interval come from ESI, so our own clock cannot shift it."""
+    answered_at = datetime.now(timezone.utc) + clock_skew
+    result = await _sweep([
+        (1, _contract_page([11], 2, fresh_for=10, answered_at=answered_at)),
+        *_whole_sweep(21, GENERATION_2),
+    ])
+
+    assert result == ([21, 22], [12.0])
+
+
+async def test_max_age_less_age_takes_precedence_over_expires():
+    """ESI-2: on a route converted to event-driven caching, Expires stops meaning
+    anything. 100 - 90 = 10 seconds are left here, whatever Expires says."""
+    result = await _sweep([
+        (1, _contract_page(
+            [11], 2, fresh_for=1200, **{"Cache-Control": "public, max-age=100", "Age": "90"}
+        )),
+        *_whole_sweep(21, GENERATION_2),
+    ])
+
+    assert result == ([21, 22], [12.0])
+
+
+@pytest.mark.parametrize("expires", ["", "0", "soon", "Tue, 22 Dec 2026 14:09:00 GMT"])
+async def test_an_unreadable_or_elapsed_expiry_never_delays_a_sweep(expires):
+    """The wait is a courtesy to the next pages. With nothing sound to wait for, the
+    Last-Modified check is still there to catch a straddle."""
+    result = await _sweep([
+        (1, _contract_page([11], 2, **{"Expires": expires}, fresh_for=None)),
+        (2, _contract_page([12], 2)),
+    ])
+
+    assert result == ([11, 12], [])
+
+
+async def test_a_contract_on_two_pages_is_returned_once(caplog):
+    """The same id twice in one upsert aborts the whole run's transaction."""
+    result = await _sweep([
+        (1, _contract_page([11, 12], 2)),
+        (2, _contract_page([12, 13], 2)),
+    ])
+
+    assert result == ([11, 12, 13], [])
+    assert _loud_messages(caplog) == [
+        "Dropped 1 repeated contracts from the sweep of /v1/contracts/public/10000002/."
+    ]
+
+
+UNVERIFIED_SWEEP = (
+    "/v1/contracts/public/10000002/ sent no Last-Modified, so its pages cannot be "
+    "matched to one generation; relying on the page total and expiry alone."
+)
+
+
+async def test_pages_without_last_modified_still_sweep_with_a_warning(caplog):
+    """If CCP dropped the header, failing every sweep would stop ingestion outright. One
+    line per sweep says the strongest check is gone."""
+    result = await _sweep([
+        (page, _contract_page([10 + page], 3, last_modified=None)) for page in (1, 2, 3)
+    ])
+
+    assert result == ([11, 12, 13], [])
+    assert _loud_messages(caplog) == [UNVERIFIED_SWEEP]
+
+
+@pytest.mark.parametrize("seconds_after_expiry", [0, 5])
+async def test_without_last_modified_a_page_answered_after_expiry_restarts_the_sweep(
+    seconds_after_expiry, caplog
+):
+    """The refresh can move a contract off an unread page and onto one already read, and
+    the page total rarely changes with it. That contract would be taken as delisted
+    though it is still for sale, so the clock has to stand in for the missing header."""
+    later = ESI_NOW + timedelta(seconds=40 + seconds_after_expiry)
+    result = await _sweep([
+        (1, _contract_page([11], 2, last_modified=None, fresh_for=40)),
+        (2, _contract_page([12], 2, last_modified=None, answered_at=later)),
+        (1, _contract_page([21], 2, last_modified=None, answered_at=later)),
+        (2, _contract_page([22], 2, last_modified=None, answered_at=later)),
+    ])
+
+    assert result == ([21, 22], [])
+    assert _loud_messages(caplog)[0] == UNVERIFIED_SWEEP
+
+
+@pytest.mark.parametrize(
+    "lifetime",
+    [
+        pytest.param({"fresh_for": None}, id="no-expiry-at-all"),
+        pytest.param({"Cache-Control": "public, max-age=0"}, id="always-revalidate"),
+    ],
+)
+async def test_without_last_modified_or_a_usable_lifetime_the_sweep_still_completes(lifetime):
+    """A route whose lifetime says nothing about its next refresh would otherwise look
+    like a straddle on every sweep, and ingestion would stop for good."""
+    def page(number: int) -> tuple[int, httpx.Response]:
+        answered_at = ESI_NOW + timedelta(seconds=number)
+        return number, _contract_page(
+            [10 + number], 2, last_modified=None, answered_at=answered_at, **lifetime
+        )
+
+    script = [page(1), page(2)]
+    if "Cache-Control" in lifetime:
+        script.insert(0, page(1))  # nothing left of its lifetime: waited out once
+
+    outcome, _ = await _sweep(script)
+
+    assert outcome == [11, 12]

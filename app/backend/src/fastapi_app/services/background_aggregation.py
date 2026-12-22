@@ -347,9 +347,8 @@ def _build_contract_rows(
     A contract whose REQUIRED dates cannot be parsed is dropped from the batch rather
     than taking the batch with it. `_fetch_regions` concatenates every page of every
     configured region before a single call here, so an exception escaping this function
-    discards the whole run's ingest — and because the ETag validator is stored at fetch
-    time and a 304 serves the cached body back, the same contract would re-fail every
-    run for as long as it stayed listed, which for a public contract is up to two weeks.
+    discards the whole run's ingest — and the same contract would re-fail every run for
+    as long as it stayed listed, which for a public contract is up to two weeks.
     Skips are counted and named (see MalformedContractDate) so the loss is visible.
     """
     seen_at = seen_at or datetime.now(timezone.utc)
@@ -521,10 +520,10 @@ class ContractAggregationService:
     async def _fetch_regions(self, region_ids: List[int]) -> tuple[List[dict], int, int]:
         """Fetch public contracts for each region, returning (contracts, ok, failed).
 
-        The counters feed the freshness record: a region ESI answers with a 304 counts
-        as CHECKED OK and contributes its cached contracts, which are processed like a
-        fresh download, while a fetch error isolates that one region without aborting
-        the others.
+        The counters feed the freshness record. A region is ok only when its whole list
+        was read, which may be an empty one. Anything less is a fetch error, which
+        isolates that one region without aborting the others: it contributes no
+        contracts, so none of its stored ones is restamped and all of them stay listed.
         """
         all_contracts_data: List[dict] = []
         regions_ok = 0
