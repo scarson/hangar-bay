@@ -102,7 +102,7 @@ notes and commit messages.
 ## Execution Status
 
 **Plan review:** ✅ COMPLETED 2026-09-05 — 4 rounds, terminating round independent (cold read, GPT-6 Astra/high); cross-provider review omitted under Sam's Astra-only constraint
-**Overall:** 0/6 phases shipped; 0 deferred. Implementation is in progress on `claude/contract-search-remediation`.
+**Overall:** 0/6 phases shipped; 0 deferred. All tasks are implemented and verified on `claude/contract-search-remediation`; phases become SHIPPED once their commits are reachable on `origin/dev`.
 
 | Phase | Status | Ship SHA(s) | Notes |
 | --- | --- | --- | --- |
@@ -124,6 +124,7 @@ notes and commit messages.
 
 - Source drift since the audited base `d43da7c`: none in `app/backend/src` or `app/frontend/web/src`. Only documentation, the deploy workflow, `pdm.lock`/`pyproject.toml` and the frontend dependency manifests moved (vitest and vite minor versions included).
 - Database preflight: satisfied. This worktree has its own disposable PostgreSQL instance that no other process shares, so both `DATABASE_URL_TESTS` and the fixed-name `m4_equiv_check` migration database are exclusively owned and may be dropped.
+- The frontend unit suite is sensitive to machine load: the first page render in a test file takes about 450 ms, against a one-second default wait. The base commit fails the same tests under the same load. A longer suite-wide wait is the likely remedy and is left as a separate decision.
 - Two guards from Task 2.1 have no test that fails without them: the `!isPlaceholderData` clause and the recheck inside the page-correction updater. The request-identity comparison already covers the reachable cases. Both stay as the second layer the task specifies.
 - While a response is held during the 300 ms search debounce or a refetch, `Pagination` in `ContractsPage.tsx` receives the live `search.page` with the held rows' total, so it can briefly read "Page 3 of 1". It is cosmetic, predates this work and is left alone.
 
@@ -339,16 +340,20 @@ else if (p.is_bpc === false) parts.push('Excludes blueprint copies')
 
 ## Phase 6 — Verify and integrate
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:56:07Z on `claude/contract-search-remediation`
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:56:07Z on `claude/contract-search-remediation`. Verification is complete; the PR, its CI and the merge remain.
+
+**Evidence:** the [verification record](../bug-hunts/2026-09-05-contract-search-remediation-verification.md) holds every command and result. Backend 878 passed. Frontend 584 passed, and again on the future clock, with two workers. Playwright fixture lane 146 passed. A 21-check browser trace against the real API and database passed. With default workers on a loaded machine the frontend suite fails intermittently, as the base commit also does.
+
+The last two items are open. The status and report updates in the fifth are made; the push, PR and CI wait belong to the coordinating session, and Sam merges.
 
 ### Task 6.1 — Prove the composed flow and prepare the Review PR
 
 **Source:** B1–B6, O1 and approved Name ordering. **Depends on:** Tasks 1.1–5.1. **Files:** this plan, consolidated report and an execution evidence note `docs/bug-hunts/2026-09-05-contract-search-remediation-verification.md` (created here); source edits only if a verified in-scope failure requires correction through TDD.
 
-- [ ] Read both pitfalls. Invoke `superpowers:verification-before-completion`. Confirm each finding has intended-behavior red/green evidence. For any timing-dependent assertion that flakes, use deterministic synchronization. If that cannot make the original assertion reliable, stop and raise.
-- [ ] From frontend run `npm.cmd test -- --reporter=dot`, `npm.cmd run test:future-clock`, `npm.cmd run lint`, and `npm.cmd run build`. Require no unexpected stderr. Require no assertion weakening. After the full-suite database preflight covers both `DATABASE_URL_TESTS` and exclusive disposable `m4_equiv_check`, run backend `python -m pdm run lint`, `python -m pdm run pytest`, and the schema export. Run frontend API generation again. Verify no unexplained generated diff. Compare skips and warnings with recorded expectations. Missing database checks remain a failed completion gate.
-- [ ] Trace the real UI/API path for search correction, Back, saved creation/Apply/rename/delete and ascending/descending Name sorting on an already-authorized disposable environment. Use real APIs/data for any E2E verification. Add no new network-intercept E2E fixtures. Preserve backend HTTP and real-router tests as automated evidence. Record exactly what ran and any unavailable manual/E2E surface. Do not describe source inspection as browser execution.
-- [ ] Review the combined diff once for URL/request ownership, stored response permissiveness, notification fixture shapes and unchanged count/filter domains. Run further review only while material findings remain. Ensure no temporary probes, credential files, dependency changes or unrelated work entered the diff.
+- [x] Read both pitfalls. Invoke `superpowers:verification-before-completion`. Confirm each finding has intended-behavior red/green evidence. For any timing-dependent assertion that flakes, use deterministic synchronization. If that cannot make the original assertion reliable, stop and raise.
+- [x] From frontend run `npm.cmd test -- --reporter=dot`, `npm.cmd run test:future-clock`, `npm.cmd run lint`, and `npm.cmd run build`. Require no unexpected stderr. Require no assertion weakening. After the full-suite database preflight covers both `DATABASE_URL_TESTS` and exclusive disposable `m4_equiv_check`, run backend `python -m pdm run lint`, `python -m pdm run pytest`, and the schema export. Run frontend API generation again. Verify no unexplained generated diff. Compare skips and warnings with recorded expectations. Missing database checks remain a failed completion gate.
+- [x] Trace the real UI/API path for search correction, Back, saved creation/Apply/rename/delete and ascending/descending Name sorting on an already-authorized disposable environment. Use real APIs/data for any E2E verification. Add no new network-intercept E2E fixtures. Preserve backend HTTP and real-router tests as automated evidence. Record exactly what ran and any unavailable manual/E2E surface. Do not describe source inspection as browser execution.
+- [x] Review the combined diff once for URL/request ownership, stored response permissiveness, notification fixture shapes and unchanged count/filter domains. Run further review only while material findings remain. Ensure no temporary probes, credential files, dependency changes or unrelated work entered the diff.
 - [ ] Update this plan and consolidated report with verification and unresolved concerns. Commit exact paths. Create a PR to `dev` with `## Merge classification` set to `Review — public API validation and contract ordering semantics`. Include concrete behavior and test evidence. Coordinate concurrent project work before merge/root operations. Wait for CI through a dedicated monitoring tool. Sam merges this Review PR. Do not use `--auto` as a gate, squash, or rebase-merge.
 - [ ] After an authorized merge, verify actual reachable commits. Update phase banners/status and merge references in their own documentation commit. Report DONE only for executed and verified work. Report environmental or performance gaps explicitly if they remain.
 
