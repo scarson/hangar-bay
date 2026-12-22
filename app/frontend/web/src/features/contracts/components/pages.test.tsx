@@ -2523,8 +2523,13 @@ describe('ContractDetailPage watch button gate', () => {
   // renders for a signed-out reader whatever the item is — which the positive arm
   // caught by failing.
   const AUTHED = { character_id: 42, character_name: 'Pilot', watchlist_alerts_enabled: true }
-  const signedIn = (handler: (url: string) => Response) => (url: string) =>
-    /\/api\/v1\/me$/.test(url) ? jsonResponse(AUTHED) : handler(url)
+  const signedIn = (handler: (url: string) => Response) => (url: string) => {
+    if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+    if (new URL(url).pathname === '/api/v1/me/notifications/') {
+      return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
+    }
+    return handler(url)
+  }
 
   it('offers the watch button on an OFFERED ship', async () => {
     stubFetch(signedIn(() => jsonResponse({ ...CONTRACT, items: [OFFERED_SHIP] })))
