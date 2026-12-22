@@ -11,8 +11,8 @@
 
 ## Execution Status
 
-**Plan review:** two author rounds done ([Review record](#review-record)); independent review ⬜ NOT RUN. Do not claim a slice until it has run or Sam waives it here.
-**Overall:** 0/7 PRs shipped.
+**Plan review:** two author rounds and one independent round done ([Review record](#review-record)). The independent round changed Slices 1 to 6 and added decisions 8 and 9.
+**Overall:** 0/8 PRs shipped.
 
 | Slice | PR scope | Merge class | Status | SHA / PR |
 |---|---|---|---|---|
@@ -20,8 +20,9 @@
 | 2 | Complete, consistent region sweeps | Review (data integrity) | ⬜ after 1 | none |
 | 3 | Attempt, request and run deadlines | Review (data integrity) | ⬜ after 2 | none |
 | 4 | Shared rate-limit governor | Routine | ⬜ after 3 | none |
-| 5a | Extract enrichment and lock code, no behaviour change | Routine | ⬜ after 4 | none |
-| 5b | Separate discovery and enrichment jobs | Review (schema, architecture, data integrity) | ⬜ after 5a | none |
+| 5a | Extract enrichment and lock code, no behaviour change | Routine | ⬜ after 4 and decision 8 | none |
+| 5b-schema | Retry columns only: migration and model fields | Review (schema) | ⬜ after 5a | none |
+| 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | ⬜ after 5b-schema | none |
 | 6 | `Expires`-driven discovery, explicit staleness setting | Review (`/ready` contract) | ⬜ after 5b | none |
 
 **Keep this table true.** On claim: set 🚧 with a UTC timestamp and branch. On ship: record the SHA and PR in a separate commit after the work. On deviation or discovery: add one line below and the detail in the slice. All slices edit the same two or three files, so they run one after another. Merge classes come from [git strategy, Merge authority](../../git-strategy.md#merge-authority). A Routine slice still waits for any open Review PR it overlaps.
@@ -32,7 +33,7 @@
 
 ### Discoveries
 
-- None yet.
+- **Existing defect, not fixed by any slice:** the HTTP client that user requests share (`core/http_client.py`) sends no `X-Compatibility-Date`, so watchlist adds are answered at ESI's oldest published date (pitfall ESI-4, the compatibility-date floor). Only ingestion's own client sends the header. Fix it separately.
 
 ## What already shipped
 
@@ -77,21 +78,23 @@ The design runs governor, then job split, then `Expires` scheduling. This plan p
 
 - **Sweep consistency moves from the job split to second place.** Defects 1 and 2 are live today, the fix is confined to one client method, and it needs none of the later work.
 - **Deadlines come before the governor.** A governor adds sleeps. Without a run deadline, a minute's wait in every error window could stretch a run past its lock TTL, which is the fault the July outage exposed.
-- **The split is two PRs:** a mechanical extraction, then the behaviour change, so the reviewer of the risky half reads only the risky half.
+- **The split is three PRs:** a mechanical extraction, the two new columns, then the behaviour change. The reviewer of the risky part reads only the risky part, and the risky part can be rolled back (see the rollback rule in [Rules for every slice](#rules-for-every-slice)).
 
 ## Decisions for Sam
 
-Implementers proceed with the default. Only decision 1 blocks its action.
+Implementers proceed with the default. Decision 1 blocks only the deletion it names; decision 8 blocks Slice 5a and everything after it.
 
 | # | Decision | Recommendation | Default if unanswered | Reversible |
 |---|---|---|---|---|
-| 1 | After Slice 2 nothing calls `get_esi_data_with_etag_caching` and its cache helpers. Delete them and their tests? | Delete. The cache does not help the only remaining kind of read | **Keep.** CLAUDE.md requires your permission to discard an implementation | Yes |
+| 1 | After Slice 2 nothing calls `get_esi_data_with_etag_caching`, `_read_etag_cached_page`, `_store_page_cache`, `_cache_ttl_seconds` or `_last_page_reached`. Delete them and their tests? (`_parse_cache_control` and `_freshness_from_cache_control` stay; Slice 2 uses them) | Delete. The cache does not help the only remaining kind of read | **Keep.** CLAUDE.md requires your permission to discard an implementation | Yes |
 | 2 | Slice 5b makes a new contract visible seconds before its items load. Until then it shows no items and is missing from the ships-only view. Today both commit together | Accept. Failed item fetches already look like this | Accept | Yes |
 | 3 | `_ENRICHMENT_READINESS_RATIO` is 0.99. After 5b, an hour's new contracts (about 230 in July) could briefly exceed 1% of the live corpus and hide the item-level filters | Lower to 0.95 in the 5b PR | 0.95 | Yes |
 | 4 | How old may data be before `/ready` says stale? Today: 2 × 3600 s | Keep 7200 s as an explicit setting, revisit after a week of Slice 6 | 7200 | Yes, by env var |
 | 5 | Follow every ESI generation (about 48 sweeps a day instead of 24)? It doubles the restamp writes on the smallest Postgres plan | Yes, if Slice 5b's measured persist time is under 2 minutes | Yes. Setting `DISCOVERY_MIN_INTERVAL_SECONDS=3600` returns to hourly | Yes, by env var |
 | 6 | Longest a watchlist add may wait on ESI before its 502. Today it can exceed 60 s | 10 s for the whole request | 10 | Yes |
 | 7 | The freshness record lives in Valkey, which may evict it; `/ready` then says stale until the next sweep | Move to Postgres later, on its own | Leave in Valkey | Yes |
+| 8 | Is the job split (5a, 5b-schema, 5b) worth its cost? A cheaper route to nearly the same latency: keep one job, schedule it from `Expires` (Slice 6), and wake the watchlist matcher when it commits. A run was expected to take minutes once known contracts were skipped, so the split would save about one run's length. What only the split gives is discovery that keeps its pace during a backlog or an `ENRICHMENT_VERSION` resweep | Decide from the stage timings after Slice 3. If `fetch_items` plus `enrich` is normally under 5 minutes, take the cheaper route and re-plan Slice 6 without 5b | **Stop before 5a and ask** | Yes, until 5b ships |
+| 9 | `render.yaml` configures one region (The Forge). Slice 6 builds a due time and a freshness entry per region. Build that now? | No, unless more regions are planned soon. One due time, set to the **latest** expiry among the configured regions, never polls early and needs neither the map nor the new record field | Build it as written | Yes |
 
 ## Rules for every slice
 
@@ -100,7 +103,8 @@ Implementers proceed with the default. Only decision 1 blocks its action.
 - `flake8` caps complexity at 10 and `_get_with_transient_retry` is already at 10. Put new logic in helpers.
 - `int(MagicMock())` is `1`, and a bare `MagicMock` answers every `headers.get(...)`. Header parsers must accept only `str`. Services built by `_make_service()` have `MagicMock` settings, so set real integers there before using `min()`.
 - From `app/backend`: `.venv/bin/pytest -q <paths>`, `.venv/bin/flake8 .`, then the full `.venv/bin/pytest -q` before the PR.
-- Rollback for every slice is redeploying the previous SHA: `gh workflow run deploy.yml --ref main -f sha=<full-sha>`. Slice sections list only what is extra.
+- Rollback for every slice is redeploying an earlier SHA: `gh workflow run deploy.yml --ref main -f sha=<full-sha>`. Slice sections list only what is extra.
+- **Never roll back past a migration.** Every deploy, a rollback included, first runs `alembic upgrade head`. If the database is stamped with a revision the older commit does not contain, that command exits with `Can't locate revision identified by ...` and the deploy aborts with the faulty code still serving. Reproduced with the pinned Alembic 1.16.1. The target SHA must contain every migration already applied, including ones from unrelated branches.
 - No slice bumps `ENRICHMENT_VERSION` or changes `--workers 1`.
 
 ---
@@ -158,7 +162,7 @@ Implementers proceed with the default. Only decision 1 blocks its action.
 
 4. `services/background_aggregation.py`:
    - `_record_run_outcome` gains keyword-only `started_at: float`. Move the outcome computation above its `try`, observe the duration there with `job="aggregation"`, and log `Aggregation run finished: outcome=%s duration=%.1fs`. The observation must not depend on Valkey. In `run_aggregation`, set `started_at = time.perf_counter()` as the first statement inside the lock and pass it at both call sites.
-   - Wrap stages with `with ingest_stage_duration_seconds.labels("sweep").time():` around the `_fetch_regions` call, the contract upsert loop, the `_fetch_item_rows` call, the `_enrich_items_and_find_ships` call, and the item upsert block.
+   - Add a small `_stage(name)` context manager that observes `ingest_stage_duration_seconds` and logs `Ingest stage finished: stage=%s duration=%.1fs`, on success and on error. The log line matters: production has no metrics scraper, and `/metrics` there needs a token only Sam holds. Wrap `with _stage("sweep"):` around the `_fetch_regions` call, the contract upsert loop, the `_fetch_item_rows` call, the `_enrich_items_and_find_ships` call, and the item upsert block.
    - In `_fetch_item_rows`, count `complete` or `empty`, and the item rows, **after** `all_items.extend(...)`, so a mapping error is not counted twice. In `except Exception`, count `gone` when the error is an `ESIRequestFailedError` with status 403 or 404, otherwise `failed`.
 
 5. `services/contract_service.py`: rename `_live_item_bearing_contracts` to `live_item_bearing_contracts` (one definition, two uses).
@@ -189,6 +193,7 @@ Implementers proceed with the default. Only decision 1 blocks its action.
 | `test_run_duration_is_observed_once_per_outcome` | Success, partial and failure each +1 on their own label only |
 | `test_a_lock_skipped_run_observes_no_duration` | All outcome counts unchanged |
 | `test_run_duration_survives_a_freshness_write_failure` | Failing Valkey `set` still observes the duration |
+| `test_each_stage_logs_its_duration` | One line per stage; a stage that raises still logs and the error propagates |
 | `test_item_fetch_results_are_counted_by_contract` | One each of complete, empty, 404 and 500; the row counter rises by the complete contract's items only |
 | `test_backlog_counts_each_state_and_excludes_dead_and_courier_rows` | One seeded row per state, plus expired, delisted and courier rows |
 | `test_backlog_resets_an_emptied_state_to_zero` | A state that drains publishes 0, not its last value |
@@ -197,7 +202,7 @@ Implementers proceed with the default. Only decision 1 blocks its action.
 
 **Migration:** none. **DEPLOY-2:** counters live in process memory, so one worker keeps them whole; a restart resets them, which Prometheus handles. **Merge class:** Routine; observation only.
 
-**After deploy:** the repo contains only a development scraper, so check production once through the log line and one authenticated `GET /api/v1/metrics`. Record the stage timings here under Discoveries; Slice 5b needs them.
+**After deploy:** read the run and stage log lines for a day and record the timings here under Discoveries; decision 8 and Slice 5b need them. The repo contains only a development scraper, and counters restart at zero on each deploy, so the metrics themselves are visible in production only through an authenticated `GET /api/v1/metrics`, which is Sam's step.
 
 ---
 
@@ -227,7 +232,7 @@ async def _sweep_region(self, path: str) -> list[dict[str, Any]]: ...           
 
 1. Fetch page 1 with no conditional header and no Valkey access. If there is more than one page and its remaining freshness is between 0 and 30 s, sleep until 2 s past expiry and fetch page 1 once more.
 2. Read pages 2 to `X-Pages` from that page 1. Reuse the item paginator's page decoder, renamed so it no longer says "item"; keep its existing error messages for item reads.
-3. A later page with a different `Last-Modified` or `X-Pages`, or that is empty, 204, 304 or 404, raises `ESISweepInconsistentError`. `get_public_contracts` restarts the sweep, three attempts in all, then lets the error propagate. `_fetch_regions` already isolates and counts a failed region.
+3. A later page with a different or missing `Last-Modified`, a different `X-Pages`, or that is empty, 204, 304 or 404, raises `ESISweepInconsistentError`. `get_public_contracts` restarts the sweep, three attempts in all, then lets the error propagate. `_fetch_regions` already isolates and counts a failed region.
 4. If page 1 has **no** `Last-Modified`, compare `X-Pages` only and log one warning per sweep. Failing instead would stop all ingestion if CCP dropped a header; this keeps today's exposure.
 5. Drop repeated `contract_id`s within a sweep, keep the first, and log the count.
 6. An empty page 1 with `X-Pages: 1` returns `[]`. A 404 or 204 on page 1 now fails the region instead of reading as an empty one.
@@ -247,7 +252,9 @@ async def _sweep_region(self, path: str) -> list[dict[str, Any]]: ...           
 | `test_pages_without_last_modified_still_sweep_with_a_warning` | Rows returned, one warning |
 | `test_an_inconsistent_sweep_does_not_hide_live_contracts` | Through `run_aggregation` and PostgreSQL: seed a region, fail the sweep, then query with `still_listed_by_esi()`; every seeded contract is still visible |
 
-**ESI-4:** register `Last-Modified` and `X-Pages` for the region endpoint with the `consumed_response_headers` field the item-fetch PR adds, then regenerate the snapshot with `pdm run esi-spec-monitor --update`. That command sends the repo's hard-coded contact address to CCP; an agent under a no-personal-data rule must hand this step back.
+**Existing tests that must change.** Five tests in `test_background_aggregation.py` serve a region as a 304 backed by a cached body, which this slice makes impossible: `test_freshness_success_when_all_regions_304`, `test_a_304_does_not_freshen_a_run_whose_commit_fails`, `test_freshness_recorder_overwrites_a_non_object_prior_record`, `test_a_freshness_cache_failure_never_fails_the_run` and `test_fetch_regions_counts_a_304_region_as_ok`. Keep what each one pins about freshness, commit failure or counting, and serve the region as a 200. Then remove `NOT_MODIFIED`, `_region_etag` and `_cache_holding_regions` from the test file. Name these rewrites in the PR body. `_EsiServer._region_page` must also send `Last-Modified`, or the missing-header warning appears in every test that asserts clean logs.
+
+**ESI-4:** register `Last-Modified` and `X-Pages` for the region endpoint with the `consumed_response_headers` field the item-fetch PR adds, and update `test_the_manifest_declares_the_item_page_total_and_no_other_header`, which pins the exact set. Then regenerate the snapshot. `pdm run esi-spec-monitor --update` sends the repo's hard-coded contact address to CCP. An agent under a no-personal-data rule can regenerate it without that: download `https://esi.evetech.net/meta/openapi.json` at the pinned and newest dates with `curl` and a neutral user agent, then write `serialize(build_snapshot(pinned, newest))` from `tools/esi_spec_monitor/monitor.py`. Checked: this reproduces the item-fetch branch's committed snapshot byte for byte.
 
 **Migration:** none. **DEPLOY-2:** no new shared state. **Merge class:** Review, data integrity: this decides what the watermark treats as delisted. Old `etag:` and `data:` keys expire within 30 minutes.
 
@@ -272,7 +279,8 @@ class ESIDeadlineExceededError(ESIWorkStoppedError): ...
 
 ESI_ATTEMPT_TIMEOUT_SECONDS = 60.0            # total for one attempt; httpx's own limits are per read
 REQUEST_DEADLINE_SECONDS = 10.0               # core/dependencies.py
-ITEM_FETCH_RESERVE_SECONDS = 300              # background_aggregation.py: left for type lookups and writes
+ITEM_FETCH_RESERVE_SECONDS = 300              # background_aggregation.py: left for type lookups and writes;
+                                              # capped at a third of the run budget
 
 class ESIClient:
     deadline: Deadline | None = None          # constructor argument, and reassigned by the owning job per run
@@ -289,7 +297,7 @@ class Settings:
 - The request-scoped client is built with `deadline=Deadline.after(10)`, so one user request shares one allowance across its calls. `ESIDeadlineExceededError` is an `ESIRequestFailedError`, so the API still answers 502.
 - `run_aggregation` sets `self.esi_client.deadline` at the start of each run, from `min(AGGREGATION_RUN_BUDGET_SECONDS, 0.75 × interval)`. **Clamp, do not raise:** production uses recreate deploys, so a validation error at boot would be an outage.
 - The service keeps its own `_run_deadline: Deadline | None = None` for its loop checks. Do not read it back from `self.esi_client`: tests that call `_process_contracts` directly pass a `MagicMock` client, and comparing a mock with a number raises.
-- `_fetch_item_rows` stops when less than 300 s remain or on `ESIDeadlineExceededError`, logs once how many contracts it left, and returns what it has. Those contracts keep their status and are fetched next run. It must not walk the remaining queue logging one error each.
+- `_fetch_item_rows` stops when less than `min(300, budget / 3)` seconds remain or on `ESIDeadlineExceededError`. The cap matters for a short interval: at 400 s or less the whole budget is under 300 s, and an uncapped reserve would never fetch an item. When it stops it logs once how many contracts it left and returns what it has. Those contracts keep their status and are fetched next run. It must not walk the remaining queue logging one error each.
 - The lock TTL stays `interval + 300`; the clamp keeps every run inside it, so existing lock tests stand. Update the `ENRICHMENT_VERSION` runbook comment: a resweep now spans several runs instead of one 80-minute run.
 
 **Tests first**
@@ -305,6 +313,7 @@ class Settings:
 | `test_item_fetch_stops_at_the_reserve_and_keeps_what_it_has` | Contracts 1 and 2 persisted `COMPLETED`, 3 and 4 still `PENDING_ITEMS`, one log line |
 | `test_contracts_left_by_a_deadline_are_fetched_next_run` | Second run completes 3 and 4 only |
 | `test_run_budget_is_clamped_below_the_interval` | Interval 600 gives 450 |
+| `test_a_short_interval_still_fetches_items` | Interval 300: at least one contract completes |
 | `test_each_run_gets_a_fresh_deadline` | An expired deadline from run 1 does not affect run 2 |
 
 **Migration:** none. **DEPLOY-2:** one job owns the client and `max_instances=1`, so reassigning `deadline` per run is safe. **Merge class:** Review, data integrity: a run can now commit with part of its queue unfetched. **Limit:** this bounds ESI time only. Database time gets a hard limit in 5b.
@@ -375,16 +384,27 @@ class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_cod
 **No behaviour change.** Same job, same transaction, same lock key and TTL.
 
 - Create `services/job_lock.py`: `job_lock(settings, key: str, ttl_seconds: int, job_name: str) -> AsyncIterator[Redis]`, plus one `ConcurrencyLockError` and one release script. Both existing copies (aggregation and watchlist matcher) use it. Preserve each current log message, the token check, and closing the client last.
-- Create `services/contract_enrichment.py`: `ContractEnrichmentService(esi_client, settings)`. **Move**, do not rewrite, `_fetch_item_rows`, `_enrich_items_and_find_ships`, `_update_item_processing_status`, `_upsert_taxonomy_names`, `_select_already_enriched`, their private helpers and `ENRICHMENT_VERSION`. `_process_contracts` calls it.
+- Create `services/contract_enrichment.py`: `ContractEnrichmentService(esi_client, settings)`. **Move**, do not rewrite, `_fetch_item_rows`, `_enrich_items_and_find_ships`, `_update_item_processing_status`, `_upsert_taxonomy_names`, `_select_already_enriched`, and their private helpers. `_process_contracts` calls it.
+- Move `ENRICHMENT_VERSION`, with its runbook comment, to a module of its own, `services/enrichment_version.py`, that imports nothing from the app. `contract_service` imports the constant, and in 5b the enrichment service imports `live_item_bearing_contracts` from `contract_service`. If the constant lived in `contract_enrichment.py`, those two would import each other and the app would not start (reproduced).
 - Update importers (`contract_service`, `ingestion_backlog`, `watchlist_matcher`, tests). Leave no re-export behind.
 
 **Tests:** the existing suite is the specification. Change imports and patch targets only. **If any assertion line needs to change, stop: behaviour moved.** Re-verify the lock tests by mutation, since their target moved. Check for ESI-5 work first: the static `/universe/*` lookups in `_enrich_items_and_find_ships` must move to CCP's static data export eventually, and that change should not collide with this one. **Migration:** none. **DEPLOY-2:** unchanged. **Merge class:** Routine, mechanical refactor.
 
 ---
 
+## Slice 5b-schema: retry columns
+
+**Why alone:** 5b is the riskiest slice, so it must be possible to roll it back. A rollback target has to contain every applied migration (see [Rules for every slice](#rules-for-every-slice)), so the migration ships first and 5b rolls back to this commit.
+
+**Migration** (`contracts`; follow the lock-timeout pattern in `c7e2a9b41d36_contracts_last_seen_at.py`): `item_fetch_attempts INTEGER NOT NULL DEFAULT 0` with `server_default="0"`, and `next_item_fetch_at TIMESTAMPTZ NULL`. Add the matching model fields. No index, no backfill, and nothing reads either column yet. Check `alembic heads` before merging (DEPLOY-5: two heads abort the deploy) and deploy when no run is active (DEPLOY-4).
+
+**Tests first:** `test_rediscovery_does_not_reset_retry_state`: a second sweep through the real writer leaves hand-set values in both columns alone (SQLA-5, TEST-26). Extend `tests/test_migrations.py` as earlier migrations did. **Rollback:** redeploying an older SHA cannot undo this slice, for the reason above. Fix forward, or downgrade the database from the current release first, which is Sam's step. **Merge class:** Review, schema.
+
+---
+
 ## Slice 5b: separate discovery and enrichment jobs
 
-**Gate:** read Slice 1's production stage timings. If `sweep + persist_contracts` exceeds 300 s, resize the budgets below before coding.
+**Gate:** decision 8 is answered and 5b-schema is live. Read Slice 1's production stage timings. If `sweep + persist_contracts` exceeds 300 s, resize the budgets below before coding.
 
 | Job (APScheduler id) | Trigger | ESI budget | Hard limit | Lock TTL |
 |---|---|---|---|---|
@@ -392,24 +412,27 @@ class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_cod
 | `enrich_contracts` | Every 300 s, and woken by discovery | 240 s | 540 s | 600 s |
 | `match_watchlists` | Unchanged, 900 s | n/a | n/a | Unchanged, 1200 s |
 
+**Remove what Slice 3 sized for one job:** the `AGGREGATION_RUN_BUDGET_SECONDS` setting and the 300 s item reserve. Each job's budget is the constant in the table. Enrichment keeps a reserve of **60 s** for type lookups. With the old 300 s it would never start, because its whole budget is 240 s. With none, a slow ESI could spend the budget on items, leave no time for type lookups, write nothing, and repeat the same batch for ever.
+
 Hard limit = ESI budget + 300 s for database work, enforced by `asyncio.timeout` inside the lock. Record the outcome outside that timeout but still under the lock, so a cut-off run is recorded as a failure. Use a new lock key per job; the old key then cannot block the first run after deploy. The duration metric's `job` label becomes `discovery` or `enrichment`. Lock TTL = hard limit + 60 s. The TTL can now be shorter than the interval because the run is really cut off first. That changes the rule stated in pitfall DEPLOY-3 (TTL from interval), so update that entry in this PR. It also means a killed process blocks ingestion for at most 16 minutes instead of 65.
 
-**Discovery** (`ContractAggregationService.run_discovery() -> bool`, true when it committed): sweep, resolve names and stations, upsert and stamp all contracts in **one** transaction, record freshness, publish the backlog. Do not commit the upsert in chunks: the first chunk would advance the region's watermark and hide every contract not yet restamped. `/ready` freshness now describes discovery alone; the zero-persisted guard stays here.
+**Discovery** (`ContractAggregationService.run_discovery() -> bool`, true when it committed): sweep, resolve names and stations (before taking the write lock), upsert and stamp all contracts in **one** transaction, record freshness, publish the backlog. Do not commit the upsert in chunks: the first chunk would advance the region's watermark and hide every contract not yet restamped. `/ready` freshness now describes discovery alone; the zero-persisted guard stays here.
 
-**Wake-up:** `run_discovery_job(service, scheduler)` calls `scheduler.modify_job("enrich_contracts", next_run_time=now)` after a commit. If enrichment is already running, APScheduler skips the extra run; the running job re-queries each batch and the 300 s tick covers the remaining gap. Checked against the installed APScheduler 3.11.
+**Wake-up:** `run_discovery_job(service, scheduler)` calls `scheduler.modify_job("enrich_contracts", next_run_time=now)` after a commit. If enrichment is already running, APScheduler skips the extra run and logs a warning (expected; do not alert on it); the running job re-queries each batch and the 300 s tick covers the remaining gap. Checked against the installed APScheduler 3.11.
 
 **Enrichment** (`ContractEnrichmentService.run_enrichment() -> None`), until the queue or budget is empty:
 
 1. `_next_batch(db_session, limit=200) -> list[int]`: `live_item_bearing_contracts()`, not enriched at the current version, `next_item_fetch_at` null or due. Order: never-enriched before stale-version, untried before retried, then `volume` descending with nulls last, then `contract_id`.
 2. Fetch items with **no database session open**.
 3. In one transaction: upsert items, write status, reset or advance the retry columns. If it fails, roll back and persist that batch one contract at a time, so one bad row cannot block the queue.
-4. Call `WatchlistMatcherService.match_contracts(contract_ids)` in its own transaction. Failures are logged, never propagated; the 15-minute full pass catches what was missed.
+4. Fill the taxonomy name cache in a session of its own, after the item commit and without the write lock. `_upsert_taxonomy_names` mixes reads, ESI calls and writes today, so inside step 3 it would hold the lock while waiting on ESI. A failure here is logged; the next batch retries any name still missing.
+5. Call `WatchlistMatcherService.match_contracts(contract_ids)` in its own transaction. Failures are logged, never propagated; the 15-minute full pass catches what was missed.
 
 **Every attempted contract leaves the batch either completed or with a future `next_item_fetch_at`.** Otherwise the loop picks the same 200 rows until its budget ends. Contracts skipped by a deadline or the governor were not attempted and are left unchanged.
 
 That includes a stop **during type lookups**. `_resolve_esi_objects` swallows every exception today, so a spent budget would mark up to 200 healthy contracts incomplete and back them all off. Add a `raise_when_stopped` flag: after its `gather` finishes, it raises the first `ESIWorkStoppedError`. Enrichment sets it, writes nothing for that batch and ends the run. Station lookups in discovery leave it off and degrade as they do now.
 
-`/ready` no longer notices an enrichment stall. If a run finds due contracts and completes none, log at ERROR with the queue depth.
+`/ready` no longer notices an enrichment stall. If a run attempts contracts, completes none, and at least one failure was something other than gone (403/404), log at ERROR with the queue depth. Without that exception, a single contract accepted between the sweep and the fetch would raise a false alarm.
 
 **Failure handling**
 
@@ -428,9 +451,9 @@ As today, a failed fetch never demotes a `COMPLETED` row; an unresolved type mar
 - **Shared client.** `ESIClient.__aenter__` stores its HTTP client on the instance, so two overlapping jobs on one instance would close each other's connection. Build one `ESIClient` per job in `main.lifespan`, sharing the governor.
 - **Deadlock.** Discovery updates about 30,000 contract rows while enrichment updates some of the same rows in another order. Pass both services one `asyncio.Lock`, held only around each write transaction. It is enough because of DEPLOY-2; the class docstring must say so.
 
-**Migration** (`contracts`; follow the lock-timeout pattern in `c7e2a9b41d36_contracts_last_seen_at.py`): `item_fetch_attempts INTEGER NOT NULL DEFAULT 0` with `server_default="0"`, and `next_item_fetch_at TIMESTAMPTZ NULL`. No index and no backfill. Neither column may appear in the discovery row dict (SQLA-5). Check `alembic heads` before merging (DEPLOY-5) and deploy when no run is active (DEPLOY-4). The deploy must include 5b's code and migration together.
+**Migration:** none; 5b-schema added the columns. Neither may appear in the discovery row dict (SQLA-5).
 
-**Matcher change:** `match_contracts(self, contract_ids: Collection[int]) -> int`, and an optional id filter in `_match_and_notify`. No lock and no prune: the unique index already makes overlap with the full pass harmless. The Discord delivery branch may edit the same functions; coordinate before starting.
+**Matcher change:** `match_contracts(self, contract_ids: Collection[int]) -> int`, and an optional id filter in `_match_and_notify`. No lock and no prune, but sort the insert payloads by `(user_id, contract_id, watch_type_id)` in both paths. The unique index prevents duplicates, yet two overlapping inserts that meet the same keys in different orders deadlock, `ON CONFLICT DO NOTHING` included (reproduced; the same order does not). The Discord delivery branch may edit the same functions; coordinate before starting.
 
 **Tests first**
 
@@ -444,9 +467,11 @@ As today, a failed fetch never demotes a `COMPLETED` row; an unresolved type mar
 | `test_queue_crosses_a_batch_boundary` | 201 contracts all complete (TEST-11) |
 | `test_retry_backoff_schedule` | Attempts 1, 2, 3 and 20, for each failure row above |
 | `test_a_stop_during_type_lookups_changes_nothing` | Status, attempts and retry time all unchanged; run ends |
-| `test_a_stalled_enrichment_run_logs_an_error` | Due contracts, none completed: one ERROR line |
+| `test_a_stalled_enrichment_run_logs_an_error` | Due contracts, none completed: one ERROR line. All of them 404: none |
+| `test_slow_item_fetches_still_make_progress` | Item fetches that would fill the budget: the run still completes some contracts |
+| `test_no_esi_call_happens_while_the_write_lock_is_held` | Uncached category and station: every request arrives with the lock free |
+| `test_overlapping_match_passes_do_not_deadlock` | Two sessions insert the same pairs concurrently; both commit, one row per pair |
 | `test_one_unpersistable_contract_does_not_block_its_batch` | Real PostgreSQL error on one item; the others complete, the bad one is rescheduled |
-| `test_rediscovery_does_not_reset_retry_state` | Second sweep through the real writer (TEST-26) |
 | `test_version_bump_requeues_without_demoting` | Items and ship flag intact until the re-fetch succeeds |
 | `test_new_contract_alerts_in_the_run_that_enriches_it` | A notification exists without the periodic pass |
 | `test_matcher_failure_keeps_enrichment_committed` | Items persisted, error logged |
@@ -457,7 +482,7 @@ As today, a failed fetch never demotes a `COMPLETED` row; an unresolved type mar
 
 **Existing tests** drive both halves through `_process_contracts`. Add one helper that runs discovery persistence then enrichment for the same input, and switch callers to it. Assertions stay the same, except those pinning the old lock key and interval-derived TTL, which the cut-off test replaces.
 
-**Rollback:** previous SHA, **without** downgrading the migration. Old code ignores both columns and inserts rely on the server default. **DEPLOY-2:** relied on by the write lock, the governor and the absence of row claims. **Merge class:** Review: schema, architecture and data integrity.
+**Rollback:** the 5b-schema commit or any later one that lacks 5b. Do not downgrade the migration; that code ignores both columns and inserts rely on the server default. **DEPLOY-2:** relied on by the write lock, the governor and the absence of row claims. **Merge class:** Review: architecture and data integrity.
 
 ---
 
@@ -480,7 +505,7 @@ async def sweep_region(self, region_id: int, previous_last_modified: str | None)
     # replaces get_public_contracts
 
 def next_poll_delay(expires_in: float | None, *, fallback: float, minimum: float) -> float: ...
-    # fallback if expires_in is None; else expires_in + 5 s, kept within [minimum, fallback]
+    # fallback if expires_in is None; else min(max(expires_in + 5, minimum), fallback)
 
 class Settings:
     DATA_STALE_AFTER_SECONDS: int = 7200
@@ -511,7 +536,7 @@ class Settings:
 
 `test_ready_stale_flag_when_ingest_old` derives its times from the interval; rebase it on the new setting. The `/ready` field names and types do not change, so no OpenAPI change is expected; run `pdm run export-openapi` to confirm.
 
-**Migration:** none. **Rollback:** set `DISCOVERY_MIN_INTERVAL_SECONDS=3600` to return to hourly without a deploy, or redeploy the previous SHA. **DEPLOY-2:** due times are per process, so one worker is required. **Merge class:** Review: `/ready` semantics are a public contract.
+**Migration:** none. **Rollback:** set `DISCOVERY_MIN_INTERVAL_SECONDS=3600` to return to hourly without a code change (settings are read once at start, so the service must restart), or redeploy the previous SHA. **DEPLOY-2:** due times are per process, so one worker is required. **Merge class:** Review: `/ready` semantics are a public contract.
 
 ---
 
@@ -577,5 +602,20 @@ class Settings:
 | 5b | Overlapping jobs would close each other's HTTP client, or deadlock on contract rows | One client per job; one write lock |
 | 5b | Enrichment could stall while `/ready` looks healthy | ERROR log on a run with no progress |
 | 6 | A 1500 s minimum interval kept a mid-generation boot out of step with ESI for several cycles | Minimum lowered to 300 s |
+
+**Round 3, independent: could a fresh engineer execute it, and should they?** Code claims were checked against the item-fetch branch; the starred findings were reproduced against PostgreSQL or the pinned libraries.
+
+| Slice | Failure found | Change |
+|---|---|---|
+| All, 5b | Rolling back past a migration aborts the deploy * | Rule added; the migration ships on its own first |
+| 1 | Timings that later gates need were readable only with a production token | Stage durations are logged |
+| 2 | Existing tests that depend on region 304s were not mentioned; the snapshot step was needlessly handed back * | Tests named; offline method given |
+| 3 | A 300 s reserve starves item fetches at short intervals | Reserve capped at a third of the budget |
+| 5a | `ENRICHMENT_VERSION` in the enrichment module creates an import cycle * | Constant gets its own module |
+| 5b | Slice 3's 300 s reserve exceeds the 240 s budget, so nothing would ever be enriched | Reserve is 60 s; the obsolete setting goes |
+| 5b | Taxonomy lookups would call ESI while holding the write lock | Moved after the item commit |
+| 5b | Overlapping match passes can deadlock * | Sorted inserts |
+| 5b | One accepted contract would log a false stall | Gone contracts excluded |
+| 5b, 6 | The split and the per-region state may cost more than they return for one region | Decisions 8 and 9 |
 
 **Nearly missed:** the mixed-generation sweep was a theory until the live test, and it moved Slice 2 ahead of everything but metrics. **With more time:** measure a real production sweep and persist, and rehearse the 5b migration against a production-sized copy.
