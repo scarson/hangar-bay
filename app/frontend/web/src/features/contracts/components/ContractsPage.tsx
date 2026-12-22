@@ -1,11 +1,19 @@
 import { useEffect, useState } from 'react'
+import { hashKey } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { Button } from '../../../components/Button'
 import { timeAgo } from '../../../lib/timeAgo'
 import { useDocumentTitle } from '../../../lib/useDocumentTitle'
 import { columnsFor } from '../columns'
 import { regionNames } from '../format'
-import { DEFAULT_DIRECTION, DEFAULT_PAGE, DEFAULT_SIZE, type ContractSearch, type SortField } from '../filters'
+import {
+  DEFAULT_DIRECTION,
+  DEFAULT_PAGE,
+  DEFAULT_SIZE,
+  toApiQuery,
+  type ContractSearch,
+  type SortField,
+} from '../filters'
 import { SaveSearchControl } from '../../saved-searches/components/SaveSearchControl'
 import { useContracts } from '../hooks/useContracts'
 import { ContractTable, ContractTableSkeleton } from './ContractTable'
@@ -106,9 +114,18 @@ function EmptyResults({
   )
 }
 
+/**
+ * Whether two searches make the same API request. Compared as requests rather
+ * than as URL state because that is what the query cache is keyed on: padding
+ * around a term, or two different terms too short to send, differ in the URL
+ * and share one cached response.
+ */
+const sameRequest = (a: ContractSearch, b: ContractSearch) =>
+  hashKey([toApiQuery(a)]) === hashKey([toApiQuery(b)])
+
 export function ContractsPage({ search, from }: { search: ContractSearch; from: '/contracts/' }) {
   const navigate = useNavigate({ from })
-  const { data, isPending, isError, isFetching, refetch } = useContracts(search)
+  const { data, isPending, isError, isFetching, isPlaceholderData, refetch } = useContracts(search)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const title = listTitle(search)
   useDocumentTitle(title)
@@ -156,13 +173,32 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
   // clamping. Redirect to the last page instead of rendering the false
   // "no contracts match" card, which contradicts the "N matching" header and
   // traps the user behind "Clear filters" (destroying their query).
+  //
+  // Only a response to THIS request may decide that. Rows held from another
+  // search carry another population's total, and correcting against it would
+  // rewrite a valid page — Back to page 3 of a broad search, judged by the one
+  // page of the narrow search just left. Both halves are needed: the identity
+  // check covers a settled response held through the search debounce, which is
+  // not placeholder data, and the placeholder check covers rows held across a
+  // readiness change, whose request is the same.
   const pageCount = data ? Math.max(1, Math.ceil(data.total / (data.size ?? DEFAULT_SIZE))) : 1
-  const pageOutOfRange = data !== undefined && data.total > 0 && search.page > pageCount
+  const pageOutOfRange =
+    data !== undefined &&
+    !isPlaceholderData &&
+    sameRequest(data.countsSearch, search) &&
+    data.total > 0 &&
+    search.page > pageCount
   useEffect(() => {
-    if (pageOutOfRange) {
-      navigate({ search: (prev) => ({ ...prev, page: pageCount }), replace: true })
+    if (pageOutOfRange && data !== undefined) {
+      const { countsSearch } = data
+      navigate({
+        // Rechecked against the state being replaced, which may have moved on
+        // since the render that scheduled this.
+        search: (prev) => (sameRequest(countsSearch, prev) ? { ...prev, page: pageCount } : prev),
+        replace: true,
+      })
     }
-  }, [pageOutOfRange, pageCount, navigate])
+  }, [pageOutOfRange, pageCount, data, navigate])
 
   return (
     <div className="lg:grid lg:grid-cols-[236px_minmax(0,1fr)] lg:gap-8">

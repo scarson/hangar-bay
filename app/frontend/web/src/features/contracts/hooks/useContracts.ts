@@ -10,7 +10,7 @@ import {
   type ContractSearch,
 } from '../filters'
 import { useDebouncedValue } from '../../../lib/useDebouncedValue'
-import { useTaxonomy } from './useTaxonomy'
+import { isItemSurfaceReady, useTaxonomy } from './useTaxonomy'
 
 // Long enough to bridge keystrokes, short enough that the pause before results
 // reads as responsiveness rather than loss. Only the search text is debounced:
@@ -97,7 +97,7 @@ export function useContracts(search: ContractSearch) {
   // With `enabled` in front of it that cost is gone: nothing is fetched until
   // readiness is known, so the key never moves from unknown to known.
   const taxonomy = useTaxonomy()
-  const itemSurfaceReady = taxonomy.data?.coverage === 'complete'
+  const itemSurfaceReady = isItemSurfaceReady(taxonomy)
   const readinessKnown = !taxonomy.isPending
   return useQuery({
     queryKey: ['contracts', 'list', query, itemSurfaceReady],

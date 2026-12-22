@@ -210,6 +210,40 @@ describe('readiness and the rows', () => {
     // must never be what the rows are rendered under.
     expect(result.current.data?.itemSurfaceReady).toBe(false)
   })
+
+  it('captures not-ready after a failed refresh that keeps the complete answer cached', async () => {
+    // The retained data still says complete; only the query's status says the
+    // corpus was not confirmed since (TEST-29).
+    const taxonomyKey = ['contracts', 'taxonomy']
+    let failTaxonomy = false
+    vi.stubGlobal('fetch', async (input: Request) => {
+      const url = new URL(input.url)
+      if (/\/contracts\/taxonomy$/.test(url.pathname)) {
+        return failTaxonomy ? jsonResponse({ detail: 'boom' }, 500) : jsonResponse(TAXONOMY('complete'))
+      }
+      // Echoes the bound it was asked under, so the rows identify their request.
+      return jsonResponse({ ...PAGE, total: Number(url.searchParams.get('min_me')) })
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { result, rerender } = renderHook(
+      ({ minMe }: { minMe: number }) => useContracts(parseContractSearch({ min_me: minMe })),
+      { wrapper: wrapperFor(queryClient), initialProps: { minMe: 5 } },
+    )
+    await waitFor(() => expect(result.current.data).toMatchObject({ total: 5, itemSurfaceReady: true }))
+
+    failTaxonomy = true
+    await queryClient.refetchQueries({ queryKey: taxonomyKey })
+    expect(queryClient.getQueryState(taxonomyKey)?.status).toBe('error')
+    expect(queryClient.getQueryData(taxonomyKey)).toMatchObject({ coverage: 'complete' })
+
+    rerender({ minMe: 6 })
+    await waitFor(() => expect(result.current.data?.total).toBe(6))
+    expect(result.current.data?.itemSurfaceReady).toBe(false)
+
+    failTaxonomy = false
+    await queryClient.refetchQueries({ queryKey: taxonomyKey })
+    await waitFor(() => expect(result.current.data).toMatchObject({ total: 6, itemSurfaceReady: true }))
+  })
 })
 
 describe('useTaxonomy timeout', () => {
