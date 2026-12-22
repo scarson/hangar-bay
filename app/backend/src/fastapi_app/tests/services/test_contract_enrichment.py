@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app.models import Notification, User, WatchlistItem
@@ -295,6 +295,36 @@ async def test_contract_writes_never_overlap(
     assert (await enrichment_state(db_session, 1))[1] == "COMPLETED"
 
 
+async def test_contract_writes_are_committed_before_the_next_writer_starts(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The rows stay locked until the commit. A writer let in before it can still deadlock."""
+    server = EsiServer(
+        regions={REGION: [ship_contract_dict(1)]},
+        item_pages={1: [[item_row(1, RIFTER)]]},
+    )
+    writers, held_at_commit = set(), []
+    async with whole_runs_over(server, monkeypatch) as (jobs, _):
+        engine = contract_enrichment.AsyncSessionLocal.kw["bind"].sync_engine
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def note_writers(connection, cursor, statement, *args):
+            if statement.startswith(
+                ("INSERT INTO contracts", "UPDATE contracts SET is_")
+            ):
+                writers.add(statement.split()[0])
+
+        @event.listens_for(engine, "commit")
+        def note_lock(connection):
+            if writers:
+                held_at_commit.append((sorted(writers), jobs.write_lock.locked()))
+                writers.clear()
+
+        await jobs.run()
+
+    assert held_at_commit == [(["INSERT"], True), (["UPDATE"], True)]
+
+
 async def test_no_esi_call_happens_while_the_write_lock_is_held(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ):
@@ -462,6 +492,27 @@ async def test_attempted_contracts_are_never_picked_twice_in_one_run(
         # Nor by the next run, which comes before they are due.
         await jobs.enrichment.run_enrichment()
         assert len(_requests_for_items(server)) == attempts * len(ids)
+
+
+async def test_a_retry_that_falls_due_during_a_run_waits_for_the_next(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, no_waiting
+):
+    """A long run can outlast a short retry time. Taking the contract up again would let a
+    few that fail keep one run busy until its time is gone."""
+    monkeypatch.setattr(contract_enrichment, "TRANSIENT_RETRY_SECONDS", 0)
+    monkeypatch.setattr(
+        contract_enrichment.ContractEnrichmentService._next_batch, "__defaults__", (1,)
+    )
+    server = EsiServer(item_pages={cid: [_status_page(500)] for cid in (1, 2)})
+    async with whole_runs_over(server, monkeypatch) as (jobs, _):
+        jobs.esi_client.governor = None
+        await _store(_contract(1), _contract(2))
+        async with asyncio.timeout(10):
+            await jobs.enrichment.run_enrichment()
+        assert _requests_for_items(server) == [1] * 3 + [2] * 3
+
+        await jobs.enrichment.run_enrichment()
+        assert _requests_for_items(server) == ([1] * 3 + [2] * 3) * 2
 
 
 RETRY_CASES = {
@@ -675,6 +726,10 @@ async def test_a_stop_during_type_lookups_changes_nothing(
         ([_status_page(500), _status_page(404)], True),
         ([[item_row(1, 404404)], _status_page(404)], True),
         ([[{**item_row(1, RIFTER), "quantity": None}], _status_page(404)], True),
+        (
+            [[{**item_row(1, RIFTER), "quantity": None}], [item_row(2, 404404)]],
+            True,
+        ),
         ([_status_page(404), _status_page(403)], False),
         ([_status_page(404), []], False),
         ([_status_page(500), [item_row(1, RIFTER)]], False),
@@ -684,6 +739,7 @@ async def test_a_stop_during_type_lookups_changes_nothing(
         "server-error",
         "unknown-type",
         "refused-by-the-database",
+        "refused-beside-an-unknown-type",
         "all-gone",
         "gone-or-empty",
         "one-completed",
@@ -711,7 +767,10 @@ async def test_a_stalled_enrichment_run_logs_an_error(
         for _, level, message in loud_records(caplog)
         if message.startswith("Enrichment tried")
     ]
-    unknown_type = pages[:1] == [[item_row(1, 404404)]]
+    unknown_type = any(
+        isinstance(page, list) and page and page[0]["type_id"] == 404404
+        for page in pages
+    )
     assert stalls == (
         [
             (
@@ -764,6 +823,31 @@ async def test_one_unpersistable_contract_does_not_block_its_batch(
 
         await jobs.enrichment.run_enrichment()
         assert _requests_for_items(server) == [1, 2, 3]
+
+
+async def test_failed_lookups_keep_the_stored_values_of_every_item(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The stored values are read a thousand records at a time."""
+    records = range(1, 1003)
+    server = LookupFails(
+        item_pages={1: [[item_row(record, TRITANIUM) for record in records]]}
+    )
+    async with whole_runs_over(server, monkeypatch) as (jobs, _):
+        await _store(_contract(1))
+        await jobs.enrichment.run_enrichment()
+        stored = await stored_items(db_session, 1)
+        assert {item["type_name"] for item in stored} == {"Tritanium"}
+
+        monkeypatch.setattr(
+            contract_enrichment, "ENRICHMENT_VERSION", ENRICHMENT_VERSION + 1
+        )
+        jobs.esi_client.redis_client.store.clear()
+        server.failing["/v3/universe/types/34/"] = 404
+        await jobs.enrichment.run_enrichment()
+
+    assert len(stored) == len(records)
+    assert await stored_items(db_session, 1) == stored
 
 
 async def test_version_bump_requeues_without_demoting(
