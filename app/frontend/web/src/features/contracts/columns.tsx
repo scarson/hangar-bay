@@ -308,9 +308,15 @@ export const COURIER_COLUMNS: Column[] = [
     key: 'route',
     label: 'Route',
     cellClass: 'text-sm text-ink-dim',
-    // Truncated for the same reason the Location column is: two structure names
-    // in one cell is the longest string the table ever holds.
-    cell: (contract) => <div className="max-w-72 truncate">{routeLabel(contract)}</div>,
+    // Truncated for the same reason the Location column is. `pre` keeps the label's
+    // line break, so each place is cut off on its own line and a long origin cannot
+    // push the destination out of sight. The narrow width is what lets every column
+    // fit on a 1280px screen.
+    cell: (contract) => (
+      <div className="max-w-40 truncate whitespace-pre min-[1440px]:max-w-72">
+        {routeLabel(contract)}
+      </div>
+    ),
   },
   {
     key: 'reward',

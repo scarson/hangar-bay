@@ -144,7 +144,7 @@ function endpointLabel(name: string | null | undefined): string {
  * and the honest reading of an unresolvable endpoint is that it is unknown.
  */
 export function routeLabel(contract: Contract): string {
-  return `${endpointLabel(contract.start_location_name)} → ${endpointLabel(contract.end_location_name)}`
+  return `${endpointLabel(contract.start_location_name)}\n→ ${endpointLabel(contract.end_location_name)}`
 }
 
 /**

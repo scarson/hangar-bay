@@ -82,20 +82,46 @@ test('hidden explanations in a long list do not stretch the page', async ({ page
   expect(overflow.right).toBeLessThanOrEqual(0)
 })
 
-test('every courier column is in view on a 1440px screen', async ({ page }) => {
-  // The last two columns, Deadline and Time left, are the ones a too-wide table
-  // scrolls out of sight. 1440px is where the page reaches its full width.
-  test.skip(test.info().project.name === 'mobile', 'this is about the desktop layout')
-  await page.setViewportSize({ width: 1440, height: 900 })
+for (const width of [1280, 1440]) {
+  test(`every courier column is in view on a ${width}px screen`, async ({ page }) => {
+    // The last two columns, Deadline and Time left, are the ones a too-wide table
+    // scrolls out of sight. The page reaches its full width at 1440px.
+    test.skip(test.info().project.name === 'mobile', 'this is about the desktop layout')
+    await page.setViewportSize({ width, height: 900 })
+    const rich = { ...LONG_WAY_ROUND, contract_id: 990_001, reward: 12_500_000_000, reward_per_jump: 367_647_059 }
+    await interceptContractList(page, pageOf([...COURIER_CONTRACTS, rich]))
+    await page.goto(COURIERS_URL)
+    await expect(rowLinks(page)).toHaveCount(COURIER_CONTRACTS.length + 1)
+    await page.evaluate(() => document.fonts.ready)
+
+    const hidden = await page
+      .getByRole('table')
+      .evaluate((table) => table.parentElement!.scrollWidth - table.parentElement!.clientWidth)
+    expect(hidden).toBe(0)
+  })
+}
+
+test('a long origin does not hide the destination', async ({ page }) => {
   await interceptContractList(page, pageOf(COURIER_CONTRACTS))
   await page.goto(COURIERS_URL)
   await expect(rowLinks(page)).toHaveCount(COURIER_CONTRACTS.length)
   await page.evaluate(() => document.fonts.ready)
 
-  const hidden = await page
-    .getByRole('table')
-    .evaluate((table) => table.parentElement!.scrollWidth - table.parentElement!.clientWidth)
-  expect(hidden).toBe(0)
+  const route = (await cellUnder(page, LONG_WAY_ROUND, 'Route')).getByText('→')
+  const arrow = await route.evaluate((box) => {
+    const text = document.createTreeWalker(box, NodeFilter.SHOW_TEXT)
+    for (let node = text.nextNode(); node; node = text.nextNode()) {
+      const at = node.textContent!.indexOf('→')
+      if (at < 0) continue
+      const range = document.createRange()
+      range.setStart(node, at)
+      // The arrow and the first letters of the place it points to.
+      range.setEnd(node, at + 8)
+      return { right: range.getBoundingClientRect().right, edge: box.getBoundingClientRect().right }
+    }
+    throw new Error('no arrow in the route')
+  })
+  expect(arrow.right).toBeLessThanOrEqual(arrow.edge)
 })
 
 for (const { header, field, first, firstOrder, thenOrder } of [

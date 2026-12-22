@@ -145,13 +145,13 @@ describe('routeLabel', () => {
     // destinations have no name. The cell must read as unknown rather than go
     // blank or invent a station (spec §8).
     expect(routeLabel(courierBetween('Jita IV - Moon 4', 'Amarr VIII'))).toBe(
-      'Jita IV - Moon 4 → Amarr VIII',
+      'Jita IV - Moon 4\n→ Amarr VIII',
     )
     expect(routeLabel(courierBetween('Jita IV - Moon 4', null))).toBe(
-      'Jita IV - Moon 4 → Unknown structure',
+      'Jita IV - Moon 4\n→ Unknown structure',
     )
     // The origin is unresolvable about 3% of the time and gets the same reading.
-    expect(routeLabel(courierBetween(null, 'Amarr VIII'))).toBe('Unknown structure → Amarr VIII')
+    expect(routeLabel(courierBetween(null, 'Amarr VIII'))).toBe('Unknown structure\n→ Amarr VIII')
   })
 
   it('never falls back to the raw id the way the Location column does', () => {
@@ -162,7 +162,7 @@ describe('routeLabel', () => {
       start_location_id: 60003760,
       end_location_id: 1038000000001,
     }
-    expect(routeLabel(anonymous)).toBe('Unknown structure → Unknown structure')
+    expect(routeLabel(anonymous)).toBe('Unknown structure\n→ Unknown structure')
     expect(routeLabel(anonymous)).not.toContain('60003760')
     expect(routeLabel(anonymous)).not.toContain('1038000000001')
   })
