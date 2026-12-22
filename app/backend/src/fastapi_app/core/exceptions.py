@@ -4,7 +4,7 @@ class ESIException(Exception):
 
 
 class ESIRequestFailedError(ESIException):
-    """Raised when an ESI request fails for reasons like network errors or non-2xx/304 status codes."""
+    """Raised when an ESI request fails: a network error, an unexpected status, or an unusable response."""
     def __init__(self, status_code: int = 0, message: str = ""):
         self.status_code = status_code
         self.message = message
@@ -14,8 +14,3 @@ class ESIRequestFailedError(ESIException):
 
     def __str__(self):
         return f"ESI request failed with status {self.status_code}: {self.message}"
-
-
-class ESINotModifiedError(ESIException):
-    """Raised specifically for a 304 Not Modified response."""
-    pass

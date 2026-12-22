@@ -11,6 +11,10 @@ The second half of this file characterizes `get_esi_data_with_etag_caching` —
 conditional requests, the 304 cache-serve, TTL derivation, pagination
 termination, and error propagation — pinning observed behavior so the loop can
 be decomposed without drift.
+
+The last section covers contract item pages, which are read without the cache and
+must be complete: real `httpx` responses over a controlled transport, because the
+item reader decides completeness from the status, headers and body of each one.
 """
 
 import json
@@ -22,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from fastapi_app.core.config import Settings
 from fastapi_app.core.esi_client_class import (
     RATE_LIMIT_SLEEP_CEILING,
     ESIClient,
@@ -915,3 +920,297 @@ async def test_get_contract_items_fetches_every_page():
         "/v1/contracts/public/items/999/?page=2",
         "/v1/contracts/public/items/999/?page=3",
     ]
+
+
+# --- contract item pages: complete or raise ---------------------------------
+# Enrichment stamps a contract COMPLETED from whatever this call returns and never
+# asks again, so a prefix of the advertised pages is a permanent loss. Every case
+# below either returns all advertised rows or raises.
+
+ITEM_CONTRACT_ID = 999
+ITEM_ROWS = [{"record_id": n, "type_id": 587} for n in (41, 42, 43)]
+
+
+class _NoCacheAccess:
+    """A Redis client for which touching any operation at all is the failure."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"item fetch accessed Redis: {name}")
+
+
+class _EmptyRecordingCache:
+    """A Redis client that holds nothing and lists the operations asked of it.
+
+    A walk that does consult the cache can still reach a later page through this one,
+    so a late-page case fails on the prefix it returns rather than on page 1.
+    """
+
+    def __init__(self):
+        self.ops: list[tuple[str, str]] = []
+
+    async def get(self, key):
+        self.ops.append(("get", key))
+        return None
+
+    async def set(self, key, value, ex=None):
+        self.ops.append(("set", key))
+
+
+def _item_page_url(page: int) -> str:
+    return (
+        "https://esi.evetech.net/v1/contracts/public/items/"
+        f"{ITEM_CONTRACT_ID}/?page={page}"
+    )
+
+
+def _item_settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql+asyncpg://u:p@localhost/x",
+        CACHE_URL="redis://localhost:6379/9",
+        ESI_USER_AGENT="hangar-bay-tests",
+    )
+
+
+async def _fetch_items(
+    respond, redis_client
+) -> tuple[list[dict] | ESIRequestFailedError, list[httpx.Request]]:
+    """Run get_contract_items over `respond`, returning (rows or ESI error, requests sent).
+
+    `respond` is called with the page number and returns that page's httpx.Response.
+    """
+    settings = _item_settings()
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return respond(int(request.url.params["page"]))
+
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net",
+        headers=ESIClient.default_headers(settings),
+        transport=httpx.MockTransport(handle),
+    ) as http_client:
+        client = ESIClient(settings, http_client, redis_client)
+        try:
+            return await client.get_contract_items(ITEM_CONTRACT_ID), requests
+        except ESIRequestFailedError as exc:
+            return exc, requests
+
+
+def _assert_unconditional_item_requests(requests: list[httpx.Request], pages: list[int]):
+    """Exactly these pages were asked for, in order, each identified and unconditional."""
+    settings = _item_settings()
+    assert [str(request.url) for request in requests] == [_item_page_url(n) for n in pages]
+    for request in requests:
+        assert "if-none-match" not in request.headers
+        assert "if-modified-since" not in request.headers
+        assert request.headers["x-compatibility-date"] == settings.ESI_COMPATIBILITY_DATE
+        assert request.headers["user-agent"] == settings.ESI_USER_AGENT
+
+
+def _three_pages_except(bad_page: int, **bad_response):
+    """Serve ITEM_ROWS one per page, with `bad_response` in place of page `bad_page`."""
+
+    def respond(page: int) -> httpx.Response:
+        if page == bad_page:
+            return httpx.Response(**bad_response)
+        return httpx.Response(200, json=[ITEM_ROWS[page - 1]], headers={"X-Pages": "3"})
+
+    return respond
+
+
+async def test_item_pages_do_not_use_conditional_headers_or_redis():
+    """Every advertised page, in order, with no cache read, write or validator."""
+    rows, requests = await _fetch_items(
+        lambda page: httpx.Response(
+            200,
+            json=[ITEM_ROWS[page - 1]],
+            headers={"X-Pages": "3", "ETag": f"etag-p{page}"},
+        ),
+        _NoCacheAccess(),
+    )
+
+    assert rows == ITEM_ROWS
+    _assert_unconditional_item_requests(requests, [1, 2, 3])
+
+
+@pytest.mark.parametrize(
+    "only_page",
+    [
+        pytest.param({"status_code": 200, "json": [], "headers": {"X-Pages": "1"}}, id="empty-array"),
+        # A 204 means the contract expired or was just accepted; it carries no body
+        # and no X-Pages, and neither may be demanded of it.
+        pytest.param({"status_code": 204}, id="no-content"),
+    ],
+)
+async def test_a_contract_with_no_items_returns_an_empty_list(only_page):
+    rows, requests = await _fetch_items(
+        lambda page: httpx.Response(**only_page), _NoCacheAccess()
+    )
+
+    assert rows == []
+    _assert_unconditional_item_requests(requests, [1])
+
+
+_ROW = [{"record_id": 44, "type_id": 587}]
+_THREE = {"X-Pages": "3"}
+
+# (response in place of the page, status the error carries, type of the parser cause)
+_UNUSABLE_ITEM_PAGES = [
+    pytest.param({"status_code": 304, "headers": _THREE}, 304, None, id="not-modified"),
+    pytest.param({"status_code": 404, "json": {"error": "gone"}}, 404, None, id="not-found"),
+    pytest.param({"status_code": 403, "json": {"error": "no"}}, 403, None, id="forbidden"),
+    pytest.param(
+        {"status_code": 206, "json": _ROW, "headers": _THREE}, 206, None, id="partial-content"
+    ),
+    pytest.param({"status_code": 200, "json": _ROW}, 200, TypeError, id="x-pages-missing"),
+    pytest.param(
+        {"status_code": 200, "json": _ROW, "headers": {"X-Pages": ""}},
+        200, ValueError, id="x-pages-empty",
+    ),
+    pytest.param(
+        {"status_code": 200, "json": _ROW, "headers": {"X-Pages": "three"}},
+        200, ValueError, id="x-pages-not-an-integer",
+    ),
+    pytest.param(
+        {"status_code": 200, "json": _ROW, "headers": {"X-Pages": "0"}},
+        200, None, id="x-pages-zero",
+    ),
+    pytest.param(
+        {"status_code": 200, "json": _ROW, "headers": {"X-Pages": "-1"}},
+        200, None, id="x-pages-negative",
+    ),
+    pytest.param(
+        {"status_code": 200, "content": b"", "headers": _THREE},
+        200, json.JSONDecodeError, id="empty-body",
+    ),
+    pytest.param(
+        {"status_code": 200, "content": b"<html>bad gateway</html>", "headers": _THREE},
+        200, json.JSONDecodeError, id="invalid-json",
+    ),
+    pytest.param(
+        {"status_code": 200, "content": b"null", "headers": _THREE}, 200, None, id="json-null"
+    ),
+    pytest.param(
+        {"status_code": 200, "json": _ROW[0], "headers": _THREE}, 200, None, id="json-object"
+    ),
+    pytest.param({"status_code": 200, "json": 7, "headers": _THREE}, 200, None, id="json-scalar"),
+    pytest.param(
+        {"status_code": 200, "json": [*_ROW, 45], "headers": _THREE},
+        200, None, id="array-holding-a-non-object",
+    ),
+    pytest.param(
+        {"status_code": 200, "json": [], "headers": _THREE}, 200, None, id="empty-array-of-several"
+    ),
+]
+
+
+async def _assert_item_fetch_stops_at(page: int, response: dict, status: int, cause):
+    cache = _EmptyRecordingCache()
+
+    outcome, requests = await _fetch_items(_three_pages_except(page, **response), cache)
+
+    assert isinstance(outcome, ESIRequestFailedError), f"returned a prefix: {outcome!r}"
+    assert outcome.status_code == status
+    assert f"/v1/contracts/public/items/{ITEM_CONTRACT_ID}/?page={page}" in outcome.message
+    if cause is None:
+        assert outcome.__cause__ is None
+    else:
+        assert isinstance(outcome.__cause__, cause)
+    _assert_unconditional_item_requests(requests, list(range(1, page + 1)))
+    assert cache.ops == []
+
+
+@pytest.mark.parametrize("page", [1, 3])
+@pytest.mark.parametrize("response, status, cause", _UNUSABLE_ITEM_PAGES)
+async def test_an_unusable_item_page_fails_the_whole_fetch(page, response, status, cause):
+    """First page or last, the fetch raises — rows already read are never returned."""
+    await _assert_item_fetch_stops_at(page, response, status, cause)
+
+
+@pytest.mark.parametrize("page", [2, 3])
+@pytest.mark.parametrize(
+    "response, status",
+    [
+        pytest.param({"status_code": 204}, 204, id="no-content"),
+        pytest.param(
+            {"status_code": 200, "json": _ROW, "headers": {"X-Pages": "4"}}, 200, id="total-grew"
+        ),
+        # On page 2 this is the total that would end the walk there, one page early.
+        pytest.param(
+            {"status_code": 200, "json": _ROW, "headers": {"X-Pages": "2"}}, 200, id="total-shrank"
+        ),
+    ],
+)
+async def test_a_later_item_page_contradicting_the_first_fails_the_fetch(page, response, status):
+    """These are acceptable on page 1 and prove a changed contract after it."""
+    await _assert_item_fetch_stops_at(page, response, status, cause=None)
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        pytest.param([[1, 2], [1, 2]], id="page-parameter-ignored"),
+        pytest.param([[1, 2], [2, 3]], id="pages-shifted"),
+        pytest.param([[1, 1]], id="within-one-page"),
+    ],
+)
+async def test_a_repeated_item_record_fails_the_fetch(pages):
+    """A page count cannot vouch for rows: a repeat stands where another item should be."""
+    outcome, requests = await _fetch_items(
+        lambda page: httpx.Response(
+            200,
+            json=[{"record_id": n, "type_id": 587} for n in pages[page - 1]],
+            headers={"X-Pages": str(len(pages))},
+        ),
+        _NoCacheAccess(),
+    )
+
+    assert isinstance(outcome, ESIRequestFailedError), f"returned repeated rows: {outcome!r}"
+    assert str(ITEM_CONTRACT_ID) in outcome.message
+    _assert_unconditional_item_requests(requests, list(range(1, len(pages) + 1)))
+
+
+@pytest.mark.parametrize("page", [1, 3])
+@pytest.mark.parametrize("status", [420, 429, 503])
+async def test_a_transient_item_page_failure_is_retried_then_raises(page, status, caplog):
+    """Item pages keep the shared bounded retry: three attempts at the failing page."""
+    cache = _EmptyRecordingCache()
+    sleep_mock = AsyncMock()
+
+    with patch("asyncio.sleep", new=sleep_mock), caplog.at_level("WARNING"):
+        outcome, requests = await _fetch_items(
+            _three_pages_except(page, status_code=status), cache
+        )
+
+    assert isinstance(outcome, ESIRequestFailedError), f"returned a prefix: {outcome!r}"
+    assert outcome.status_code == status
+    _assert_unconditional_item_requests(requests, [*range(1, page), page, page, page])
+    assert [call.args[0] for call in sleep_mock.await_args_list] == [0.5, 1.0]
+    assert len(caplog.records) == 3
+    assert all(
+        f"/items/{ITEM_CONTRACT_ID}/?page={page} " in record.getMessage()
+        and str(status) in record.getMessage()
+        for record in caplog.records
+    )
+    assert cache.ops == []
+
+
+async def test_an_item_page_recovers_within_the_retry_budget():
+    """A blip on a late page costs a retry, not the contract."""
+    page_3_attempts = 0
+
+    def respond(page: int) -> httpx.Response:
+        nonlocal page_3_attempts
+        if page == 3:
+            page_3_attempts += 1
+            if page_3_attempts == 1:
+                return httpx.Response(503)
+        return httpx.Response(200, json=[ITEM_ROWS[page - 1]], headers={"X-Pages": "3"})
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        rows, requests = await _fetch_items(respond, _NoCacheAccess())
+
+    assert rows == ITEM_ROWS
+    _assert_unconditional_item_requests(requests, [1, 2, 3, 3])

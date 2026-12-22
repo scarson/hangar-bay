@@ -104,20 +104,28 @@ notes and commit messages.
      in the Deviations / Discoveries subsections below it — never above the table. -->
 
 **Plan review:** ✅ COMPLETED 2026-09-05 — 5 rounds, terminating round independent (cold read, GPT-6 Astra high)
-**Overall:** 0/2 phases shipped; 0 deferred.
+**Overall:** 0/2 phases shipped; 0 deferred. Both tasks are implemented on `claude/item-fetch-integrity`; the PR, its reviews and integration into `dev` remain.
 
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
-| 1 — Complete uncached item reads | ⬜ Not started | — | Task 1 |
-| 2 — Actual 304 and failure boundaries | ⬜ Not started | — | Task 2; depends on Task 1 |
+| 1 — Complete uncached item reads | 🚧 In progress | — (branch commit `fae8172`, not yet integrated) | Task 1 implemented and verified; 1/1 tasks complete |
+| 2 — Actual 304 and failure boundaries | 🚧 In progress | — (branch commit `6bdd97c`, not yet integrated) | Task 2 implemented and verified; publication open |
 
 ### Deviations
 
+- **Monitor snapshot built offline (Task 1).** The monitor CLI was not run, because its User-Agent carries a personal email address. `snapshot.json` came from the same `build_snapshot` and `serialize` functions over saved copies of both specs. See Task 1's monitor step.
+- **Repeated records fail the fetch (Task 1, added in review).** The independent review showed that two pages repeating the same rows with a consistent `X-Pages` stored half a contract as COMPLETED, or aborted the whole run when both copies reached one upsert. `get_contract_items` now raises when a `record_id` repeats within a fetch.
+- **Reviews (both tasks).** The execution session could not start a separate reviewer and had no second model provider. The implementer reviewed its own work; the independent and cross-provider reviews this plan asks for remain open for the PR.
+- **One documentation line beyond the listed files (Task 2).** `design/fastapi/00-fastapi-architecture-overview.md` named the deleted exception as its example, so `93504d2` names `ESIRequestFailedError` instead.
+- **Environment (both tasks).** Run on Linux with a per-worktree PostgreSQL and Redis, not the Windows setup in Verification environment. Neither the PowerShell commands nor `--basetemp` were needed.
 - Preparation PR review extended Task 1 to register the consumed `200 X-Pages` header in the ESI drift monitor, test its projection/comparison and regenerate that monitor's snapshot. This keeps the changed ESI dependency covered in the same implementation PR. The two-task sequence and production merge classification are unchanged.
 
 ### Discoveries
 
-- _None yet._
+- **2026-12-22:** two comments outside this plan's files still describe a 304 as skipping work: `services/db_upsert.py:42` and the docstring of `test_an_empty_batch_is_a_no_op_rather_than_an_error` in `tests/services/test_db_upsert.py`. An ETag-304 region reaches the upsert with its cached contracts. Left unchanged because Task 2 limits source edits to its three files.
+- **2026-12-22:** no drift in the cited sources. Between the plan's base `f457acb2` and `dev` at `bd960994`, only `pdm.lock` and `pyproject.toml` changed under `app/backend`.
+- **2026-12-22:** ESI compatibility date 2026-11-19 has no `/universe/categories/{category_id}`, `/universe/groups/{group_id}`, `/universe/regions`, `/universe/regions/{region_id}`, `/universe/stations/{station_id}` or `/universe/types/{type_id}`. The pinned 2026-07-21 still serves all six, so nothing breaks until the pin or ESI's floor moves; item enrichment and system resolution depend on them (`core/esi_client_class.py`, the `get_universe_*` methods).
+- **2026-12-22:** `_get_with_transient_retry` retries only `ReadTimeout` and `ConnectError` (`core/esi_client_class.py`). Other transport errors, such as `RemoteProtocolError`, propagate raw on the first attempt. An item fetch still fails whole, so this is a retry-coverage gap and not an integrity one. Retry policy is out of this plan's scope.
 
 ## Scope and evidence
 
@@ -158,7 +166,7 @@ The worktree-local `--basetemp` avoids an observed host-temp permissions failure
 
 ## Phase 1 — Complete uncached item reads
 
-**Execution Status:** ⬜ NOT STARTED
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:32Z on branch `claude/item-fetch-integrity`. Implemented in `fae8172` (2026-12-22); full backend suite 898 passed, flake8 clean. Awaiting integration into `dev`.
 
 ### Task 1: Return complete item pages without a cache dependency
 
@@ -168,7 +176,7 @@ The worktree-local `--basetemp` avoids an observed host-temp permissions failure
 
 **Before starting work:** Invoke `superpowers:test-driven-development`. Read `docs/pitfalls/testing-pitfalls.md`. Follow failing test → minimal implementation → green. Include error paths while writing tests.
 
-- [ ] **Write boundary tests against real HTTPX responses.** Use `httpx.MockTransport` with `httpx.AsyncClient`, or the existing `httpx_mock` fixture. Do not stub `get_contract_items`, the cached paginator, or `_get_with_transient_retry` in tests claiming item-fetch correctness. A Redis double whose every accessed operation fails makes the no-cache requirement observable. Keep exact returned rows and request paths as assertions, not just counts.
+- [x] **Write boundary tests against real HTTPX responses.** Use `httpx.MockTransport` with `httpx.AsyncClient`, or the existing `httpx_mock` fixture. Do not stub `get_contract_items`, the cached paginator, or `_get_with_transient_retry` in tests claiming item-fetch correctness. A Redis double whose every accessed operation fails makes the no-cache requirement observable. Keep exact returned rows and request paths as assertions, not just counts.
 
 ```python
 from fastapi_app.core.config import Settings
@@ -212,7 +220,7 @@ async def test_item_pages_do_not_use_conditional_headers_or_redis():
     ]
 ```
 
-- [ ] **Add the response-policy cases.** Where applicable, parameterize failures on page 1 and page 3 of an advertised three-page result. On a late failure, assert that the call raises and never returns earlier rows. All expected requests stop at the failed page (plus existing transient retries). These are client policy decisions, not extra upstream promises:
+- [x] **Add the response-policy cases.** Where applicable, parameterize failures on page 1 and page 3 of an advertised three-page result. On a late failure, assert that the call raises and never returns earlier rows. All expected requests stop at the failed page (plus existing transient retries). These are client policy decisions, not extra upstream promises:
 
 | Response | Required result |
 |---|---|
@@ -228,9 +236,9 @@ async def test_item_pages_do_not_use_conditional_headers_or_redis():
 
 Do not validate every item field here. The envelope check establishes a list of dictionaries. Required-key mapping and optional-field semantics remain in the existing ingestion mapping. Consistent page counts establish advertised-page completeness. They do not establish an atomic upstream generation or protection against every possible upstream content error.
 
-- [ ] **Run the new tests and record the expected failure.** Select the new item-page cases in `tests/core/test_esi_client.py`. The no-cache test must fail because the current method accesses Redis. For late-page error cases, use a benign Redis boundary that permits the current cached paginator to reach the failing page. Reusing `NoCacheAccess` there would stop at page 1 and hide the prefix defect. Late empty/204 cases must expose a returned prefix. Do not accept unrelated fixture/setup failures as the red evidence.
+- [x] **Run the new tests and record the expected failure.** Select the new item-page cases in `tests/core/test_esi_client.py`. The no-cache test must fail because the current method accesses Redis. For late-page error cases, use a benign Redis boundary that permits the current cached paginator to reach the failing page. Reusing `NoCacheAccess` there would stop at page 1 and hide the prefix defect. Late empty/204 cases must expose a returned prefix. Do not accept unrelated fixture/setup failures as the red evidence.
 
-- [ ] **Implement the uncached walk.** The following shows the intended control flow. Use a small named decoder. Do not expand the generic cached helper or add cache-mode switches:
+- [x] **Implement the uncached walk.** The following shows the intended control flow. Use a small named decoder. Do not expand the generic cached helper or add cache-mode switches:
 
 ```python
 async def get_contract_items(self, contract_id: int) -> list[dict[str, Any]]:
@@ -281,15 +289,15 @@ def _read_contract_item_page(
 
 Include the response request path in each message. Do not log bodies. No cache calls, conditional headers, short-page heuristics, compatibility fallback, retry-policy changes or silent catch-and-return-prefix behavior.
 
-- [ ] **Strengthen the database seam and demonstrate failure preservation.** Extend `test_multipage_item_fetch_persists_every_row_and_completes` from two pages to three distinct page payloads over real HTTPX responses. Use non-ship types on the first pages and an included ship on the last. Supply complete required row fields (`record_id`, `type_id`, `quantity`, `is_included`). Supply ordinary location/name/type/group/category boundary responses. Assert the exact stored record-ID set, `is_ship_contract is True`, `item_processing_status == "COMPLETED"`, and the current enrichment version.
+- [x] **Strengthen the database seam and demonstrate failure preservation.** Extend `test_multipage_item_fetch_persists_every_row_and_completes` from two pages to three distinct page payloads over real HTTPX responses. Use non-ship types on the first pages and an included ship on the last. Supply complete required row fields (`record_id`, `type_id`, `quantity`, `is_included`). Supply ordinary location/name/type/group/category boundary responses. Assert the exact stored record-ID set, `is_ship_contract is True`, `item_processing_status == "COMPLETED"`, and the current enrichment version.
 
   Add `test_incomplete_item_fetch_preserves_enrichment_state`. Seed a complete ship contract through `_process_contracts`. Record its persisted item rows. Then bump `bg_agg.ENRICHMENT_VERSION` **only with monkeypatch in the test** so the contract is fetched again. The second fetch returns non-ship pages 1 and 2 followed by a page-3 failure. Parameterize late 304, 204, empty array and transport failure. Run the real `ESIClient` and `_process_contracts`. Do not patch either method. Read state back from SQL after each run. Refresh any retained ORM object with `await db_session.refresh(contract)` so a stale identity-map instance cannot satisfy preservation assertions. Assert all earlier item rows and the ship flag are unchanged. Assert status stays `COMPLETED` at the previous version. Assert another run with three valid pages reaches the current version. A fresh contract whose page 3 fails must remain `PENDING_ITEMS` with no item rows and no enrichment stamp. Include a succeeding contract in the same batch to prove the failure remains isolated.
 
   The page-3 transport-failure handler raises `httpx.ConnectError("item transport unavailable", request=request)` on each of its three attempts. Capture the existing sleep boundary to avoid real backoff delays. For this contract's failing fetch, assert five item requests whose ordered URLs contain pages `[1, 2, 3, 3, 3]`, with three page-3 attempts and waits `[0.5, 1.0]`. Scope the request collection to this contract and this fetch, excluding seed/recovery passes, metadata requests and the succeeding contract. Capture each retry warning and the aggregation error by logger, level and complete message. For the failed contract ID `cid`, the aggregation ERROR message must equal `f"Failed to fetch items for contract {cid}: ESI request failed with status 0: Network error for /v1/contracts/public/items/{cid}/?page=3: item transport unavailable"`. Its `LogRecord.exc_info` must contain an `ESIRequestFailedError` with `status_code == 0` and `message == f"Network error for /v1/contracts/public/items/{cid}/?page=3: item transport unavailable"`. The transport helper does not chain a cause. Cause assertions belong to the decoder's JSON/header parsing failures. If fixture wiring is wrong, do not silence unrelated logs or weaken state assertions.
 
-- [ ] **Verify the full focused modules and lint.** Preserve existing cached-paginator tests unchanged, including its missing-body 304 behavior. Preserve the item wrapper's existing 420/429 retry assertions. Verify the no-cache test's request-level User-Agent and compatibility-date assertions on every item page. Keep the existing compatibility tests as the separate configuration/monitor consistency guard. Mutate the new walk to stop after page 1 and to accept a late empty/204 result. Each mutation must fail the relevant row/state assertion. After each mutation, restore source and rerun the guarded tests. Do not commit mutants.
+- [x] **Verify the full focused modules and lint.** Preserve existing cached-paginator tests unchanged, including its missing-body 304 behavior. Preserve the item wrapper's existing 420/429 retry assertions. Verify the no-cache test's request-level User-Agent and compatibility-date assertions on every item page. Keep the existing compatibility tests as the separate configuration/monitor consistency guard. Mutate the new walk to stop after page 1 and to accept a late empty/204 result. Each mutation must fail the relevant row/state assertion. After each mutation, restore source and rerun the guarded tests. Do not commit mutants.
 
-- [ ] **Register and monitor the consumed pagination header.** The [ESI dependency checklist](../pitfalls/implementation-pitfalls.md#4c--review-checklist) requires changed dependencies in the monitor in the same PR. The current monitor projects body fields and statuses, but no response headers. This step covers published schema drift; it cannot guarantee runtime header presence or replace the HTTP boundary tests.
+- [x] **Register and monitor the consumed pagination header.** The [ESI dependency checklist](../pitfalls/implementation-pitfalls.md#4c--review-checklist) requires changed dependencies in the monitor in the same PR. The current monitor projects body fields and statuses, but no response headers. This step covers published schema drift; it cannot guarantee runtime header presence or replace the HTTP boundary tests.
 
   Add `Endpoint.consumed_response_headers: dict[str, str]` with an empty default, explicitly describing headers of the `200` response. Register only the item endpoint's `X-Pages`, attributed to `core/esi_client_class.py ESIClient.get_contract_items / _read_contract_item_page`. Project declared headers into a separate `response_headers` map, omitted for endpoints with no declarations. Match names case-insensitively and use the subject `response-header:200:x-pages`. Resolve local Response Object, Header Object and schema references with `_resolve`; preserve its errors for unresolved references. Use existing type/format/enum/array-shape descriptors and the upstream Header Object's `required`, defaulting to `false`. Do not infer requiredness from the client's fail-closed policy. Ignore descriptions, undeclared headers and other response statuses.
 
@@ -304,13 +312,17 @@ Include the response request path in each message. Do not log bodies. No cache c
 
   Run the complete monitor module with `& ./.venv/Scripts/python.exe -m pytest -q --basetemp .cache/item-fetch-verification/pytest-tmp tools/esi_spec_monitor/tests/test_monitor.py`. Then run `pdm run esi-spec-monitor --update`, inspect `git diff -- tools/esi_spec_monitor/snapshot.json`, and run `pdm run esi-spec-monitor` (the default check, with no `--check` flag). Resolve the installed PDM invocation from the environment runbook; on this prepared Windows environment it is `& ./.cache/.venv/pdm-tool/Scripts/python.exe -m pdm`, not its relocated launcher. The script supplies `PYTHONPATH=tools` and retrieves both pinned and newest metadata views. Never hand-edit the snapshot or manufacture it after a fetch failure.
 
+  > **Deviation, 2026-12-22.** Neither CLI command above was run: `USER_AGENT` in `monitor.py` contains a personal email address, which this session was not allowed to send. The specs for 2026-07-21 and 2026-11-19 had been saved separately with a generic agent. A throwaway script loaded them, checked their `info.version` against `PINNED_COMPATIBILITY_DATE` and the newest saved date, and wrote `serialize(build_snapshot(pinned, newest))`. Comparing the committed file with a rebuild from the same inputs reports no drift. The live check has not been run.
+  >
+  > Against `dev`, the regenerated file adds only the item route's `X-Pages` in each view (integer, `int64`, `required: false`).
+
   Verify both views contain the declared header's integer descriptor, upstream optionality, schema format and consumer, with no missing declaration. The dated upstream observation in this plan described `required: false`; investigate any changed declaration before accepting it. Confirm body projections remain intact and the intended diff adds only the item header projection/consumer. Investigate unrelated live drift instead of accepting it to make the check green. Require the check to exit 0 and report no drift. Rerun the focused modules, lint and full backend suite after integrating this step; the full suite already includes `tools` tests. No workflow, dependency, `pyproject.toml`, backend API export or frontend code-generation change belongs to this step.
 
-- [ ] **Review and commit Task 1.** Review tests against the pitfalls. Confirm pristine green results. Obtain fresh spec-compliance and code-quality reviews. Explicitly stage the seven task files. Use `fix(api): preserve complete contract item fetches` for the production commit. Record its SHA under the phase's in-progress banner in a separate plan-status commit. Do not mark it integrated before merge.
+- [x] **Review and commit Task 1.** _(Self-review only; see Deviations.)_ Review tests against the pitfalls. Confirm pristine green results. Obtain fresh spec-compliance and code-quality reviews. Explicitly stage the seven task files. Use `fix(api): preserve complete contract item fetches` for the production commit. Record its SHA under the phase's in-progress banner in a separate plan-status commit. Do not mark it integrated before merge.
 
 ## Phase 2 — Actual 304 and failure boundaries
 
-**Execution Status:** ⬜ NOT STARTED
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:30:33Z on branch `claude/item-fetch-integrity`. Implemented in `6bdd97c` (2026-12-22); full backend suite 899 passed, flake8 clean. Awaiting PR review and integration into `dev`.
 
 ### Task 2: Remove the unreachable exception and preserve real cached-region behavior
 
@@ -322,7 +334,7 @@ Include the response request path in each message. Do not log bodies. No cache c
 
 **Before starting work:** Invoke `superpowers:test-driven-development`. Read `docs/pitfalls/testing-pitfalls.md`. Follow failing test → minimal implementation → green. Include the real boundary behavior in tests before removing branches.
 
-- [ ] **Rewrite each impossible service test in place, preserving its purpose and assertions.** The five test functions that import the exception must all remain represented. The last freshness function is parameterized across two Redis failures:
+- [x] **Rewrite each impossible service test in place, preserving its purpose and assertions.** The five test functions that import the exception must all remain represented. The last freshness function is parameterized across two Redis failures:
 
 | Existing test | Replacement boundary and retained assertion |
 |---|---|
@@ -358,7 +370,7 @@ assert [(c["contract_id"], c["_hb_region_id"]) for c in contracts] == [
 assert (regions_ok, regions_failed) == (2, 0)
 ```
 
-- [ ] **Run the replacements before deleting production code.** They should already pass through actual current 304 behavior. This is characterization, not a manufactured failing test for dead-code deletion. Task 1 supplies the production bug's red/green evidence. Falsify the region-data assertion by temporarily making cached 304 reads return `[]`. The nonempty cached-region tests must fail. Restore and rerun.
+- [x] **Run the replacements before deleting production code.** They should already pass through actual current 304 behavior. This is characterization, not a manufactured failing test for dead-code deletion. Task 1 supplies the production bug's red/green evidence. Falsify the region-data assertion by temporarily making cached 304 reads return `[]`. The nonempty cached-region tests must fail. Restore and rerun.
 
   Add a real-boundary cached-region commit-failure case using cached courier contracts with input region stamps `-1`. Take `db_session`. Bind `bg_agg.AsyncSessionLocal` to a `TEST_DATABASE_URL` sessionmaker through `monkeypatch`. Follow `test_freshness_success_when_all_regions_fetch_ok` for database setup and `test_freshness_failure_when_commit_raises` for the commit failure boundary. Dispose the engine in `finally`, even if an assertion fails. Serve names and station HTTP responses as specified for the successful cached-region case. Assert outcome `failure` with the previous last-success time and gauge preserved. Capture/assert the expected failure log. A successful 304 fetch cannot freshen a failed transaction.
 
@@ -382,7 +394,7 @@ finally:
 
   In the commit-failure test, inject the failing `commit` on sessions created by this `maker`, as the existing commit-failure test does. Preserve this test-DB binding and cleanup.
 
-- [ ] **Remove only unreachable production code.** Delete the `ESINotModifiedError` class, its import, and the dedicated catches in `_fetch_regions` and `_fetch_item_rows`. Retain their ordinary `Exception` isolation and counter logic. Replace comments asserting that all 304s skip work with accurate descriptions. Cached nonempty bodies are processed and committed. Only empty fetch results take the no-data path. Search the touched tests' section comments and docstrings for the same false model. Preserve comments whose claims remain true. Do not add compatibility aliases or catches for the deleted class.
+- [x] **Remove only unreachable production code.** Delete the `ESINotModifiedError` class, its import, and the dedicated catches in `_fetch_regions` and `_fetch_item_rows`. Retain their ordinary `Exception` isolation and counter logic. Replace comments asserting that all 304s skip work with accurate descriptions. Cached nonempty bodies are processed and committed. Only empty fetch results take the no-data path. Search the touched tests' section comments and docstrings for the same false model. Preserve comments whose claims remain true. Do not add compatibility aliases or catches for the deleted class.
 
 ```powershell
 # From repository root; no matches is the expected final source state.
@@ -391,4 +403,8 @@ rg -n ESINotModifiedError app/backend/src/fastapi_app
 
 - [ ] **Verify and independently review the combined batch.** Using the environment commands, run the focused modules, lint, then the complete backend suite. Confirm all former scenarios remain covered. Confirm all expected error logs are captured/asserted. Confirm existing region ETag and retry tests pass. Confirm there are no new skips or source changes outside the listed files. After completing this group, review once from a perspective the individual tasks did not apply: follow HTTP bytes through page completion, database rows, ship flag/version, region counters, transaction commit and freshness record. Run further rounds only while material findings continue. Stop on a clean independent round. Include a cross-provider review for the data-integrity surface.
 
+  > **Status, 2026-12-22.** Focused modules, lint and the full suite passed, and the implementer traced the path from HTTP bytes to freshness record. The independent and cross-provider reviews have not been done, so this step stays open.
+
 - [ ] **Commit and publish.** Explicitly stage the three Task 2 files with `refactor(api): preserve real esi response coverage`. Record the work SHA in a separate plan-status commit. Push the branch. Open one PR to `dev` carrying both tasks, verification and `Review — data-integrity paths`. Wait for green CI. Investigate routine failures within the project's three-attempt limit. Provide Sam the reviewable PR. The coordinator alone performs root operations. Following Sam's eventual merge, record the verified merge SHA and both shipped phase banners in a follow-up documentation commit.
+
+  > **Status, 2026-12-22.** The work and plan-status commits exist on the branch. Pushing, opening the PR and recording the merge belong to the coordinating session.
