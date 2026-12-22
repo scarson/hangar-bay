@@ -16,7 +16,7 @@
 
 | Slice | PR scope | Merge class | Status | SHA / PR |
 |---|---|---|---|---|
-| 1 | Ingestion metrics | Routine | ⬜ blocked on the item-fetch PR | none |
+| 1 | Ingestion metrics | Routine | 🚧 claimed 2026-12-22T15:00Z on `claude/ingestion-metrics`, stacked on the item-fetch branch | none |
 | 2 | Complete, consistent region sweeps | Review (data integrity) | ⬜ after 1 | none |
 | 3 | Attempt, request and run deadlines | Review (data integrity) | ⬜ after 2 | none |
 | 4 | Shared rate-limit governor | Routine | ⬜ after 3 | none |
