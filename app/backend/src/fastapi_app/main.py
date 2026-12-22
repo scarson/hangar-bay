@@ -14,13 +14,19 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from .core.config import settings
 from .core.cache import init_cache, close_cache
 from .core.http_client import init_http_client, close_http_client
-from .core.scheduler import add_aggregation_job, add_watchlist_matcher_job, create_scheduler
+from .core.scheduler import (
+    add_aggregation_job,
+    add_discord_delivery_job,
+    add_watchlist_matcher_job,
+    create_scheduler,
+)
 from .core.logging import setup_logging, RequestIDMiddleware
 from .core.token_cipher import is_token_cipher_configured
 from .db import async_engine, Base
 from .core.esi_client_class import ESIClient  # For manual ESI client creation
 from .services.background_aggregation import ContractAggregationService  # For manual service creation
 from .services.watchlist_matcher import WatchlistMatcherService
+from .services.discord_delivery import DiscordDeliveryService
 from .services.discord_pause import DiscordPause
 from .api import contracts as contracts_router
 from .api import auth as auth_router
@@ -61,6 +67,8 @@ async def lifespan(app: FastAPI):
     add_aggregation_job(scheduler, aggregation_service, settings)
     matcher_service = WatchlistMatcherService(settings=settings)
     add_watchlist_matcher_job(scheduler, matcher_service, settings)
+    delivery_service = DiscordDeliveryService(settings, app.state.discord_pause)
+    add_discord_delivery_job(scheduler, delivery_service, settings)
     scheduler.start()
     logging.info("Application startup complete with all services initialized.")
 

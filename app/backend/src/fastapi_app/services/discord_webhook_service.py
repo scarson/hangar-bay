@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..core import token_cipher
+from ..core import metrics, token_cipher
 from ..core.config import get_settings
 from ..core.discord_webhook_url import (
     InvalidWebhookUrl,
@@ -142,6 +142,7 @@ async def disable_webhook(
     webhook.lease_expires_at = None
     await db.flush()
     await drop_pending_alerts(db, webhook.user_id)
+    metrics.discord_webhooks_disabled_total.labels(reason=str(reason)).inc()
     logger.warning(
         "discord_webhook_disabled", webhook_row_id=webhook.id, reason=str(reason)
     )
@@ -156,6 +157,7 @@ async def drop_pending_alerts(db: AsyncSession, user_id: int) -> int:
         )
         .values(discord_state=DiscordAlertState.DROPPED)
     )
+    metrics.discord_notifications_total.labels(state="dropped").inc(result.rowcount)
     return result.rowcount
 
 
@@ -163,9 +165,8 @@ def read_credential(ciphertext: str) -> Optional[WebhookCredential]:
     """None if the value cannot be decrypted, or is not a webhook credential once it is."""
     try:
         return parse_stored_credential(token_cipher.decrypt_token(ciphertext))
-    except (
-        Exception
-    ):  # noqa: BLE001 — InvalidToken, a malformed or missing key, a foreign value
+    except Exception:  # noqa: BLE001
+        # InvalidToken, a malformed or missing key, or a value that is not a webhook.
         return None
 
 
@@ -218,6 +219,7 @@ async def _send_test_message(
 ) -> SendResult:
     async with DiscordSender(get_settings().FRONTEND_ORIGIN) as sender:
         result = await sender.send(credential, build_test_message())
+    metrics.discord_posts_total.labels(kind="test", outcome=result.outcome.value).inc()
     # Other failures do not count towards a pause: anyone can cause them on purpose here, and
     # must not be able to stop delivery for everyone.
     if result.is_global and result.retry_after is not None:

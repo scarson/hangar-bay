@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional, Sequence
 from sqlalchemy import Row, func, literal_column, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core import metrics
 from ..core.config import Settings
 from ..core.logging import get_logger, log_key_event
 from ..db import AsyncSessionLocal
@@ -84,13 +85,18 @@ class DiscordDeliveryService:
 
     async def run_delivery(self) -> None:
         """One tick. Never raises, except when it is cancelled."""
+        # Reported with the feature off too, so that "off" does not look like "stopped".
+        metrics.discord_last_tick_timestamp.set(self._now().timestamp())
+        if not self.settings.DISCORD_DELIVERY_ENABLED:
+            metrics.discord_oldest_pending_age_seconds.set(0)
+            metrics.discord_paused.set(0)
+            return
         started = self.monotonic_fn()
         outcomes: Counter[str] = Counter()
         try:
             await self._run_tick(started, outcomes)
-        except (
-            Exception
-        ) as e:  # noqa: BLE001 — job boundary: log, don't propagate to the scheduler
+        except Exception as e:  # noqa: BLE001
+            # Job boundary: log, don't propagate to the scheduler.
             logger.error("discord_delivery_failed", exc_info=True)
             log_key_event(
                 logger,
@@ -101,6 +107,8 @@ class DiscordDeliveryService:
                 **outcomes,
             )
             return
+        finally:
+            metrics.discord_paused.set(self.pause.is_active())
         log_key_event(
             logger,
             "discord_delivery_run",
@@ -116,10 +124,19 @@ class DiscordDeliveryService:
                 await db.scalar(select(Notification.id).where(_IS_PENDING).limit(1))
                 is None
             ):
+                metrics.discord_oldest_pending_age_seconds.set(0)
                 return
             await self._drop_undeliverable(db)
             await db.commit()
 
+        await self._send_what_is_due(started, tick_started_at, outcomes)
+        async with AsyncSessionLocal() as db:
+            age = await self._oldest_sendable_age(db)
+        metrics.discord_oldest_pending_age_seconds.set(age)
+
+    async def _send_what_is_due(
+        self, started: float, tick_started_at: datetime, outcomes: Counter[str]
+    ) -> None:
         claim = await self._claim_within_budget(started, tick_started_at)
         if claim is None:
             return
@@ -146,6 +163,10 @@ class DiscordDeliveryService:
         the lease expires and the alerts are tried again, up to their attempt limit."""
         try:
             result = await self._send(sender, claim)
+            if result.outcome is not SendOutcome.UNDECRYPTABLE:
+                metrics.discord_posts_total.labels(
+                    kind="alert", outcome=result.outcome.value
+                ).inc()
             self._update_pause(claim, result)
             async with AsyncSessionLocal() as db:
                 await self._record(db, claim, result)
@@ -161,7 +182,7 @@ class DiscordDeliveryService:
 
     # ---------- queue ----------
 
-    async def _drop_undeliverable(self, db: AsyncSession) -> int:
+    async def _drop_undeliverable(self, db: AsyncSession) -> None:
         """Give up on alerts that are too old, too often tried, expired, or not wanted any more."""
         now = self._now()
         active_webhook = select(DiscordWebhook.id).where(
@@ -190,7 +211,18 @@ class DiscordDeliveryService:
             .values(discord_state=DiscordAlertState.DROPPED)
             .execution_options(synchronize_session=False)
         )
-        return result.rowcount
+        metrics.discord_notifications_total.labels(state="dropped").inc(result.rowcount)
+
+    async def _oldest_sendable_age(self, db: AsyncSession) -> float:
+        """How long, in seconds, the oldest alert that could be sent has waited; 0 if none is."""
+        oldest = await db.scalar(
+            select(func.min(Notification.created_at))
+            .join(Contract, Contract.contract_id == Notification.contract_id)
+            .where(_IS_PENDING, outstanding_contract())
+        )
+        if oldest is None:
+            return 0
+        return max(0, (self._now() - oldest).total_seconds())
 
     async def _claim_next(
         self, db: AsyncSession, tick_started_at: datetime
@@ -446,9 +478,10 @@ async def _set_state(
     state: DiscordAlertState,
     **values: Any,
 ) -> None:
-    await db.execute(
+    result = await db.execute(
         update(Notification)
         .where(Notification.id.in_(notification_ids))
         .values(discord_state=state, **values)
         .execution_options(synchronize_session=False)
     )
+    metrics.discord_notifications_total.labels(state=state.value).inc(result.rowcount)
