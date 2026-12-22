@@ -316,3 +316,98 @@ def test_clean_downgrade_restores_int32_issuer_columns(blank_migrated_sync_conne
         conn.rollback()
         command.upgrade(cfg, "head")
         conn.commit()
+
+
+def test_discord_delivery_migration_round_trips_and_leaves_existing_alerts_unqueued(
+    blank_migrated_sync_connection,
+):
+    """A notification written before the upgrade must come out of it unqueued: a NULL
+    discord_state is what stops a new webhook from being flooded with old alerts.
+
+    The CHECK constraints are probed here as well as on the models, because Alembic's
+    metadata comparison ignores CHECKs and so cannot notice one missing from the migration.
+    Session-scoped fixture: everything is undone in `finally` (TEST-23).
+    """
+    from pathlib import Path
+
+    import pytest
+    from alembic import command
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    conn = blank_migrated_sync_connection
+    cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    cfg.attributes["connection"] = conn
+    scripts = ScriptDirectory.from_config(cfg)
+    migration = next(
+        s for s in scripts.walk_revisions() if s.path.endswith("_discord_alert_delivery.py")
+    )
+
+    def table_exists() -> bool:
+        return conn.execute(text("SELECT to_regclass('discord_webhooks')")).scalar() is not None
+
+    def discord_columns() -> set[str]:
+        return set(
+            conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'notifications' AND column_name LIKE 'discord%'"
+                )
+            ).scalars()
+        )
+
+    added = {"discord_state", "discord_attempts", "discord_delivered_at"}
+    assert table_exists() and discord_columns() == added
+    try:
+        command.downgrade(cfg, migration.down_revision)
+        assert not table_exists() and discord_columns() == set()
+
+        user_id = conn.execute(
+            text(
+                "INSERT INTO users (character_id, character_name, owner_hash) "
+                "VALUES (990003, 'Pilot', 'OWN') RETURNING id"
+            )
+        ).scalar_one()
+        conn.execute(
+            text(
+                "INSERT INTO notifications (user_id, type, message) "
+                "VALUES (:user_id, 'watchlist_match', 'written before the upgrade')"
+            ),
+            {"user_id": user_id},
+        )
+        conn.commit()
+
+        command.upgrade(cfg, "head")
+        conn.commit()
+        assert conn.execute(
+            text("SELECT discord_state, discord_attempts, discord_delivered_at FROM notifications")
+        ).all() == [(None, 0, None)]
+
+        refused = {
+            "ck_notifications_discord_state": "UPDATE notifications SET discord_state = 'sent'",
+            "ck_discord_webhooks_status": (
+                "INSERT INTO discord_webhooks "
+                "(user_id, credential_ciphertext, id_hint, owner_hash, status) "
+                f"VALUES ({user_id}, 'c', '0001', 'OWN', 'paused')"
+            ),
+            "ck_discord_webhooks_disabled_reason": (
+                "INSERT INTO discord_webhooks "
+                "(user_id, credential_ciphertext, id_hint, owner_hash, disabled_reason) "
+                f"VALUES ({user_id}, 'c', '0001', 'OWN', 'unavailable')"
+            ),
+        }
+        for constraint, statement in refused.items():
+            with pytest.raises(IntegrityError, match=constraint):
+                conn.execute(text(statement))
+            conn.rollback()
+
+        assert conn.execute(
+            text("SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_notifications_discord_pending'")
+        ).scalar_one().endswith("WHERE ((discord_state)::text = 'pending'::text)")
+    finally:
+        conn.rollback()
+        command.upgrade(cfg, "head")
+        conn.execute(text("DELETE FROM users WHERE character_id = 990003"))
+        conn.commit()

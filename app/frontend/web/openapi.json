@@ -880,6 +880,105 @@
         "title": "CurrentUserSchema",
         "type": "object"
       },
+      "DiscordWebhookStatusSchema": {
+        "description": "What the settings page may know. There is deliberately no URL, token or full id here.",
+        "properties": {
+          "available": {
+            "description": "False while Discord delivery is switched off or not fully configured.",
+            "title": "Available",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "disabled_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "gone",
+                  "unauthorized",
+                  "rejected"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disabled Reason"
+          },
+          "failing": {
+            "default": false,
+            "description": "True when the most recent attempt failed.",
+            "title": "Failing",
+            "type": "boolean"
+          },
+          "id_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Last four digits of the webhook id.",
+            "title": "Id Hint"
+          },
+          "last_delivered_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Delivered At"
+          },
+          "state": {
+            "enum": [
+              "not_configured",
+              "active",
+              "disabled"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "available",
+          "state"
+        ],
+        "title": "DiscordWebhookStatusSchema",
+        "type": "object"
+      },
+      "DiscordWebhookUpdate": {
+        "description": "The URL is a credential: SecretStr keeps it out of the model's repr.",
+        "properties": {
+          "url": {
+            "format": "password",
+            "title": "Url",
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "DiscordWebhookUpdate",
+        "type": "object"
+      },
       "ErrorDetail": {
         "description": "The FastAPI HTTPException / JSONResponse error body shape ({\"detail\": ...}),\ndeclared so the login/callback 400 and 503 responses carry their real JSON\nbody in the OpenAPI contract instead of an empty one.",
         "properties": {
@@ -2353,6 +2452,229 @@
         "summary": "Me",
         "tags": [
           "Auth"
+        ]
+      }
+    },
+    "/me/discord-webhook": {
+      "delete": {
+        "operationId": "delete_discord_webhook_me_discord_webhook_delete",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "Delete Discord Webhook",
+        "tags": [
+          "Notifications"
+        ]
+      },
+      "get": {
+        "operationId": "get_discord_webhook_me_discord_webhook_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscordWebhookStatusSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "Get Discord Webhook",
+        "tags": [
+          "Notifications"
+        ]
+      },
+      "put": {
+        "operationId": "save_discord_webhook_me_discord_webhook_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscordWebhookUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscordWebhookStatusSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "The URL was refused, or Discord refused the webhook"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not authenticated"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Too many test messages"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Discord did not accept the test message for a reason that may pass"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Discord delivery is off, paused or not configured"
+          }
+        },
+        "summary": "Save Discord Webhook",
+        "tags": [
+          "Notifications"
+        ]
+      }
+    },
+    "/me/discord-webhook/test": {
+      "post": {
+        "operationId": "retest_discord_webhook_me_discord_webhook_test_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscordWebhookStatusSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "The URL was refused, or Discord refused the webhook"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not authenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "No webhook is saved"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Too many test messages"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Discord did not accept the test message for a reason that may pass"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Discord delivery is off, paused or not configured"
+          }
+        },
+        "summary": "Retest Discord Webhook",
+        "tags": [
+          "Notifications"
         ]
       }
     },

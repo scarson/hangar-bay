@@ -1,9 +1,17 @@
 # ABOUTME: Pydantic schemas for M3 saved searches — the extra="forbid" search_parameters model + CRUD request/response shapes.
 # ABOUTME: search_parameters mirrors the frontend ContractSearch minus page; unknown keys are rejected at the boundary.
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 
 from .contracts import ContractType, SortableContractFields, SortDirection
 
@@ -135,6 +143,26 @@ class NotificationSettingsSchema(BaseModel):
     watchlist_alerts_enabled: bool
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class DiscordWebhookUpdate(BaseModel):
+    """The URL is a credential: SecretStr keeps it out of the model's repr."""
+
+    url: SecretStr
+
+
+class DiscordWebhookStatusSchema(BaseModel):
+    """What the settings page may know. There is deliberately no URL, token or full id here."""
+
+    available: bool = Field(
+        ..., description="False while Discord delivery is switched off or not fully configured."
+    )
+    state: Literal["not_configured", "active", "disabled"]
+    id_hint: Optional[str] = Field(None, description="Last four digits of the webhook id.")
+    disabled_reason: Optional[Literal["gone", "unauthorized", "rejected"]] = None
+    failing: bool = Field(False, description="True when the most recent attempt failed.")
+    last_delivered_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
 
 
 class NotificationFilters(BaseModel):
