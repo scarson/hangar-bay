@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import fastapi_app.services.background_aggregation as bg_agg
 from fastapi_app.core.esi_client_class import ESIClient, esi_route_label
+from fastapi_app.core.esi_governor import EsiGovernor
 from fastapi_app.core.exceptions import ESIRequestFailedError
 from fastapi_app.models.contracts import Contract, ContractItem, EsiTaxonomyCache
 from fastapi_app.schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
@@ -5238,9 +5239,9 @@ async def test_a_type_lookup_that_runs_out_of_time_leaves_the_contract_as_it_was
         assert json.loads(store[INGEST_KEY])["outcome"] == "success"
         assert [message for _, _, message in _loud_records(caplog)] == [
             f"ESI request to {path} failed with status 503. Attempt 1/3.",
-            f"{kind} resolution ran out of time with 1 of 2 ids left.",
-            "The items of 1 contracts were not stored, for want of time to look up their "
-            "types; they are fetched again next run.",
+            f"{kind} resolution stopped with 1 of 2 ids left.",
+            "The items of 1 contracts were not stored, because looking up their types was "
+            "stopped; they are tried again next run.",
         ]
 
         server.late = False
@@ -5269,6 +5270,136 @@ async def test_a_half_looked_up_contract_is_not_flagged_from_the_half_that_resol
 
     assert await _enrichment_state(db_session, 960001) == (False, "PENDING_ITEMS", 0)
     assert await _stored_items(db_session, 960001) == []
+
+
+# --- the shared error budget -------------------------------------------------
+# Item fetching and type lookups are the first to stop when ESI's error budget runs low.
+# Discovery must go on regardless, and a run held back must still end when its time is up.
+
+
+class _BudgetRunsLow(_EsiServer):
+    """ESI whose responses to `low_on` leave enrichment no budget for the next 60 s."""
+
+    low_on: str | None = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        response = super().__call__(request)
+        if self.low_on and self.low_on in request.url.path:
+            response.headers["X-Esi-Error-Limit-Remain"] = "50"
+            response.headers["X-Esi-Error-Limit-Reset"] = "60"
+        return response
+
+
+def _govern(service: ContractAggregationService, clock: Clock) -> None:
+    service.esi_client.governor = EsiGovernor(lambda: clock.now)
+
+
+async def test_item_loop_stops_when_the_enrichment_budget_is_spent(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The budget never recovers here, so the second contract gives up after three waits.
+    The rest are not tried, the first keeps what was fetched, and all are listed."""
+    listed = [960001, 960002, 960003]
+    server = _BudgetRunsLow(
+        item_pages={cid: [[_item_row(cid, 587)]] for cid in listed},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    clock = Clock(monkeypatch)
+    sleep = AsyncMock()
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    before = _item_fetches_counted()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        for lookup in (
+            service.esi_client.get_universe_type(587),
+            service.esi_client.get_universe_group(25),
+            service.esi_client.get_universe_category(6),
+        ):
+            await lookup
+        _govern(service, clock)
+        server.low_on = "/contracts/public/items/"
+        await service.run_aggregation()
+
+    assert [server.item_pages_requested(cid) for cid in listed] == [[1], [], []]
+    assert [call.args for call in sleep.await_args_list] == [(60,)] * 3
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Item fetching stopped with 2 contracts left for the next run: ESI request failed "
+        "with status 420: ESI's rate limits hold /v1/contracts/public/items/960002/?page=1 "
+        "back for another 60s"
+    ]
+    assert await _visible_contracts(db_session) == set(listed)
+    assert [(await _enrichment_state(db_session, cid))[1] for cid in listed] == [
+        "COMPLETED", "PENDING_ITEMS", "PENDING_ITEMS",
+    ]
+    assert _increases(before, _item_fetches_counted()) == {"complete": 1}
+    assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+
+async def test_a_type_lookup_the_budget_does_not_allow_leaves_the_contract_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Our own refusal to ask is no answer about the type, unlike a failed lookup."""
+    server = _BudgetRunsLow(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        stored = await _stored_items(db_session, 960001)
+        old_version = bg_agg.ENRICHMENT_VERSION
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", old_version + 1)
+        _forget_static_data(service)
+        _govern(service, clock)
+        server.low_on = "/contracts/public/items/"
+        caplog.clear()
+        await service.run_aggregation()
+
+    assert await _stored_items(db_session, 960001) == stored
+    assert await _enrichment_state(db_session, 960001) == (True, "COMPLETED", old_version)
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Type resolution stopped with 1 of 1 ids left.",
+        "The items of 1 contracts were not stored, because looking up their types was "
+        "stopped; they are tried again next run.",
+    ]
+
+
+async def test_a_run_held_back_every_minute_still_ends_on_time(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Something else keeps ESI's budget low all hour, so each window lets one item fetch
+    through. The run stops asking at the time it always does and stores what it has."""
+    listed = list(range(960001, 960061))
+    server = _BudgetRunsLow(
+        item_pages={cid: [[_item_row(cid, 587)]] for cid in listed},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    clock = Clock(monkeypatch)
+
+    async def sleep(seconds: float) -> None:
+        clock.advance(seconds)
+
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    server.low_on = "/contracts/public/items/"
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        _govern(service, clock)
+        started = clock.now
+        await service.run_aggregation()
+
+        fetched = sum(server.item_pages_requested(cid) == [1] for cid in listed)
+        assert fetched == 40
+        assert clock.now - started <= 2700
+        assert await _visible_contracts(db_session) == set(listed)
+        states = [(await _enrichment_state(db_session, cid))[1] for cid in listed]
+        assert states == ["COMPLETED"] * 40 + ["PENDING_ITEMS"] * 20
+        assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+        server.low_on = None
+        clock.advance(HOUR)
+        await service.run_aggregation()
+
+    states = [(await _enrichment_state(db_session, cid))[1] for cid in listed]
+    assert states == ["COMPLETED"] * 60
 
 
 # --- failed lookups ----------------------------------------------------------

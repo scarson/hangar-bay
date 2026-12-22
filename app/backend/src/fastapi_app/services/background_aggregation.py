@@ -271,7 +271,7 @@ async def _resolve_esi_objects(
     results = await asyncio.gather(*(_resolve(obj_id) for obj_id in obj_ids))
     if stopped_ids:
         logger.warning(
-            "%s resolution ran out of time with %s of %s ids left.",
+            "%s resolution stopped with %s of %s ids left.",
             kind, len(stopped_ids), len(results),
         )
     return {obj_id: payload for obj_id, payload in results if payload is not None}
@@ -905,12 +905,12 @@ class ContractAggregationService:
                 await self._enrich_items_and_find_ships(all_items, stopped_contract_ids)
             )
         if stopped_contract_ids:
-            # Writing these items without their types would blank names and categories
-            # that an earlier run stored. Left out entirely, the contracts keep their
-            # rows, status and ship flag, and stay in the re-fetch set.
+            # Nothing was asked about these types, so nothing was learned that could change
+            # their contracts. Left out entirely, the contracts keep their rows, status and
+            # ship flag, and stay in the re-fetch set.
             logger.warning(
-                "The items of %s contracts were not stored, for want of time to look up "
-                "their types; they are fetched again next run.",
+                "The items of %s contracts were not stored, because looking up their types "
+                "was stopped; they are tried again next run.",
                 len(stopped_contract_ids),
             )
             all_items = [
@@ -1123,7 +1123,8 @@ class ContractAggregationService:
         Each contract asked for its items is counted once, under one of
         ITEM_FETCH_RESULTS, in the metric and in item_fetch_results when given.
 
-        Stops when the time for item fetching is up. The contracts left over, one whose
+        Stops when the time for item fetching is up, or when ESI's rate limits hold it back
+        for longer than the client will wait. The contracts left over, one whose
         fetch was cut short included, are neither processed nor counted: they keep their
         status, and the next run fetches them.
         """
