@@ -10,6 +10,7 @@ general shape of this trap: the gap only shows up when the real pipeline,
 not a hand-built fixture, writes the row.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -20,16 +21,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import Select, Update, select, update
+from sqlalchemy import Select, Update, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import fastapi_app.services.background_aggregation as bg_agg
-from fastapi_app.core.esi_client_class import ESIClient
+from fastapi_app.core.esi_client_class import ESIClient, esi_route_label
 from fastapi_app.core.exceptions import ESIRequestFailedError
 from fastapi_app.models.contracts import Contract, ContractItem, EsiTaxonomyCache
 from fastapi_app.schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
 from fastapi_app.services.background_aggregation import ContractAggregationService
 from fastapi_app.services.contract_service import still_listed_by_esi
+from fastapi_app.tests.clock_double import Clock
 from fastapi_app.tests.lock_double import FakeLockRedis as _FakeLockRedis
 from fastapi_app.tests.metric_samples import label_values, metric_value
 
@@ -93,6 +95,9 @@ def _make_service() -> ContractAggregationService:
     # from the taxonomy-name fan-out; tests that exercise failure paths override it.
     esi_client.get_universe_category = AsyncMock(return_value={"name": "Ship"})
     settings = MagicMock()
+    # A run works out its deadline from these, and a mock cannot be compared with a number.
+    settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS = 3600
+    settings.AGGREGATION_RUN_BUDGET_SECONDS = 2700
     return ContractAggregationService(esi_client=esi_client, settings=settings)
 
 
@@ -4799,3 +4804,608 @@ async def test_a_run_whose_only_region_is_never_read_whole_is_a_failure(
 
     record = json.loads(store[INGEST_KEY])
     assert (record["outcome"], record["last_success_at"]) == ("failure", prior)
+
+
+# --- run deadline ------------------------------------------------------------
+# One run gets one ESI allowance, kept below the schedule's interval so that its lock
+# outlives it. Item fetching stops before the allowance is gone, because every item it
+# fetched is wasted if no time is left to look the item's type up. Whatever the run could
+# not reach must look exactly as if the run had never asked for it.
+
+HOUR = 3600
+
+
+@asynccontextmanager
+async def _ingestion_over(server, monkeypatch, *, interval=HOUR, budget=2700, regions=None):
+    """(service, lock and freshness store) for whole runs against `server`."""
+    settings = _freshness_service(regions or [10000002]).settings
+    settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS = interval
+    settings.AGGREGATION_RUN_BUDGET_SECONDS = budget
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(server, settings=settings) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                yield service, store
+
+
+def _slow_items(clock: Clock, seconds: float, rows: list[dict]):
+    """An item page that takes `seconds` to arrive."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        clock.advance(seconds)
+        return httpx.Response(200, json=rows, headers={"X-Pages": "1"})
+
+    return respond
+
+
+async def _contract_and_item_rows(db_session: AsyncSession) -> tuple[list, list]:
+    """Every stored contract and item row, whole, read from the database itself."""
+    contracts = await db_session.execute(
+        select(Contract.__table__).order_by(Contract.contract_id)
+    )
+    items = await db_session.execute(
+        select(ContractItem.__table__).order_by(ContractItem.record_id)
+    )
+    return list(contracts.all()), list(items.all())
+
+
+@pytest.mark.parametrize(
+    "interval, budget, run_seconds, item_seconds",
+    [
+        pytest.param(3600, 2700, 2700, 2400, id="production"),
+        pytest.param(7200, 2700, 2700, 2400, id="a-longer-interval-adds-nothing"),
+        pytest.param(3600, 3600, 2700, 2400, id="budget-too-long-for-the-interval"),
+        pytest.param(600, 2700, 450, 300, id="short-interval"),
+        pytest.param(300, 2700, 225, 150, id="interval-shorter-than-the-full-reserve"),
+    ],
+)
+async def test_run_budget_is_clamped_below_the_interval(
+    db_session: AsyncSession, monkeypatch, interval, budget, run_seconds, item_seconds
+):
+    """Clamped rather than refused at startup, where an error would keep the site down.
+
+    Item fetching sees an earlier deadline than the run, and type lookups see the run's.
+    """
+    Clock(monkeypatch)
+    seconds_left = {}
+    server = _EsiServer(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+
+    def noting_time_left(request: httpx.Request) -> httpx.Response:
+        route = esi_route_label(request.url.path)
+        seconds_left.setdefault(route, set()).add(service.esi_client.deadline.remaining())
+        return server(request)
+
+    async with _ingestion_over(
+        noting_time_left, monkeypatch, interval=interval, budget=budget
+    ) as (service, store):
+        await service.run_aggregation()
+
+    assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+    assert seconds_left == {
+        "region_contracts": {run_seconds},
+        "universe_resolve": {run_seconds},
+        "contract_items": {item_seconds},
+        "universe_static": {run_seconds},
+    }
+
+
+async def test_items_not_reached_in_one_run_are_fetched_by_the_next(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Two of four contracts fit. They are stored complete, and the other two are listed
+    and waiting: not failed, not attempted, and mentioned once rather than once each. The
+    second run starts with a full allowance and asks for those two only."""
+    clock = Clock(monkeypatch)
+    ids = [960001, 960002, 960003, 960004]
+    server = _EsiServer(
+        item_pages={cid: [_slow_items(clock, 1200, [_item_row(cid, 587)])] for cid in ids},
+        regions={10000002: [_ship_contract_dict(cid) for cid in ids]},
+    )
+    before = _item_fetches_counted()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+        assert [await _enrichment_state(db_session, cid) for cid in ids] == [
+            (True, "COMPLETED", bg_agg.ENRICHMENT_VERSION),
+            (True, "COMPLETED", bg_agg.ENRICHMENT_VERSION),
+            (False, "PENDING_ITEMS", 0),
+            (False, "PENDING_ITEMS", 0),
+        ]
+        assert await _visible_contracts(db_session) == set(ids)
+        assert _increases(before, _item_fetches_counted()) == {"complete": 2}
+        assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success", complete=2)]
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            "Item fetching stopped with 2 contracts left for the next run: ESI request "
+            "failed with status 0: No time left to request "
+            "/v1/contracts/public/items/960003/?page=1"
+        ]
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+
+        server.requests.clear()
+        caplog.clear()
+        await service.run_aggregation()
+
+    assert [len(server.item_pages_requested(cid)) for cid in ids] == [0, 0, 1, 1]
+    for cid in ids:
+        assert await _enrichment_state(db_session, cid) == (
+            True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+        )
+    assert _loud_records(caplog) == []
+
+
+async def test_an_item_fetch_cut_short_leaves_the_reserve_whole(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The second contract is slow, then fails, with a moment of item time left. Retrying
+    it would eat into the time kept for type lookups, and the first contract's items need
+    those to be worth storing. The cut-short fetch is not a failed one: nothing is known
+    to be wrong with the contract."""
+    clock = Clock(monkeypatch)
+    left_at_type_lookup = []
+
+    def slow_failure(request: httpx.Request) -> httpx.Response:
+        clock.advance(2399.9)
+        return httpx.Response(503)
+
+    server = _EsiServer(
+        item_pages={960001: [[_item_row(1, 587)]], 960002: [slow_failure], 960003: [[]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (960001, 960002, 960003)]},
+    )
+    before = _item_fetches_counted()
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        lookup = service.esi_client.get_universe_type
+
+        async def noting_lookup(type_id):
+            left_at_type_lookup.append(round(service.esi_client.deadline.remaining(), 1))
+            return await lookup(type_id)
+
+        service.esi_client.get_universe_type = noting_lookup
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+    assert left_at_type_lookup == [300.1]
+    assert len(server.item_pages_requested(960002)) == 1
+    assert server.item_pages_requested(960003) == []
+    assert await _enrichment_state(db_session, 960001) == (
+        True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+    )
+    for cid in (960002, 960003):
+        assert await _enrichment_state(db_session, cid) == (False, "PENDING_ITEMS", 0)
+    assert _increases(before, _item_fetches_counted()) == {"complete": 1}
+    assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success", complete=1)]
+    assert _failed_item_fetches(caplog) == (
+        [],
+        [
+            "ESI request to /v1/contracts/public/items/960002/?page=1 failed with status "
+            "503. Attempt 1/3.",
+            "Item fetching stopped with 2 contracts left for the next run: ESI request "
+            "failed with status 0: A wait of 0.5s would outlast the deadline",
+        ],
+    )
+
+
+async def test_a_short_interval_still_fetches_items(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """At 300 s the whole allowance is under the full reserve, which would leave item
+    fetching no time in any run, for ever."""
+    clock = Clock(monkeypatch)
+    ids = [960001, 960002, 960003]
+    server = _EsiServer(
+        item_pages={cid: [_slow_items(clock, 80, [_item_row(cid, 587)])] for cid in ids},
+        regions={10000002: [_ship_contract_dict(cid) for cid in ids]},
+    )
+    async with _ingestion_over(server, monkeypatch, interval=300) as (service, _):
+        await service.run_aggregation()
+
+    states = [(await _enrichment_state(db_session, cid))[1] for cid in ids]
+    assert states == ["COMPLETED", "COMPLETED", "PENDING_ITEMS"]
+
+
+async def test_a_sweep_that_runs_out_of_time_hides_nothing(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The first region uses up the run, so neither is read. Both keep every contract, the
+    run is a failure, and the next run is not held to the spent deadline."""
+    clock = Clock(monkeypatch)
+    regions = {
+        10000002: [_courier_contract_dict(960001)],
+        10000043: [_courier_contract_dict(960002)],
+    }
+    server = _EsiServer(regions=dict(regions))
+
+    def slow_failure(request: httpx.Request) -> httpx.Response:
+        clock.advance(2700)
+        return httpx.Response(503)
+
+    async with _ingestion_over(server, monkeypatch, regions=list(regions)) as (service, store):
+        await service.run_aggregation()
+        first = json.loads(store[INGEST_KEY])
+        rows = await _contract_and_item_rows(db_session)
+        assert await _visible_contracts(db_session) == {960001, 960002}
+        assert _loud_records(caplog) == []
+
+        server.regions[10000002] = slow_failure
+        server.requests.clear()
+        clock.advance(HOUR)
+        await service.run_aggregation()
+
+        assert server.regions_requested() == [10000002]
+        assert await _contract_and_item_rows(db_session) == rows
+        assert await _visible_contracts(db_session) == {960001, 960002}
+        record = json.loads(store[INGEST_KEY])
+        assert (record["outcome"], record["regions_ok"], record["regions_failed"]) == (
+            "failure", 0, 2,
+        )
+        assert record["last_success_at"] == first["last_success_at"]
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+
+        server.regions = dict(regions)
+        await service.run_aggregation()
+        assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+
+async def test_a_deadline_that_passes_during_a_write_does_not_undo_it(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Deadlines stop requests, never database work: the swept contracts are stored and
+    stamped, and only what still needed ESI is left for the next run."""
+    clock = Clock(monkeypatch)
+    write = bg_agg.bulk_upsert
+
+    async def slow_write(session, model, rows, **kwargs):
+        await write(session, model, rows, **kwargs)
+        clock.advance(2700)
+
+    monkeypatch.setattr(bg_agg, "bulk_upsert", slow_write)
+    server = _EsiServer(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        await service.run_aggregation()
+
+    assert await _visible_contracts(db_session) == {960001}
+    assert await _enrichment_state(db_session, 960001) == (False, "PENDING_ITEMS", 0)
+    assert server.item_pages_requested(960001) == []
+    assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Item fetching stopped with 1 contracts left for the next run: ESI request failed "
+        "with status 0: No time left to request /v1/contracts/public/items/960001/?page=1"
+    ]
+
+
+class _LookupRunsOut(_EsiServer):
+    """ESI that answers one static lookup too late, and only to say it failed."""
+
+    def __init__(self, clock: Clock, path: str, **kwargs):
+        super().__init__(**kwargs)
+        self.clock = clock
+        self.path = path
+        self.late = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.late and request.url.path == self.path:
+            self.requests.append(request)
+            self.clock.advance(2700)
+            return httpx.Response(503)
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize(
+    "path, kind",
+    [("/v3/universe/types/587/", "Type"), ("/v1/universe/groups/25/", "Group")],
+)
+async def test_a_type_lookup_that_runs_out_of_time_leaves_the_contract_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog, path, kind
+):
+    """Both contracts are fetched again after an enrichment fix, and time runs out while
+    one item's type or group is looked up. Writing that item without its type would blank the name
+    and category already stored, so its contract keeps its rows and its place in the
+    queue. The other contract's types were cached, so it is completed."""
+    clock = Clock(monkeypatch)
+    mineral, ship = 960001, 960002
+    server = _LookupRunsOut(
+        clock,
+        path,
+        item_pages={mineral: [[_item_row(1, 34)]], ship: [[_item_row(2, 587), _item_row(3, 34)]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (mineral, ship)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        await service.run_aggregation()
+        ship_items = await _stored_items(db_session, ship)
+        assert [item["type_name"] for item in ship_items] == ["Rifter", "Tritanium"]
+
+        current_version = bg_agg.ENRICHMENT_VERSION
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", current_version + 1)
+        for cached in ("/v3/universe/types/587/", "/v1/universe/groups/25/"):
+            del service.esi_client.redis_client.store[f"esi-object:{cached}"]
+        server.late = True
+        caplog.clear()
+        await service.run_aggregation()
+
+        assert await _stored_items(db_session, ship) == ship_items
+        assert await _enrichment_state(db_session, ship) == (True, "COMPLETED", current_version)
+        assert await _enrichment_state(db_session, mineral) == (
+            False, "COMPLETED", current_version + 1
+        )
+        assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            f"ESI request to {path} failed with status 503. Attempt 1/3.",
+            f"{kind} resolution ran out of time with 1 of 2 ids left.",
+            "The items of 1 contracts were not stored, for want of time to look up their "
+            "types; they are fetched again next run.",
+        ]
+
+        server.late = False
+        await service.run_aggregation()
+        assert await _enrichment_state(db_session, ship) == (
+            True, "COMPLETED", current_version + 1
+        )
+
+
+# --- cancellation ------------------------------------------------------------
+# A deploy stops the scheduler, which cancels the run wherever it happens to be waiting.
+# Everything a run writes is one transaction, so either all of it lands or none does, and
+# the record must say which. No deadline of ours cancels anything but an HTTP request.
+
+
+class _Hold:
+    """A point in the run that is reached and then never left."""
+
+    def __init__(self):
+        self.reached = asyncio.Event()
+
+    async def __call__(self, *args, **kwargs):
+        self.reached.set()
+        await asyncio.Event().wait()
+
+
+async def _cancel_once_held(service: ContractAggregationService, hold: _Hold) -> None:
+    run = asyncio.create_task(service.run_aggregation())
+    async with asyncio.timeout(10):
+        await hold.reached.wait()
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+
+def _hold_request(monkeypatch, server, service, hold, path_pattern: str) -> None:
+    """Never answer the first request whose path matches."""
+    transport_get = service.esi_client.http_client.get
+
+    async def get(path, **kwargs):
+        if re.match(path_pattern, path):
+            await hold()
+        return await transport_get(path, **kwargs)
+
+    monkeypatch.setattr(service.esi_client.http_client, "get", get)
+
+
+def _hold_after_write(monkeypatch, hold, model) -> None:
+    """Stop straight after the first write to `model`'s table, before the commit."""
+    write = bg_agg.bulk_upsert
+
+    async def bulk_upsert(session, written_model, rows, **kwargs):
+        await write(session, written_model, rows, **kwargs)
+        if written_model is model:
+            await hold()
+
+    monkeypatch.setattr(bg_agg, "bulk_upsert", bulk_upsert)
+
+
+STAGE_HOLDS = {
+    "sweep": lambda *args: _hold_request(*args, r"/v1/contracts/public/\d+/"),
+    "persist_contracts": lambda mp, server, service, hold: _hold_after_write(mp, hold, Contract),
+    "fetch_items": lambda *args: _hold_request(*args, r"/v1/contracts/public/items/960003/"),
+    "enrich": lambda *args: _hold_request(*args, r"/v3/universe/types/587/"),
+    "persist_items": lambda mp, server, service, hold: _hold_after_write(mp, hold, ContractItem),
+}
+
+
+def _changed_region() -> dict[int, list[dict]]:
+    """960001 at another price, 960002 gone, 960003 listed since the seeding run."""
+    return {
+        10000002: [
+            {**_ship_contract_dict(960001), "price": 5.0},
+            _ship_contract_dict(960003),
+        ]
+    }
+
+
+def _region_server() -> _EsiServer:
+    return _EsiServer(
+        item_pages={cid: [[_item_row(cid, 34)]] for cid in (960001, 960002)}
+        | {960003: [[_item_row(960003, 587)]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (960001, 960002)]},
+    )
+
+
+@pytest.mark.parametrize("stage", STAGES)
+async def test_cancelling_a_run_at_any_stage_leaves_stored_data_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog, stage
+):
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        await service.run_aggregation()
+        seeded = json.loads(store[INGEST_KEY])
+        rows = await _contract_and_item_rows(db_session)
+        assert (len(rows[0]), len(rows[1])) == (2, 2)
+
+        server.regions = _changed_region()
+        before = _runs_observed()
+        hold = _Hold()
+        with monkeypatch.context() as patched, caplog.at_level("INFO"):
+            STAGE_HOLDS[stage](patched, server, service, hold)
+            caplog.clear()
+            await _cancel_once_held(service, hold)
+
+        assert await _contract_and_item_rows(db_session) == rows
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+        record = json.loads(store[INGEST_KEY])
+        assert (record["outcome"], record["last_success_at"]) == (
+            "failure", seeded["last_success_at"],
+        )
+        assert _increases(before, _runs_observed()) == {"failure": 1}
+        assert [line.split(" duration")[0] for line in _info_lines(caplog, "Aggregation run f")] == [
+            "Aggregation run finished: outcome=failure"
+        ]
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            "Aggregation run cancelled; commit of its database changes: not started."
+        ]
+
+        # Nothing the cancelled run held blocks the next one.
+        await service.run_aggregation()
+        assert await _visible_contracts(db_session) == {960001, 960003}
+
+
+@asynccontextmanager
+async def _slow_commits_on_contracts():
+    """Make PostgreSQL itself spend a long time inside COMMIT."""
+    statements = [
+        """CREATE OR REPLACE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM pg_sleep(5); RETURN NULL; END $$""",
+        """CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT OR UPDATE ON contracts
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()""",
+    ]
+    async with bg_agg.AsyncSessionLocal() as session:
+        for statement in statements:
+            await session.execute(text(statement))
+        await session.commit()
+    try:
+        yield
+    finally:
+        async with bg_agg.AsyncSessionLocal() as session:
+            await session.execute(text("DROP FUNCTION hold_commit() CASCADE"))
+            await session.commit()
+
+
+async def _until_committing() -> None:
+    """Wait for another connection to be inside COMMIT."""
+    committing = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+        "AND state = 'active' AND query ILIKE 'commit%'"
+    )
+    async with asyncio.timeout(10), bg_agg.AsyncSessionLocal() as session:
+        while not await session.scalar(committing):
+            await session.rollback()  # a transaction keeps seeing its first answer
+            await asyncio.sleep(0.01)
+
+
+async def _committed_rows() -> tuple[list, list]:
+    """Read in a session of its own, so that no open transaction blocks the trigger."""
+    async with bg_agg.AsyncSessionLocal() as session:
+        return await _contract_and_item_rows(session)
+
+
+async def test_cancelling_a_run_inside_its_commit_leaves_stored_data_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The server is already executing COMMIT. The driver cancels that too, and the
+    transaction ends whole: this one rolled back."""
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        await service.run_aggregation()
+        rows = await _committed_rows()
+
+        server.regions = _changed_region()
+        async with _slow_commits_on_contracts():
+            run = asyncio.create_task(service.run_aggregation())
+            await _until_committing()
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                async with asyncio.timeout(10):
+                    await run
+
+        assert await _committed_rows() == rows
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+        assert json.loads(store[INGEST_KEY])["outcome"] == "failure"
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            "Aggregation run cancelled; commit of its database changes: interrupted."
+        ]
+
+        await service.run_aggregation()
+        assert await _visible_contracts(db_session) == {960001, 960003}
+
+
+async def test_a_run_cancelled_after_its_commit_is_recorded_as_the_success_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The contracts are on the site, freshly stamped. A failure record would have /ready
+    report them as stale."""
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        hold = _Hold()
+        before = _runs_observed()
+        with monkeypatch.context() as patched:
+            patched.setattr(ESIClient, "__aexit__", lambda self, *exc: hold())
+            await _cancel_once_held(service, hold)
+
+        assert await _visible_contracts(db_session) == {960001, 960002}
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+        record = json.loads(store[INGEST_KEY])
+        assert (record["outcome"], record["last_success_at"]) == ("success", record["finished_at"])
+        assert _increases(before, _runs_observed()) == {"success": 1}
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            "Aggregation run cancelled; commit of its database changes: done."
+        ]
+
+
+async def test_a_run_cancelled_while_recording_its_outcome_reports_it_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The run is over and counted by then. Handling the cancellation must not count it a
+    second time, as a failure."""
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        hold = _Hold()
+        before = _runs_observed()
+        with monkeypatch.context() as patched:
+            patched.setattr(_FakeLockRedis, "get", hold)
+            await _cancel_once_held(service, hold)
+
+    assert _increases(before, _runs_observed()) == {"success": 1}
+    assert bg_agg.AGGREGATION_LOCK_KEY not in store
+    assert INGEST_KEY not in store
+
+
+async def test_a_cancelled_run_leaves_a_lock_it_no_longer_holds(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Its lock expired and another runner took it. Cleaning up must not free theirs."""
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        hold = _Hold()
+        _hold_request(monkeypatch, server, service, hold, r"/v1/contracts/public/\d+/")
+        run = asyncio.create_task(service.run_aggregation())
+        await hold.reached.wait()
+        store[bg_agg.AGGREGATION_LOCK_KEY] = "another-runner"
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+    assert store[bg_agg.AGGREGATION_LOCK_KEY] == "another-runner"
+
+
+@pytest.mark.parametrize("holder", [None, "another-runner"])
+async def test_a_run_cancelled_while_taking_the_lock_does_not_leave_it_taken(holder):
+    """Valkey can grant the lock just as the run is cancelled, before the reply is read.
+    Left behind, it would stop ingestion until it expired, for over an hour."""
+    store = {bg_agg.AGGREGATION_LOCK_KEY: holder} if holder else {}
+    hold = _Hold()
+
+    class _ReplyNeverRead(_FakeLockRedis):
+        async def set(self, *args, **kwargs):
+            await super().set(*args, **kwargs)
+            await hold()
+
+    redis = _ReplyNeverRead(store)
+    with patch.object(bg_agg.aioredis, "from_url", return_value=redis):
+        await _cancel_once_held(_freshness_service([10000002]), hold)
+
+    assert store.get(bg_agg.AGGREGATION_LOCK_KEY) == holder
+    assert redis.ops[-1] == "aclose"

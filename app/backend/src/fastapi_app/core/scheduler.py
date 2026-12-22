@@ -36,11 +36,11 @@ def add_aggregation_job(scheduler: AsyncIOScheduler, aggregation_service: Contra
         id="aggregate_public_contracts",
         replace_existing=True,
         misfire_grace_time=300,  # 5 minutes
-        # Serializes runs in-process: the Valkey lock's TTL is shorter than a
-        # full-corpus resweep, so this — not the lock — is what prevents a
-        # concurrent runner (see the ENRICHMENT_VERSION runbook in
-        # services/background_aggregation.py). Explicit, though it matches the
-        # library default, because the runbook's safety argument depends on it.
+        # Serializes runs in-process. The Valkey lock cannot be relied on for that:
+        # a run's ESI time is limited to less than the lock's TTL, but its database
+        # time is not, so a run can still outlast the lock. Explicit, though it
+        # matches the library default, because the run's deadline is kept on a client
+        # that two runs at once would share (services/background_aggregation.py).
         max_instances=1,
         next_run_time=datetime.now()  # Run immediately on startup
     )
