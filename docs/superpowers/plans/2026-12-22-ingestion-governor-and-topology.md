@@ -18,7 +18,7 @@
 |---|---|---|---|---|
 | 1 | Ingestion metrics | Routine | 🚧 in review, code complete on `claude/ingestion-metrics` (stacked on the item-fetch branch) | [PR #218](https://github.com/scarson/hangar-bay/pull/218) |
 | 2 | Complete, consistent region sweeps | Review (data integrity) | 🚧 in review, code complete on `claude/consistent-region-sweeps` (stacked on Slice 1) | [PR #222](https://github.com/scarson/hangar-bay/pull/222) |
-| 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 claimed 2026-12-22T15:44Z on `claude/ingestion-deadlines`, stacked on Slice 2 | none |
+| 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 claimed 2026-12-22T15:44Z on `claude/ingestion-deadlines`, stacked on Slice 2; code complete, no PR yet | none |
 | 4 | Shared rate-limit governor | Routine | ⬜ after 3 | none |
 | 5a | Extract enrichment and lock code, no behaviour change | Routine | ⬜ after 4 and decision 8 | none |
 | 5b-schema | Retry columns only: migration and model fields | Review (schema) | ⬜ after 5a | none |
@@ -55,10 +55,9 @@
   | The same with healthy responses of about 35 s a sweep, torn each time | 201 s | 201 s |
   | All ESI work in a run | No limit | 2700 s |
 
-  A run's last ESI call therefore ends 900 s before the next run is due and 1200 s before the 3900 s lock TTL. Database time and Valkey reads are not limited until Slice 5b. A run whose database work outlasts the 1200 s loses its lock, and only `max_instances=1` then prevents overlap.
+  The deadline covers every attempt of a sweep and its waits; a restart does not renew it. A run's last ESI call therefore ends 900 s before the next run is due and 1200 s before the 3900 s lock TTL. Database time and Valkey reads are not limited until Slice 5b. A run whose database work outlasts the 1200 s loses its lock, and only `max_instances=1` then prevents overlap.
 - **A version-bump resweep now takes about three hourly runs.** Some 80 minutes of fetching at 2400 s less the sweep per run. Item filters report partial coverage for that long. Contracts are fetched in ESI's order, oldest first, so a contract listed during a resweep can wait two or three hours to be recognised as a ship. Slice 5b's never-enriched-first order fixes that; until then, avoid a bump.
 - **Existing defect, not fixed here:** when ESI itself fails a type or group lookup, the item is still written with an empty name and category over stored ones, until a later run repairs it. It happens only to contracts being fetched again.
-
 - **Existing defect, not fixed by any slice:** the HTTP client that user requests share (`core/http_client.py`) sends no `X-Compatibility-Date`, so watchlist adds are answered at ESI's oldest published date (pitfall ESI-4, the compatibility-date floor). Only ingestion's own client sends the header. Fix it separately.
 - **The Slice 1 stages do not add up to the run.** No stage covers name and station resolution, the already-enriched lookup, taxonomy names, the status updates or the commit. Slice 5b's gate reads `sweep + persist_contracts`, but discovery also resolves names and stations, so compare the stage lines with the run's duration before sizing its budget.
 - **A route-wide 403 or 404 on item reads counts as `gone`, not `failed`.** The sign of either wholesale fault is `item_fetches_complete=0` beside a large `gone` or `failed`.
