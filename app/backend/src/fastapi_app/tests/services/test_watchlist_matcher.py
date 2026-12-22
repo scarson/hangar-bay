@@ -120,6 +120,43 @@ async def test_an_item_exchange_contract_matches_and_renders_its_own_label(
     )
 
 
+async def test_an_alert_says_when_the_contract_also_requests_items(db_session: AsyncSession):
+    """An Orca at 1 ISK plus 494 PLEX must not reach a watcher as an Orca at 1 ISK.
+
+    The contract requests two item rows, so a join that multiplied the match would show
+    up as more than one match. The plain sale beside it, matched in the same run, pins
+    that the wording belongs to the contract that earned it.
+    """
+    u = await _user(db_session)
+    await _watch(db_session, u, type_id=28606, type_name="Orca", max_price=900_000_000)
+    await _contract(db_session, cid=5021, price=1, ctype="item_exchange",
+                    location="Jita IV - Moon 4")
+    await _item(db_session, cid=5021, type_id=28606)
+    await _item(db_session, cid=5021, type_id=44992, is_included=False)
+    await _item(db_session, cid=5021, type_id=34, is_included=False)
+    await _contract(db_session, cid=5022, price=850_000_000, ctype="item_exchange",
+                    location="Jita IV - Moon 4")
+    await _item(db_session, cid=5022, type_id=28606)
+    await _item(db_session, cid=5022, type_id=34)
+
+    matched, created = await _service()._match_and_notify(db_session)
+    assert matched == 2 and created == 2
+    notes = (
+        await db_session.execute(select(Notification).order_by(Notification.contract_id))
+    ).scalars().all()
+    assert [(note.contract_id, note.message) for note in notes] == [
+        (
+            5021,
+            "Orca available in an item exchange priced 1 ISK plus requested items "
+            "in Jita IV - Moon 4",
+        ),
+        (
+            5022,
+            "Orca available in an item exchange priced 850,000,000 ISK in Jita IV - Moon 4",
+        ),
+    ]
+
+
 @pytest.mark.parametrize("item_bearing_type", sorted(ITEM_BEARING_CONTRACT_TYPES))
 async def test_every_item_bearing_contract_type_matches(
     db_session: AsyncSession, item_bearing_type: str
@@ -650,7 +687,9 @@ async def test_the_unknown_location_fallback_covers_every_falsy_name(
     here is the SHAPE of the guard, while the integration test above pins the call site.
     """
     for absent in (None, ""):
-        assert wm._render_message("Caracal", "auction", 10_500_000, absent) == (
+        assert wm._render_message(
+            "Caracal", "auction", 10_500_000, absent, requests_items=False
+        ) == (
             "Caracal available in an auction priced 10,500,000 ISK in an unknown location"
         ), f"location={absent!r}"
 
@@ -925,5 +964,7 @@ async def test_an_unlabelled_contract_type_renders_a_vague_noun_rather_than_rais
     kept as the last parametrization because a type outside the enum is a real shape too.
     """
     monkeypatch.setattr(wm, "_SHIP_TYPE_LABELS", {})
-    rendered = wm._render_message("Caracal", gated_type, 10_500_000, "Jita IV")
+    rendered = wm._render_message(
+        "Caracal", gated_type, 10_500_000, "Jita IV", requests_items=False
+    )
     assert rendered == "Caracal available in a contract priced 10,500,000 ISK in Jita IV"
