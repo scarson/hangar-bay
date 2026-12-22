@@ -8,11 +8,14 @@ from fastapi import FastAPI
 
 from ..core.config import Settings  # Keep for type hint if settings obj is still passed for interval
 from ..services.scheduled_jobs import (
-    run_aggregation_job,
+    ENRICHMENT_JOB_ID,
+    run_discovery_job,
+    run_enrichment_job,
     run_watchlist_matcher_job,
     wait_for_running_jobs,
 )
 from ..services.background_aggregation import ContractAggregationService  # Import the service
+from ..services.contract_enrichment import ContractEnrichmentService
 from ..services.watchlist_matcher import WatchlistMatcherService
 
 logger = logging.getLogger(__name__)
@@ -20,6 +23,8 @@ logger = logging.getLogger(__name__)
 # How long a stopping process waits for cancelled jobs to roll back and release their locks.
 # Render kills a service 30 s after asking it to stop, and open requests are drained first.
 JOB_STOP_TIMEOUT_SECONDS = 10
+
+ENRICHMENT_INTERVAL_SECONDS = 300
 
 
 def create_scheduler(app: FastAPI, settings: Settings) -> AsyncIOScheduler:
@@ -54,27 +59,52 @@ async def stop_scheduler(scheduler: AsyncIOScheduler) -> None:
         )
 
 
-def add_aggregation_job(scheduler: AsyncIOScheduler, aggregation_service: ContractAggregationService, settings: Settings):  # Add service, keep settings for interval
-    """Adds the contract aggregation job to the scheduler."""
+def add_discovery_job(
+    scheduler: AsyncIOScheduler, aggregation_service: ContractAggregationService, settings: Settings
+):
+    """Adds the contract discovery job to the scheduler."""
     scheduler.add_job(
-        run_aggregation_job,
+        run_discovery_job,
         trigger="interval",
-        args=[aggregation_service],
+        args=[aggregation_service, scheduler],
         seconds=settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS,
-        id="aggregate_public_contracts",
+        id="discover_contracts",
         replace_existing=True,
         misfire_grace_time=300,  # 5 minutes
-        # Serializes runs in-process. The Valkey lock cannot be relied on for that:
-        # a run's ESI time is limited to less than the lock's TTL, but its database
-        # time is not, so a run can still outlast the lock. Explicit, though it
-        # matches the library default, because the run's deadline is kept on a client
-        # that two runs at once would share (services/background_aggregation.py).
+        # Serializes runs in-process. Explicit, though it matches the library default,
+        # because the run's deadline is kept on a client that two runs at once would
+        # share (services/background_aggregation.py).
         max_instances=1,
         next_run_time=datetime.now()  # Run immediately on startup
     )
     logger.info(
-        f"Scheduled contract aggregation job to run every "
+        f"Scheduled contract discovery job to run every "
         f"{settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS} seconds."
+    )
+
+
+def add_enrichment_job(
+    scheduler: AsyncIOScheduler, enrichment_service: ContractEnrichmentService, settings: Settings
+):
+    """Adds the item enrichment job to the scheduler.
+
+    Discovery wakes it whenever it has committed. The interval is for what is due without a
+    new contract to announce it: retries, and a queue that one run did not empty.
+    """
+    scheduler.add_job(
+        run_enrichment_job,
+        trigger="interval",
+        args=[enrichment_service],
+        seconds=ENRICHMENT_INTERVAL_SECONDS,
+        id=ENRICHMENT_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=300,
+        # For the reason given at the discovery job: its runs share a client too.
+        max_instances=1,
+    )
+    logger.info(
+        f"Scheduled item enrichment job to run every {ENRICHMENT_INTERVAL_SECONDS} seconds "
+        "and after each discovery."
     )
 
 

@@ -1,7 +1,7 @@
 # ABOUTME: Tests for APScheduler construction — jobstore choice, app.state wiring and stopping.
 # ABOUTME: Pins the in-memory jobstore: scheduler state must never live in an evicting cache.
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -12,11 +12,13 @@ from fastapi import FastAPI
 import fastapi_app.main as main_mod
 from fastapi_app.core.config import settings
 from fastapi_app.core.scheduler import (
-    add_aggregation_job,
+    add_discovery_job,
+    add_enrichment_job,
     add_watchlist_matcher_job,
     create_scheduler,
     stop_scheduler,
 )
+from fastapi_app.services import scheduled_jobs
 
 
 def test_create_scheduler_uses_in_memory_jobstore():
@@ -38,17 +40,101 @@ def test_create_scheduler_attaches_scheduler_to_app_state():
     assert app.state.scheduler is scheduler
 
 
-def test_aggregation_job_runs_single_instance():
-    """max_instances=1 is what actually serializes aggregation runs — a run's database
-    time is unlimited, so it can outlast the Valkey lock's TTL (interval + margin), and a
-    second in-process instance would race its tail and reset the deadline on the ESI
-    client they share. The value must be pinned, not inherited from a library default.
+@pytest.mark.parametrize(
+    "add_job, job_id",
+    [(add_discovery_job, "discover_contracts"), (add_enrichment_job, "enrich_contracts")],
+)
+def test_each_ingestion_job_runs_single_instance(add_job, job_id):
+    """max_instances=1 keeps two runs of a job in one process apart even where the Valkey
+    lock cannot: the second would reset the deadline on the ESI client they share. The
+    value must be pinned, not inherited from a library default.
     """
     app = FastAPI()
     scheduler = create_scheduler(app, settings)
-    add_aggregation_job(scheduler, MagicMock(), settings)
-    job = scheduler.get_job("aggregate_public_contracts")
+    add_job(scheduler, MagicMock(), settings)
+    job = scheduler.get_job(job_id)
     assert job.max_instances == 1
+
+
+@pytest.fixture
+def no_backlog(monkeypatch):
+    monkeypatch.setattr(scheduled_jobs, "publish_enrichment_backlog", AsyncMock())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [True, False])
+async def test_a_commit_wakes_enrichment(no_backlog, committed):
+    """Contracts seen for the first time are enriched at once, not at the next interval.
+    A discovery that stored nothing has nothing to announce."""
+    scheduler = create_scheduler(FastAPI(), settings)
+    enriched = asyncio.Event()
+    enrichment = MagicMock(run_enrichment=AsyncMock(side_effect=lambda: enriched.set()))
+    discovered = asyncio.Event()
+
+    async def run_discovery():
+        discovered.set()
+        return committed
+
+    add_enrichment_job(scheduler, enrichment, settings)
+    add_discovery_job(scheduler, MagicMock(run_discovery=run_discovery), settings)
+    scheduler.start()
+    try:
+        async with asyncio.timeout(5):
+            await discovered.wait()
+            if committed:
+                await enriched.wait()
+            else:
+                await asyncio.sleep(0.1)
+        assert enriched.is_set() is committed
+        due_in = scheduler.get_job("enrich_contracts").next_run_time - datetime.now(timezone.utc)
+        assert timedelta(seconds=290) < due_in <= timedelta(seconds=300)
+    finally:
+        await stop_scheduler(scheduler)
+
+
+@pytest.mark.asyncio
+async def test_waking_enrichment_while_it_runs_neither_doubles_nor_stops_it(no_backlog, caplog):
+    """The running instance finds the new contracts by itself. The skipped one must not
+    cost the job its place in the schedule either."""
+    scheduler = create_scheduler(FastAPI(), settings)
+    started, finish = asyncio.Event(), asyncio.Event()
+    runs = []
+
+    async def run_enrichment():
+        runs.append("started")
+        started.set()
+        await finish.wait()
+        runs.append("finished")
+
+    add_enrichment_job(scheduler, MagicMock(run_enrichment=run_enrichment), settings)
+    scheduler.start()
+    try:
+        async with asyncio.timeout(5):
+            discovery = MagicMock(run_discovery=AsyncMock(return_value=True))
+            await scheduled_jobs.run_discovery_job(discovery, scheduler)
+            await started.wait()
+            await scheduled_jobs.run_discovery_job(discovery, scheduler)
+            while "maximum number of running instances reached" not in caplog.text:
+                await asyncio.sleep(0.01)
+            finish.set()
+            while len(runs) < 2:
+                await asyncio.sleep(0.01)
+        assert runs == ["started", "finished"]
+        assert scheduler.get_job("enrich_contracts").next_run_time > datetime.now(timezone.utc)
+    finally:
+        await stop_scheduler(scheduler)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_wake_up_does_not_fail_discovery(no_backlog, caplog):
+    scheduler = MagicMock()
+    scheduler.modify_job.side_effect = RuntimeError("no such job")
+    discovery = MagicMock(run_discovery=AsyncMock(return_value=True))
+
+    await scheduled_jobs.run_discovery_job(discovery, scheduler)
+
+    scheduled_jobs.publish_enrichment_backlog.assert_awaited_once_with()
+    assert "An error occurred during the scheduled discovery job: no such job" in caplog.text
 
 
 # --- stopping ----------------------------------------------------------------
@@ -72,7 +158,8 @@ class _SlowToStopService:
             await asyncio.sleep(self._cleanup_seconds)
             self.cleaned_up = True
 
-    run_aggregation = _run
+    run_discovery = _run
+    run_enrichment = _run
     run_matching = _run
 
 
@@ -81,8 +168,15 @@ def _add_matcher_job_now(scheduler, service, app_settings):
     scheduler.modify_job("match_watchlists", next_run_time=datetime.now())
 
 
+def _add_enrichment_job_now(scheduler, service, app_settings):
+    add_enrichment_job(scheduler, service, app_settings)
+    scheduler.modify_job("enrich_contracts", next_run_time=datetime.now())
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("add_job", [add_aggregation_job, _add_matcher_job_now])
+@pytest.mark.parametrize(
+    "add_job", [add_discovery_job, _add_enrichment_job_now, _add_matcher_job_now]
+)
 async def test_stopping_waits_for_a_running_job_to_clean_up(add_job):
     scheduler = create_scheduler(FastAPI(), settings)
     service = _SlowToStopService()
@@ -111,7 +205,7 @@ async def test_stopping_gives_up_on_a_job_that_does_not_stop(monkeypatch, caplog
     monkeypatch.setattr("fastapi_app.core.scheduler.JOB_STOP_TIMEOUT_SECONDS", 0.05)
     scheduler = create_scheduler(FastAPI(), settings)
     service = _SlowToStopService(cleanup_seconds=0.5)
-    add_aggregation_job(scheduler, service, settings)
+    add_discovery_job(scheduler, service, settings)
     scheduler.start()
     async with asyncio.timeout(5):
         await service.started.wait()
@@ -135,3 +229,34 @@ async def test_the_application_waits_for_its_running_job_before_it_exits(monkeyp
         async with main_mod.lifespan(FastAPI()):
             await service.started.wait()
     assert service.cleaned_up
+
+
+@pytest.mark.asyncio
+async def test_jobs_do_not_share_an_esi_client(monkeypatch):
+    """A client keeps its connections and its run's deadline on itself, so two overlapping
+    jobs would close each other's connections and use each other's time. They do share what
+    is known of ESI's error limits, and the lock that keeps their writes apart."""
+    for name in ("create_db_tables", "init_cache", "close_cache", "close_http_client"):
+        monkeypatch.setattr(main_mod, name, AsyncMock())
+    for name in ("setup_logging", "validate_sso_configuration", "init_http_client"):
+        monkeypatch.setattr(main_mod, name, MagicMock())
+    services = {}
+    for name in ("ContractAggregationService", "ContractEnrichmentService"):
+
+        def build(name=name, **kwargs):
+            services[name] = kwargs
+            return MagicMock(run_discovery=AsyncMock(return_value=False))
+
+        monkeypatch.setattr(main_mod, name, build)
+    monkeypatch.setattr(scheduled_jobs, "publish_enrichment_backlog", AsyncMock())
+
+    app = FastAPI()
+    async with main_mod.lifespan(app):
+        job_ids = {job.id for job in app.state.scheduler.get_jobs()}
+
+    discovery, enrichment = services.values()
+    assert discovery["esi_client"] is not enrichment["esi_client"]
+    assert discovery["esi_client"].governor is enrichment["esi_client"].governor
+    assert discovery["esi_client"].governor is app.state.esi_governor
+    assert discovery["write_lock"] is enrichment["write_lock"]
+    assert job_ids == {"discover_contracts", "enrich_contracts", "match_watchlists"}

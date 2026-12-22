@@ -84,11 +84,10 @@ async def test_lifespan_and_request_clients_share_one_governor(monkeypatch):
         monkeypatch.setattr(main_module, name, MagicMock())
     monkeypatch.setattr(main_module, "create_scheduler", MagicMock())
     monkeypatch.setattr(main_module, "add_watchlist_matcher_job", MagicMock())
-    monkeypatch.setattr(
-        main_module,
-        "add_aggregation_job",
-        lambda scheduler, service, settings: services.append(service),
-    )
+    for name in ("add_discovery_job", "add_enrichment_job"):
+        monkeypatch.setattr(
+            main_module, name, lambda scheduler, service, settings: services.append(service)
+        )
     # The application outlives this test, so what startup leaves on it must be taken back.
     monkeypatch.setattr(main_module.app.state, "esi_governor", None, raising=False)
 
@@ -100,9 +99,9 @@ async def test_lifespan_and_request_clients_share_one_governor(monkeypatch):
             redis_client=MagicMock(),
         )
 
-    [service] = services
+    assert len(services) == 2
     assert isinstance(client.governor, EsiGovernor)
-    assert client.governor is service.esi_client.governor
+    assert all(client.governor is service.esi_client.governor for service in services)
 
 
 async def test_a_request_is_served_without_a_governor_when_startup_has_not_run():

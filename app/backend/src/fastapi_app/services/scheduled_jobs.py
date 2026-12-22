@@ -1,11 +1,13 @@
 import asyncio
 import functools
 import logging
+from datetime import datetime, timezone
 
 from ..core.cache import CacheManager
 from ..core.config import settings
 from ..db import AsyncSessionLocal as async_session_factory
 from .background_aggregation import ContractAggregationService
+from .contract_enrichment import ContractEnrichmentService
 from .ingestion_backlog import publish_enrichment_backlog
 from ..core.esi_client_class import ESIClient
 import httpx
@@ -15,6 +17,8 @@ logger = logging.getLogger(__name__)
 # The jobs running now, so that a shutdown can wait for them. The scheduler has no public
 # way to ask: its own shutdown cancels them and returns at once.
 _running: set[asyncio.Task] = set()
+
+ENRICHMENT_JOB_ID = "enrich_contracts"
 
 
 def _awaited_on_shutdown(job):
@@ -41,19 +45,36 @@ async def wait_for_running_jobs(timeout: float) -> int:
 
 
 @_awaited_on_shutdown
-async def run_aggregation_job(aggregation_service: ContractAggregationService):
-    """
-    A top-level, importable function to run the contract aggregation service.
-    This function now expects an already initialized ContractAggregationService instance.
-    """
-    logger.info("Executing scheduled job: run_aggregation_job with injected service")
+async def run_discovery_job(aggregation_service: ContractAggregationService, scheduler):
+    """Scheduler job entrypoint for contract discovery; never propagates exceptions.
 
+    Discovery that committed wakes the enrichment job, so that contracts seen for the first
+    time do not wait for its next interval.
+    """
+    logger.info("Executing scheduled job: run_discovery_job")
     try:
-        await aggregation_service.run_aggregation()
+        if await aggregation_service.run_discovery():
+            # A run of it in progress is not disturbed: the scheduler skips the extra one with
+            # a warning, and the run in progress finds the contracts by itself.
+            scheduler.modify_job(ENRICHMENT_JOB_ID, next_run_time=datetime.now(timezone.utc))
     except Exception as e:
-        logger.error(f"An error occurred during the scheduled aggregation job: {e}", exc_info=True)
+        logger.error(f"An error occurred during the scheduled discovery job: {e}", exc_info=True)
     finally:
-        logger.info("Finished scheduled job: run_aggregation_job")
+        logger.info("Finished scheduled job: run_discovery_job")
+
+    await publish_enrichment_backlog()
+
+
+@_awaited_on_shutdown
+async def run_enrichment_job(enrichment_service: ContractEnrichmentService):
+    """Scheduler job entrypoint for item enrichment; never propagates exceptions."""
+    logger.info("Executing scheduled job: run_enrichment_job")
+    try:
+        await enrichment_service.run_enrichment()
+    except Exception as e:
+        logger.error(f"An error occurred during the scheduled enrichment job: {e}", exc_info=True)
+    finally:
+        logger.info("Finished scheduled job: run_enrichment_job")
 
     await publish_enrichment_backlog()
 
