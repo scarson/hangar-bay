@@ -151,7 +151,7 @@ Failures leave the saved webhook unchanged, with one exception: a 401 or 404 on 
 | 400 | URL refused; Discord does not recognise the webhook (404, 401); Discord refused the message (other 4xx) |
 | 429 | Our own test-message limit |
 | 502 | Discord timed out, errored, blocked or rate limited us. "Nothing was saved." |
-| 503 | Feature off, cipher not configured, or delivery currently paused (§7) |
+| 503 | `PUT` and `/test` only: feature off, cipher not configured, or delivery currently paused (§7). `GET` and `DELETE` always work |
 
 The handler commits before calling Discord, so a slow reply does not hold one of the ten database connections.
 
@@ -167,7 +167,7 @@ A scheduled job runs every 60 s (`DISCORD_DELIVERY_INTERVAL_SECONDS`, `max_insta
 
 1. **Claim (transaction 1).** Lock one due webhook with `FOR UPDATE SKIP LOCKED`, give it a 60 s lease, read its sendable rows, add 1 to their attempts, commit.
 2. **Send.** No transaction or connection is held.
-3. **Record (transaction 2).** Mark rows by id. Update the webhook only if the lease token still matches, so a late reply cannot disable a URL the user has just replaced.
+3. **Record (transaction 2).** If the lease token still matches, apply the outcome below to the rows and the webhook. If it does not, the user has replaced or removed the webhook meanwhile: a success still marks its rows, and any other outcome is ignored. A late 404 for the old URL therefore neither disables the new one nor drops alerts it should receive.
 
 ```
 null ─(never queued)
@@ -280,7 +280,7 @@ The plan names the tests per task. These matter most:
 - **No flood:** 500 existing notifications plus a new webhook send nothing.
 - **Brief delisting:** a contract missing from one ingestion cycle is still delivered when it returns.
 - **Crash points:** each row of the crash table, run against real Postgres.
-- **Stale reply:** a 404 for the old URL does not disable its replacement.
+- **Stale reply:** a 404 for the old URL does not disable its replacement or drop pending alerts.
 - **Embed dedup:** two watched hulls in one contract give one embed naming both.
 - **Outage:** timeouts for hours disable nothing.
 
@@ -319,6 +319,8 @@ No test contacts Discord. Before turning the flag on, Sam or an agent does one m
 - With the flag off, the tick timestamp would have frozen and read as a dead scheduler.
 - "Resumes by itself" hid a wait of up to 30 minutes, and there was no way to shorten it.
 - The failing message blamed Discord even when our own key was missing.
+
+**Final reread.** Changed: a late 404 for a replaced URL would have dropped alerts the new webhook should get; removing a webhook was refused while the flag was off; and the flag was a literal in `render.yaml`, so a blueprint sync could have undone an emergency switch-off.
 
 ### Still uncertain
 

@@ -167,7 +167,7 @@ Pure functions, no I/O. Content rules are in §8.
 - The sixth test post in ten minutes is refused without contacting Discord, and deleting the webhook does not reset the count.
 - `POST /test` on a disabled webhook re-enables it; a 404 on `/test` disables an active one.
 - **(M)** No database connection is checked out while the send is in progress.
-- `DELETE` twice returns 204 both times and drops pending rows.
+- `DELETE` twice returns 204 both times and drops pending rows. `GET` and `DELETE` work with the flag off; `PUT` and `/test` return 503.
 
 **Commits:** `feat(api): add discord webhook settings endpoints`, then `chore(web): regenerate api client for discord webhook endpoints`
 
@@ -202,12 +202,12 @@ class DiscordDeliveryService:
     async def _record(self, db, claim: Claim, result: SendResult) -> None: ...
 ```
 
-Behaviour is in §7. Check for any pending row first, so an idle tick costs one indexed query and never evaluates the listing watermark. A credential that fails to decrypt is recorded as `undecryptable` without calling the sender. Claim at most 2,000 rows at a time. `_record` marks notification rows by id, always; it updates the webhook only where `lease_token` matches.
+Behaviour is in §7. Check for any pending row first, so an idle tick costs one indexed query and never evaluates the listing watermark. A credential that fails to decrypt is recorded as `undecryptable` without calling the sender. Claim at most 2,000 rows at a time. When `lease_token` no longer matches, `_record` marks rows on success and ignores every other outcome.
 
 **Tests first**
 - One case per outcome row: states, `next_attempt_at`, `last_failure`, disabled fields.
 - **(M)** Each crash point in §7, by raising at that point and running a second tick. Exactly the two marked cases send twice, and none loses an alert.
-- **(M)** The webhook is replaced while a send is in progress and the old URL returns 404: the new webhook stays active.
+- **(M)** The webhook is replaced while a send is in progress and the old URL returns 404: the new webhook stays active and the rows stay pending. If the old URL succeeds instead, the rows are `delivered`.
 - Two concurrent claims take different webhooks. Use two real connections, because the savepoint fixture cannot show this.
 - 27 contracts: one POST, 10 embeds, 10 `delivered`, 17 `summarized`, nothing next tick.
 - Two watched hulls in one contract: one embed naming both, and both rows `delivered`.
@@ -274,7 +274,7 @@ Add `interceptDiscordWebhook`. **Every existing spec that opens `/notifications`
 - F007: add Discord delivery as a story, linking to the spec.
 - Pitfalls: (a) httpx logs full request URLs at INFO, so a secret in a URL leaks by default; (b) our 422 responses echo the request body.
 - `.env.example`: the two settings, and a note on the key-rotation comment that dropping a key also breaks saved webhooks.
-- `render.yaml`: `DISCORD_DELIVERY_ENABLED` set to `"false"`.
+- `render.yaml`: `DISCORD_DELIVERY_ENABLED` with `sync: false`, so the dashboard holds the value and a blueprint sync cannot undo an emergency switch-off. Unset means off.
 - Dashboard: outcomes, oldest pending age, paused.
 
 **Commit:** `docs: document discord alert delivery and its operating rules`
