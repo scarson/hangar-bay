@@ -1,15 +1,24 @@
 import { useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
+import { hashKey } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { Button } from '../../../components/Button'
 import { timeAgo } from '../../../lib/timeAgo'
 import { useDocumentTitle } from '../../../lib/useDocumentTitle'
 import { columnsFor } from '../columns'
 import { regionNames } from '../format'
-import { DEFAULT_DIRECTION, DEFAULT_PAGE, DEFAULT_SIZE, type ContractSearch, type SortField } from '../filters'
+import {
+  DEFAULT_DIRECTION,
+  DEFAULT_PAGE,
+  DEFAULT_SIZE,
+  toApiQuery,
+  type ContractSearch,
+  type SortField,
+} from '../filters'
 import { SaveSearchControl } from '../../saved-searches/components/SaveSearchControl'
 import { useContracts } from '../hooks/useContracts'
 import { ContractTable, ContractTableSkeleton } from './ContractTable'
-import { FilterRail } from './FilterRail'
+import { FilterRail, SEARCH_FIELD_ID } from './FilterRail'
 import { Pagination } from './Pagination'
 import { SegmentTabs, listTitle } from './SegmentTabs'
 
@@ -106,9 +115,39 @@ function EmptyResults({
   )
 }
 
+/**
+ * Whether two searches make the same API request. Compared as requests rather
+ * than as URL state because that is what the query cache is keyed on: padding
+ * around a term, or two different terms too short to send, differ in the URL
+ * and share one cached response.
+ */
+const sameRequest = (a: ContractSearch, b: ContractSearch) =>
+  hashKey([toApiQuery(a)]) === hashKey([toApiQuery(b)])
+
+/**
+ * The page the pager names beside the total of the rows on screen. A total
+ * outlives a change of page alone, so the pager then follows the URL at once and
+ * quick clicks add up. Rows held from any other request are counted under that
+ * request, so the pager names their page (WEB-1).
+ */
+const pagerPage = (search: ContractSearch, countsSearch: ContractSearch) =>
+  sameRequest({ ...countsSearch, page: search.page }, search) ? search.page : countsSearch.page
+
 export function ContractsPage({ search, from }: { search: ContractSearch; from: '/contracts/' }) {
   const navigate = useNavigate({ from })
-  const { data, isPending, isError, isFetching, refetch } = useContracts(search)
+  const {
+    data: fetched,
+    isPending,
+    isError,
+    isFetching,
+    isPlaceholderData,
+    refetch,
+    searchError,
+    isSearchBlocked,
+  } = useContracts(search)
+  // While the search text cannot be requested, whatever was fetched before it
+  // answers a different search, and no request is on its way to replace it.
+  const data = isSearchBlocked ? undefined : fetched
   const [filtersOpen, setFiltersOpen] = useState(false)
   const title = listTitle(search)
   useDocumentTitle(title)
@@ -140,6 +179,12 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
       }),
     })
 
+  // Opened synchronously: the field cannot take focus while its rail is hidden.
+  const editSearch = () => {
+    flushSync(() => setFiltersOpen(true))
+    document.getElementById(SEARCH_FIELD_ID)?.focus()
+  }
+
   const handleSort = (field: SortField) =>
     update({
       sort_by: field,
@@ -156,13 +201,32 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
   // clamping. Redirect to the last page instead of rendering the false
   // "no contracts match" card, which contradicts the "N matching" header and
   // traps the user behind "Clear filters" (destroying their query).
+  //
+  // Only a response to THIS request may decide that. Rows held from another
+  // search carry another population's total, and correcting against it would
+  // rewrite a valid page — Back to page 3 of a broad search, judged by the one
+  // page of the narrow search just left. Both halves are needed: the identity
+  // check covers a settled response held through the search debounce, which is
+  // not placeholder data, and the placeholder check covers rows held across a
+  // readiness change, whose request is the same.
   const pageCount = data ? Math.max(1, Math.ceil(data.total / (data.size ?? DEFAULT_SIZE))) : 1
-  const pageOutOfRange = data !== undefined && data.total > 0 && search.page > pageCount
+  const pageOutOfRange =
+    data !== undefined &&
+    !isPlaceholderData &&
+    sameRequest(data.countsSearch, search) &&
+    data.total > 0 &&
+    search.page > pageCount
   useEffect(() => {
-    if (pageOutOfRange) {
-      navigate({ search: (prev) => ({ ...prev, page: pageCount }), replace: true })
+    if (pageOutOfRange && data !== undefined) {
+      const { countsSearch } = data
+      navigate({
+        // Rechecked against the state being replaced, which may have moved on
+        // since the render that scheduled this.
+        search: (prev) => (sameRequest(countsSearch, prev) ? { ...prev, page: pageCount } : prev),
+        replace: true,
+      })
     }
-  }, [pageOutOfRange, pageCount, navigate])
+  }, [pageOutOfRange, pageCount, data, navigate])
 
   return (
     <div className="lg:grid lg:grid-cols-[236px_minmax(0,1fr)] lg:gap-8">
@@ -250,7 +314,17 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
           </p>
         ) : null}
 
-        {isPending ? (
+        {searchError !== undefined ? (
+          <div
+            role="alert"
+            className="flex flex-col items-start gap-3 rounded-md border border-danger/40 bg-danger-wash px-4 py-4"
+          >
+            <p className="text-sm text-ink">
+              {searchError} Shorten the search text to load contracts.
+            </p>
+            <Button onClick={editSearch}>Edit search</Button>
+          </div>
+        ) : isSearchBlocked || isPending ? (
           <ContractTableSkeleton />
         ) : isError ? (
           <div
@@ -262,7 +336,7 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
             </p>
             <Button onClick={() => refetch()}>Retry</Button>
           </div>
-        ) : pageOutOfRange ? (
+        ) : data === undefined || pageOutOfRange ? (
           // Transient: the effect above is navigating to the last valid page.
           <ContractTableSkeleton />
         ) : (
@@ -301,7 +375,7 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
                   isRefreshing={isFetching}
                 />
                 <Pagination
-                  page={search.page}
+                  page={pagerPage(search, data.countsSearch)}
                   size={data.size ?? DEFAULT_SIZE}
                   total={data.total}
                   onPage={goToPage}

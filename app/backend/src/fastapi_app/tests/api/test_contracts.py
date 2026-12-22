@@ -251,6 +251,17 @@ async def test_a_search_above_max_length_is_rejected_at_the_wire(client: AsyncCl
     assert at_cap.status_code == 200
 
 
+@pytest.mark.parametrize(
+    "length, expected_status",
+    [(2, 422), (3, 200), (100, 200), (101, 422)],
+)
+async def test_search_length_counts_code_points_at_the_wire(client: AsyncClient, length, expected_status):
+    """An astral character is one code point here and two UTF-16 units in the
+    browser, so a client counting units would disagree with both bounds."""
+    response = await client.get("/contracts/", params={"search": "\U0001F680" * length})
+    assert response.status_code == expected_status
+
+
 # --- The detail path's own guardrails (coverage register C-1..C-3) ---
 
 async def test_detail_serves_404_for_an_absent_contract(client: AsyncClient, db_session: AsyncSession):

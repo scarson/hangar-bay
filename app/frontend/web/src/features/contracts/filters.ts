@@ -67,6 +67,8 @@ export const ITEM_BEARING_TYPES: readonly ContractTypeValue[] = ['item_exchange'
 
 /** Backend ContractFilters.search has min_length=3; shorter values 422. */
 export const MIN_SEARCH_LENGTH = 3
+/** Backend ContractFilters.search has max_length=100; longer values 422. */
+export const MAX_SEARCH_LENGTH = 100
 export const DEFAULT_PAGE = 1
 export const DEFAULT_SIZE = 50
 export const MAX_SIZE = 100
@@ -317,14 +319,38 @@ function reconcileSort(
 }
 
 /**
+ * What a raw search value asks for, as every serializer and every guard reads
+ * it. Lengths are code points because that is what the server counts: an emoji
+ * is one there and two UTF-16 units in `.length`.
+ *
+ * Too short is not an error — the reader is mid-word, so the text is withheld
+ * and the other filters answer alone. Too long is: the text stays in `text`
+ * whole beside its `error`, because dropping it would quietly ask for every
+ * contract it was meant to exclude. Whoever sends a request checks `error`.
+ */
+export function searchText(value: string | undefined): {
+  text: string | undefined
+  error: string | undefined
+} {
+  const text = value?.trim()
+  const length = text === undefined ? 0 : Array.from(text).length
+  return {
+    text: length < MIN_SEARCH_LENGTH ? undefined : text,
+    error:
+      length > MAX_SEARCH_LENGTH
+        ? `Search must be ${MAX_SEARCH_LENGTH} characters or fewer.`
+        : undefined,
+  }
+}
+
+/**
  * URL state → API query object. Gates `search` below MIN_SEARCH_LENGTH:
  * a 1–2-char value stays in the URL (the user is mid-typing) but is never
  * sent — the backend would reject it with a 422.
  */
 export function toApiQuery(s: ContractSearch) {
-  const trimmed = s.search?.trim()
   return {
-    search: trimmed !== undefined && trimmed.length >= MIN_SEARCH_LENGTH ? trimmed : undefined,
+    search: searchText(s.search).text,
     min_price: s.min_price,
     max_price: s.max_price,
     region_ids: s.region_ids,

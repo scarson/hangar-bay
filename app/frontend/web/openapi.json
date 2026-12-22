@@ -1151,7 +1151,7 @@
             "type": "string"
           },
           "search_parameters": {
-            "$ref": "#/components/schemas/SavedSearchParameters"
+            "$ref": "#/components/schemas/SavedSearchCreateParameters"
           }
         },
         "required": [
@@ -1161,9 +1161,227 @@
         "title": "SavedSearchCreate",
         "type": "object"
       },
+      "SavedSearchCreateParameters": {
+        "additionalProperties": false,
+        "description": "What a creation request may hold: the stored shape plus ContractFilters' limits on text and\nintegers, so a search the contract list would reject is never saved. The limits live here\nrather than on the stored model because that model validates every read: one row beyond them\nwould fail serialization and take its owner's whole list down with it (FASTAPI-3).",
+        "properties": {
+          "category_id": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "maximum": 2147483647.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category Id"
+          },
+          "contract_type": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ContractType"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contract Type"
+          },
+          "group_id": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "maximum": 2147483647.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Id"
+          },
+          "is_bpc": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Bpc"
+          },
+          "max_me": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Me"
+          },
+          "max_price": {
+            "anyOf": [
+              {
+                "maximum": 1000000000000000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Price"
+          },
+          "max_runs": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Runs"
+          },
+          "max_te": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Te"
+          },
+          "min_me": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Me"
+          },
+          "min_price": {
+            "anyOf": [
+              {
+                "maximum": 1000000000000000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Price"
+          },
+          "min_runs": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Runs"
+          },
+          "min_te": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Te"
+          },
+          "region_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "maximum": 2147483647.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region Ids"
+          },
+          "search": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Search"
+          },
+          "ships_only": {
+            "default": true,
+            "title": "Ships Only",
+            "type": "boolean"
+          },
+          "size": {
+            "default": 50,
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Size",
+            "type": "integer"
+          },
+          "sort_by": {
+            "$ref": "#/components/schemas/SortableContractFields",
+            "default": "date_issued"
+          },
+          "sort_direction": {
+            "$ref": "#/components/schemas/SortDirection",
+            "default": "desc"
+          }
+        },
+        "title": "SavedSearchCreateParameters",
+        "type": "object"
+      },
       "SavedSearchParameters": {
         "additionalProperties": false,
-        "description": "Server-side validation model for a saved search's stored filter blob. Mirrors the\nfrontend ContractSearch shape minus `page`; extra=\"forbid\" rejects the wire-only\n`is_ship_contract`, `page`, and arbitrary junk (design \u00a74.5). The type, taxonomy, and\nblueprint-attribute filters are held here because the contracts query honours them; their\nbounds match ContractFilters so a saved blob can never replay into a 422.",
+        "description": "Server-side validation model for a saved search's stored filter blob. Mirrors the\nfrontend ContractSearch shape minus `page`; extra=\"forbid\" rejects the wire-only\n`is_ship_contract`, `page`, and arbitrary junk (design \u00a74.5). The type, taxonomy, and\nblueprint-attribute filters are held here because the contracts query honours them, and their\nlower bounds match ContractFilters. Its upper bounds, and its ban on NUL in `search`, are\nabsent here because this model also reads stored rows; SavedSearchCreateParameters applies\nthem to what may be written.",
         "properties": {
           "category_id": {
             "anyOf": [
@@ -1604,6 +1822,7 @@
             "anyOf": [
               {
                 "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
@@ -2006,6 +2225,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": -1,
                   "type": "integer"
                 },
@@ -2025,6 +2245,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": -1,
                   "type": "integer"
                 },
@@ -2044,6 +2265,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -2063,6 +2285,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -2082,6 +2305,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -2101,6 +2325,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -2121,6 +2346,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2142,6 +2369,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2163,6 +2392,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 9223372036854775807,
+                    "minimum": -9223372036854775808,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2184,6 +2415,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2226,6 +2459,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2247,6 +2482,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2303,6 +2540,7 @@
             "schema": {
               "default": 1,
               "description": "Page number.",
+              "maximum": 92233720368547759,
               "minimum": 1,
               "title": "Page",
               "type": "integer"
@@ -2806,6 +3044,7 @@
             "required": false,
             "schema": {
               "default": 1,
+              "maximum": 92233720368547759,
               "minimum": 1,
               "title": "Page",
               "type": "integer"
@@ -2895,6 +3134,8 @@
             "name": "notification_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Notification Id",
               "type": "integer"
             }
@@ -3054,6 +3295,8 @@
             "name": "search_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Search Id",
               "type": "integer"
             }
@@ -3107,6 +3350,8 @@
             "name": "search_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Search Id",
               "type": "integer"
             }
@@ -3303,6 +3548,8 @@
             "name": "item_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Item Id",
               "type": "integer"
             }
@@ -3356,6 +3603,8 @@
             "name": "item_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Item Id",
               "type": "integer"
             }

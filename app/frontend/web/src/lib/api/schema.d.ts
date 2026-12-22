@@ -808,15 +808,68 @@ export interface components {
         SavedSearchCreate: {
             /** Name */
             name: string;
-            search_parameters: components["schemas"]["SavedSearchParameters"];
+            search_parameters: components["schemas"]["SavedSearchCreateParameters"];
+        };
+        /**
+         * SavedSearchCreateParameters
+         * @description What a creation request may hold: the stored shape plus ContractFilters' limits on text and
+         *     integers, so a search the contract list would reject is never saved. The limits live here
+         *     rather than on the stored model because that model validates every read: one row beyond them
+         *     would fail serialization and take its owner's whole list down with it (FASTAPI-3).
+         */
+        SavedSearchCreateParameters: {
+            /** Category Id */
+            category_id?: number[] | null;
+            /** Contract Type */
+            contract_type?: components["schemas"]["ContractType"][] | null;
+            /** Group Id */
+            group_id?: number[] | null;
+            /** Is Bpc */
+            is_bpc?: boolean | null;
+            /** Max Me */
+            max_me?: number | null;
+            /** Max Price */
+            max_price?: number | null;
+            /** Max Runs */
+            max_runs?: number | null;
+            /** Max Te */
+            max_te?: number | null;
+            /** Min Me */
+            min_me?: number | null;
+            /** Min Price */
+            min_price?: number | null;
+            /** Min Runs */
+            min_runs?: number | null;
+            /** Min Te */
+            min_te?: number | null;
+            /** Region Ids */
+            region_ids?: number[] | null;
+            /** Search */
+            search?: string | null;
+            /**
+             * Ships Only
+             * @default true
+             */
+            ships_only: boolean;
+            /**
+             * Size
+             * @default 50
+             */
+            size: number;
+            /** @default date_issued */
+            sort_by: components["schemas"]["SortableContractFields"];
+            /** @default desc */
+            sort_direction: components["schemas"]["SortDirection"];
         };
         /**
          * SavedSearchParameters
          * @description Server-side validation model for a saved search's stored filter blob. Mirrors the
          *     frontend ContractSearch shape minus `page`; extra="forbid" rejects the wire-only
          *     `is_ship_contract`, `page`, and arbitrary junk (design §4.5). The type, taxonomy, and
-         *     blueprint-attribute filters are held here because the contracts query honours them; their
-         *     bounds match ContractFilters so a saved blob can never replay into a 422.
+         *     blueprint-attribute filters are held here because the contracts query honours them, and their
+         *     lower bounds match ContractFilters. Its upper bounds, and its ban on NUL in `search`, are
+         *     absent here because this model also reads stored rows; SavedSearchCreateParameters applies
+         *     them to what may be written.
          */
         SavedSearchParameters: {
             /** Category Id */
