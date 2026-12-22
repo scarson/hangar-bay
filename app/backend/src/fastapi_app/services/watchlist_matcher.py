@@ -8,14 +8,20 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 import redis.asyncio as aioredis
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings
 from ..db import AsyncSessionLocal
 from ..core.logging import get_logger, log_key_event
-from ..models.account import Notification, WatchlistItem
+from ..models.account import (
+    DiscordAlertState,
+    DiscordWebhook,
+    Notification,
+    WatchlistItem,
+    WebhookStatus,
+)
 from ..models.contracts import Contract, ContractItem
 from ..models.user import User
 from ..schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
@@ -32,7 +38,7 @@ WATCHLIST_MATCH_LOCK_KEY = "hangar-bay:watchlist-match:lock"
 # through that tick's acquisition attempt.
 WATCHLIST_MATCH_LOCK_TTL_MARGIN_SECONDS = 300
 
-# asyncpg caps a statement at 32767 bind params; ~7 params/row keeps 1000 comfortably safe.
+# asyncpg caps a statement at 32767 bind params; ~8 params/row keeps 1000 comfortably safe.
 NOTIFICATION_INSERT_CHUNK = 1000
 
 # Compare-and-delete: release only if THIS runner still holds the token (guards TTL-expiry-then-reacquire).
@@ -160,8 +166,20 @@ class WatchlistMatcherService:
                 Contract.price,
                 Contract.type,
                 Contract.start_location_name,
+                # Queued for Discord only if the user has a working webhook right now. Set at
+                # insert and never afterwards, so a webhook saved later receives no old matches.
+                case((DiscordWebhook.id.is_not(None), DiscordAlertState.PENDING.value)).label(
+                    "discord_state"
+                ),
             )
             .join(User, User.id == WatchlistItem.user_id)
+            .outerjoin(
+                DiscordWebhook,
+                and_(
+                    DiscordWebhook.user_id == User.id,
+                    DiscordWebhook.status == WebhookStatus.ACTIVE,
+                ),
+            )
             .join(ContractItem, ContractItem.type_id == WatchlistItem.type_id)
             .join(Contract, Contract.contract_id == ContractItem.contract_id)
             .where(
@@ -198,6 +216,7 @@ class WatchlistMatcherService:
                 "watch_type_id": r.type_id,
                 "price": r.price,
                 "is_read": False,
+                "discord_state": r.discord_state,
             }
             for r in rows
         ]
