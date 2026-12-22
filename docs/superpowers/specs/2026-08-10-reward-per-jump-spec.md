@@ -67,6 +67,46 @@ columns. That is a supported state, not an error.
   claim about New Eden when the truth is that the map has not been generated. The copy is
   "Jump count unknown", which is true of all three causes.
 
+**The two tier labels are "High-sec" and "Not all high-sec".** The second has to be true of a route that
+dips out of high-sec, of one that starts or ends outside it, and of a delivery within one low-sec system,
+so it cannot say that the route "leaves" high-sec.
+
+### Zarzakh is not a through-route
+
+Neither count passes through Zarzakh (`30100000`), a null-sec system with gates to Turnur, Alsavoinon,
+H-PA29 and G-0Q86 that joins far corners of the map. A route may still begin or end there. CCP's own pages
+give both reasons:
+
+- **The gate lock.** *"Whenever a player enters Zarzakh from a stargate, they will become locked to that
+  stargate and get an emanation lock timer for 6 hours. Players will only be able to leave Zarzakh through
+  the stargate they are locked to for the next 6 hours"*
+  ([Zarzakh help article](https://support.eveonline.com/hc/en-us/articles/11158425410716-Zarzakh), updated
+  2025-03-07). It arrived with the September 2024 siege
+  ([Zarzakh is Under Siege](https://www.eveonline.com/news/view/zarzakh-is-under-siege)) and outlived it.
+- **The ship limit.** *"Only sub-capital Ships and the Orca are permitted to enter Zarzakh"* (same help
+  article). [EVE University](https://wiki.eveuniversity.org/Zarzakh) counts freighters and jump freighters
+  among the ships kept out; CCP's page does not name them.
+
+The game agrees: *"Autopilot will no longer route a player through Zarzakh"*
+([patch notes 22.01](https://www.eveonline.com/news/view/patch-notes-version-22-01)). ESI's `/route/` does
+not. Asked on 2026-12-22 for Jita to G-0Q86, it answered with 14 jumps by way of Zarzakh, so it cannot be used
+to check a pair that Zarzakh would shorten.
+
+| Route | Around Zarzakh | Through it |
+|---|---|---|
+| Jita to G-0Q86 | **31** | 14 |
+| Dodixie to H-PA29 | **32** | 11 |
+| Jita to Turnur | **16** | 14 |
+
+Measured from CCP's Static Data Export, build 3857798. From Jita, the exclusion changes the distance to
+1,006 systems and makes none unreachable. The all-high-sec count was never affected.
+
+**No other system needs this treatment, as far as could be found.** Every special stargate type in the
+export was looked at. Pochven's home systems require standings to enter, but no gate joins Pochven to the
+rest of the map. Exordium's 53 systems hang off a single gate at Yulai, so nothing passes through them. The
+State Corridor gate (Ienakkamon to T-LIWS) and the Rogue Edge gate (Jufvitte to Renyn) are real shortcuts,
+and no published restriction on either was found; that is an absence of evidence, not a statement from CCP.
+
 ---
 
 ## 0. What this document is for

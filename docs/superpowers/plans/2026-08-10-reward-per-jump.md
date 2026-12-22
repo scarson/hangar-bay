@@ -39,7 +39,7 @@ pdm run pytest src/fastapi_app/tests/services/test_solar_system_map_acceptance.p
 ```
 
 The last command runs the checks that are **skipped, not passed,** until then: Jita to Amarr is 11
-jumps by the shortest route and 34 staying in high-sec, 5,268 systems have stargates, and they form
+jumps by the shortest route and 34 staying in high-sec, Jita to G-0Q86 is 31, 5,268 systems have stargates, and they form
 components of 5,228, 27, 7 and 6. Commit both generated files only if it passes. Live couriers pick
 up counts on the next ingestion run after the deploy; no resweep or version bump is needed.
 
@@ -123,10 +123,10 @@ notes and commit messages.
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
 | 0 — Falsify or confirm the data source | ✅ Closed | `733e7b1` | Task 0.1 done in [edge-list findings PR #185](https://github.com/scarson/hangar-bay/pull/185), merge `793b16f`. Task 0.2 superseded: Sam decided the question it was to inform |
-| 1 — Solar-system map and jump counts | ✅ Built 2026-12-22, unmerged | `fbe5b0a`, `c9bf072` | Search, loader, file format and crawl. The crawl has run on one constellation only |
-| 2 — Storage and ingestion | ✅ Built 2026-12-22, unmerged | `b3d3897` | Migration `e48b5d2096c1`, on `a7c44d19e582` |
-| 3 — API surface | ✅ Built 2026-12-22, unmerged | `faf525a` | |
-| 4 — Courier tab | ✅ Built 2026-12-22, unmerged | `0019306`, `558b1e8` | Shows "—" in both columns until Phase 5 |
+| 1 — Solar-system map and jump counts | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `532290a`, `4284ede` | Search, loader, file format and crawl. The crawl has run on one constellation only |
+| 2 — Storage and ingestion | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `eb8c8a5` | Migration `e48b5d2096c1`, on `a7c44d19e582` |
+| 3 — API surface | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `a0ae5b3` | |
+| 4 — Courier tab | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `06e6dc7`, `e281f77` | Shows "—" in both columns until Phase 5 |
 | 5 — Full crawl and acceptance | ⛔ Needs Sam | — | Needs a User-Agent contact that is Sam's to choose |
 
 ### Deviations
@@ -134,15 +134,22 @@ notes and commit messages.
 - 2026-12-22: [Task 2.1](#task-21-schema) stores the two counts Decision 3 names; the ratio and the tier are derived on read instead of stored.
 - 2026-12-22: Task 1.4's comparison against ESI's `/route/` is dropped. It existed to validate a third party's edge list; the edges now come from CCP, and [Phase 5](#phase-5--full-crawl-and-acceptance) checks known distances instead.
 - 2026-12-22: [Task 1.3](#task-13-the-esi-crawl)'s tests are all in `test_generate.py`, run through the command line against the in-memory ESI in `fake_esi.py`; there is no separate `test_esi_source.py`.
-- 2026-12-22: Tasks 4.1 and 4.2 landed as one commit, `0019306`, so that no commit shows a distance without its tier.
+- 2026-12-22: Tasks 4.1 and 4.2 landed as one commit, `06e6dc7`, so that no commit shows a distance without its tier.
 
 ### Discoveries
 - 2026-09-05: [Task 0.1's edge-list findings](#task-01-obtain-and-check-the-adjacency-edge-list) were already merged; the plan's unstarted status did not reflect that evidence.
 - 2026-09-05: [Task 0.2's live-population access prerequisite](#task-02-measure-whether-the-denominator-choice-actually-reorders-anything) remains unmet; the public list response does not establish the required frozen courier population.
 - 2026-12-22: **Open.** The crawl's ESI routes are not in the drift monitor (`app/backend/tools/esi_spec_monitor/manifest.py`). Adding them means regenerating its snapshot over the network. The crawl fails with a clear message if the routes are gone, so this affects early warning, not correctness.
-- 2026-12-22: **Open, a design choice for Sam.** The two columns make the courier table 1,250px wide in a container of at most 1,082px, so Deadline and Time left need a horizontal scroll at every desktop width (measured with the e2e fixtures at 1280 to 1920; it was 989px and fitted from 1440 up). [Task 4.2](#task-42-per-row-security-tier-disclosure) forbids restyling the existing columns. Narrowing Route, or hiding Collateral and Volume (the detail page has both), would recover the space.
-- 2026-12-22: "Leaves high-sec" also labels routes that begin and end outside high-sec, where it reads oddly. The distance and the tier are still right.
-- 2026-12-22: Existing flake, not from this work: the first test to render a route in `pages.test.tsx` and `a11y.test.tsx` can exceed Testing Library's one-second wait on a heavily loaded machine. It fails the same way on `faf525a`, before any frontend change.
+- 2026-12-22: **Open, a design choice for Sam.** The two columns make the courier table 1,258px wide in a container of at most 1,082px, so Deadline and Time left need a horizontal scroll at every desktop width (measured with the e2e fixtures at 1280 to 1920; it was 989px and fitted from 1440 up). [Task 4.2](#task-42-per-row-security-tier-disclosure) forbids restyling the existing columns. Narrowing Route, or hiding Collateral and Volume (the detail page has both), would recover the space.
+- 2026-12-22: **Fixed after review.** Routes passed through Zarzakh, which haulers cannot cross. From Jita that gave 1,006 systems the wrong distance. See [Task 1.2](#task-12-the-two-jump-counts) and pitfall ESI-7 (a stargate link is not always a route).
+- 2026-12-22: **Fixed after review.** A map with an edited value loaded without complaint; the sidecar now records a hash of it. See [Task 1.1](#task-11-the-data-file-format-its-writer-and-its-loader).
+- 2026-12-22: **Fixed after review.** The second tier's label claimed that a route left high-sec when it may never have been in it. See [Task 4.2](#task-42-per-row-security-tier-disclosure).
+- 2026-12-22: **Fixed.** Visually hidden text in the Jumps cell made a 50-row page about 4,600px too long. See pitfall WEB-3 (visually hidden text escapes a scroll box).
+- 2026-12-22: **Open, a question for touch users.** Where the high-sec route is the long way round, the shorter count reaches a mouse (title) and a screen reader (hidden text), but not a touch screen or a sighted keyboard user. Printing it in the tier line, "High-sec (11 shortest)", would serve everyone; it costs width, so it belongs with the table-width choice above.
+- 2026-12-22: **Known issues, to fix only if the ESI crawl is kept** rather than replaced by CCP's Static Data Export:
+  - `esi_source.py` calls version-prefixed paths (`/v4/universe/systems/...`), and those ignore the compatibility date: on 2026-12-22 the prefixed spelling still answered at `2026-11-19`, where the documented one is gone (pitfall ESI-5, the removal of ESI's static lookups). The date the script pins and records as its source version therefore selects nothing.
+  - A checkpoint has no age limit. A crawl resumed weeks later would join systems and stargates read on either side of a map change, and record only the finishing time.
+- 2026-12-22: Existing flake, not from this work: the first test to render a route in `pages.test.tsx` and `a11y.test.tsx` can exceed Testing Library's one-second wait on a heavily loaded machine; `AccountNav.test.tsx` did so once too. It fails the same way on `a0ae5b3`, before any frontend change.
 
 ---
 
@@ -283,8 +290,8 @@ the same defect as a suppressed one.
 
 ## Phase 1 — Solar-system map and jump counts
 
-**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`fbe5b0a`, `c9bf072`); not yet
-merged, no pull request opened.
+**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`532290a`, `4284ede`);
+open as [courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), not merged.
 
 Three parts that meet only at a file, so the source can change without touching the rest:
 
@@ -313,7 +320,7 @@ The loader **never raises into ingestion**. Absent, empty, or unusable data give
 every answer is "unknown", with one log line per process. It refuses, as unusable:
 
 - a partial map (a one-constellation proof run) — it would report real routes as non-existent;
-- counts that disagree with the sidecar;
+- content whose hash, or counts, disagree with the sidecar;
 - a neighbour with no row of its own, which has no security status and would silently fail the
   high-sec test;
 - a one-way link, since every stargate in New Eden is paired and the search relies on it.
@@ -330,7 +337,9 @@ case: a disconnected component, a high-sec route longer than the shortest, no hi
 system for both ends (0, not unknown), a system missing from the map (unknown, not 0), and the 0.45
 cutoff from both sides. Answers are memoized per unordered pair for the life of the process, because
 the map is static; the test counts searches, since equal answers cannot reveal a missing memo
-(TEST-25). Mutation-verify the search, the cutoff and the memo separately.
+(TEST-25). Neither count passes through Zarzakh, though either may start or end there: see the spec's
+[Zarzakh is not a through-route](../specs/2026-08-10-reward-per-jump-spec.md#zarzakh-is-not-a-through-route).
+Mutation-verify the search, the cutoff and the memo separately.
 
 ### Task 1.3: The ESI crawl
 
@@ -366,8 +375,8 @@ refused the result as a partial map, as it should.
 
 ## Phase 2 — Storage and ingestion
 
-**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`b3d3897`); not yet
-merged, no pull request opened.
+**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`eb8c8a5`);
+open as [courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), not merged.
 
 ### Task 2.1: Schema
 
@@ -419,8 +428,8 @@ existed; and ingestion with no map at all.
 
 ## Phase 3 — API surface
 
-**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`faf525a`); not yet
-merged, no pull request opened.
+**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`a0ae5b3`);
+open as [courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), not merged.
 
 ### Task 3.1: Expose the fields and the sorts
 
@@ -486,8 +495,8 @@ change, the service change, the tests, and both regenerated files:
 
 ## Phase 4 — Courier tab
 
-**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`0019306`, `558b1e8`); not yet
-merged, no pull request opened.
+**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`06e6dc7`, `e281f77`);
+open as [courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), not merged.
 
 ### Task 4.1: The jumps and ISK/jump cells
 
@@ -540,7 +549,7 @@ Per-row disclosure is how F008 §15.2's honesty requirement is met, and it repla
 preference picker — **do NOT build a picker.**
 
 The wire values are Task 2.1's two: `'high_sec'` and `'crosses_low_sec'`. Render them as
-**"High-sec"** and **"Leaves high-sec"** respectively, and render a NULL tier as nothing at all
+**"High-sec"** and **"Not all high-sec"** respectively, and render a NULL tier as nothing at all
 rather than as a third label — an unresolvable route has no tier to disclose, and inventing
 "Unknown" here would put it in the same visual family as a measured one.
 
@@ -634,6 +643,9 @@ before executing it. Phase 1 is replaced entirely:
 - **A.6** — Per-system security data is **still required**, because F008 §15.2 requires "does a
   high-sec route exist?" to be answered from the returned system list rather than from the flag.
   Task 0.1's Step 3 covers this either way.
+
+- **A.7** — ESI's router goes through Zarzakh, which haulers cannot cross (pitfall ESI-7). Its answer
+  would have to be checked for system `30100000` and asked again with that system avoided.
 
 Under this option, the stored high-sec count is an **upper bound**, and that must be stated in the
 UI copy and in the field's schema description rather than left implicit.
