@@ -343,6 +343,17 @@ No test contacts Discord. Before turning the flag on, Sam or an agent does one m
 - `/test` had no defined answer for a stored value that cannot be decrypted.
 - Failures of user-triggered tests could have counted towards the global pause.
 
+**Independent security review of the backend, after implementation.** Changed:
+
+- One 429 with a day-long `Retry-After`, which any user could provoke with a test post, stopped all delivery until the queued alerts had expired. A pause of everything now ends after an hour at most.
+- "Mark all read" and the recording of a delivery locked the same rows in different orders and could deadlock. All such paths now share one lock order.
+- A refusal dropped the whole claim, although this document said ten alerts, and a fault in our own payload would have disconnected every user. Considered and ruled out: comparing payloads or counting refusals per tick, because a set of refused webhooks next to the existing set of failing ones was enough.
+- The log redaction missed percent-encoded URLs.
+- After a rollback, a character sale could leave the previous owner's webhook in use. Webhooks now carry the owner hash they were saved under.
+- The message presented the size of a full claim as the total. Considered and ruled out: a separate count, which costs a query over the whole queue to make a number exact that nobody acts on.
+- `available` was true without a working cipher key.
+- Nine controls could be removed without a test failing. Each now has a test that was seen to fail with the control removed.
+
 ### Still uncertain
 
 - Whether a bad token really returns 401. If it returns 404, the behaviour is the same.

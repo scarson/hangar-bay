@@ -22,6 +22,8 @@
 | 9. Schedule and measure | Done |
 | 10–13. UI, end-to-end specs, documentation, rollout | Not started; separate branch |
 
+An independent security review of Tasks 1–9 led to fixes, all on the same branch. The task descriptions below include them; the reasons are in the spec's reasoning record (§12).
+
 ## Ground rules
 
 - **Merge classification for every PR: `Review — schema, secrets, SSRF`.** No agent merges these.
