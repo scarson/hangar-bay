@@ -698,7 +698,7 @@ export interface components {
         DiscordWebhookStatusSchema: {
             /**
              * Available
-             * @description False while Discord delivery is switched off.
+             * @description False while Discord delivery is switched off or not fully configured.
              */
             available: boolean;
             /** Created At */

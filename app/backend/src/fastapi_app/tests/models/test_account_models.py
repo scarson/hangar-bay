@@ -101,7 +101,8 @@ async def test_notifications_partial_dedup_index_blocks_duplicate_watchlist_matc
 
 def _webhook(user_id, **overrides):
     return DiscordWebhook(
-        user_id=user_id, credential_ciphertext="ciphertext", id_hint="0001", **overrides
+        user_id=user_id, credential_ciphertext="ciphertext", id_hint="0001",
+        owner_hash="owner-hash-value", **overrides
     )
 
 
@@ -176,5 +177,6 @@ async def test_notifications_are_not_queued_by_default_and_refuse_unknown_states
             await db_session.flush()
 
 
-def test_a_webhook_repr_does_not_show_the_ciphertext():
+def test_a_webhook_repr_shows_neither_the_ciphertext_nor_the_owner():
     assert "ciphertext" not in repr(_webhook(1))
+    assert "owner-hash-value" not in repr(_webhook(1))

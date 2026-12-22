@@ -16,6 +16,7 @@ from ..schemas.account import (
 )
 from ..schemas.auth import ErrorDetail
 from ..schemas.common import PaginatedResponse
+from ..services.notification_locks import locked_notification_ids
 
 router = APIRouter(prefix="/me/notifications", tags=["Notifications"])
 settings_router = APIRouter(prefix="/me/notification-settings", tags=["Notifications"])
@@ -58,8 +59,15 @@ async def mark_all_read(
 ) -> None:
     await db.execute(
         update(Notification)
-        .where(Notification.user_id == user.id, Notification.is_read.is_(False))
+        .where(
+            Notification.id.in_(
+                locked_notification_ids(
+                    Notification.user_id == user.id, Notification.is_read.is_(False)
+                )
+            )
+        )
         .values(is_read=True)
+        .execution_options(synchronize_session=False)
     )
     await db.flush()   # idempotent: a second call updates zero rows
 

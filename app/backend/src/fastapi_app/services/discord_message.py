@@ -37,14 +37,17 @@ class ContractAlert:
 
 
 def build_alert_message(
-    shown: Sequence[ContractAlert], total: int, origin: str
+    shown: Sequence[ContractAlert], total: int, origin: str, has_more: bool = False
 ) -> dict[str, Any]:
-    """`total` counts contracts, including those not in `shown`."""
-    content = f"{total} new watchlist {'match' if total == 1 else 'matches'}"
+    """`total` counts contracts, including those not in `shown`. `has_more` says that others
+    are waiting which were not counted, so the message must not present it as the total.
+    """
+    count = f"{total}+" if has_more else str(total)
+    content = f"{count} new watchlist {'match' if count == '1' else 'matches'}"
     if total > len(shown):
         # The angle brackets stop Discord from adding a preview of the link.
         content += (
-            f"\nShowing the {len(shown)} newest. All {total}: <{origin}/notifications>"
+            f"\nShowing the {len(shown)} newest. All {count}: <{origin}/notifications>"
         )
     return {
         "content": content,

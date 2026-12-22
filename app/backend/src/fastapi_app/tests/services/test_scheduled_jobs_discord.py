@@ -137,6 +137,16 @@ async def test_every_outcome_is_counted(world, status, outcome):
 
 
 @pytest.mark.asyncio
+async def test_an_unreadable_webhook_is_not_counted_as_a_post(world):
+    posts = _Increase("posts_total", kind="alert", outcome="undecryptable")
+    await world.alert(await world.user(credential_ciphertext="unreadable"))
+    with capture_logs() as logs:
+        await world.tick()
+    assert "discord_webhook_undecryptable" in [entry["event"] for entry in logs]    # guard
+    assert posts() == 0
+
+
+@pytest.mark.asyncio
 async def test_notification_states_are_counted(world):
     grown = {
         state: _Increase("notifications_total", state=state)
@@ -244,6 +254,7 @@ async def test_one_event_per_tick_without_secrets_or_content(world):
     logged = json.dumps(logs, default=str)
     for private in (
         "FAKE-token", "100000000000000001", webhook.credential_ciphertext, "Caracal", "Pilot 1",
+        user.owner_hash,
     ):
         assert private not in logged
 

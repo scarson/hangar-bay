@@ -27,7 +27,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | § | Section | You're working on... | Entries | Checklist |
 |---|---------|---------------------|---------|-----------|
 | 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, FASTAPI-4, PROXY-1 | §1.C |
-| 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
+| 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5, SQLA-6 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
 | 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift — or any outbound request whose URL holds a secret | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, HTTPX-1 | §4.C |
 | 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6 | §5.C |
@@ -209,6 +209,20 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 ---
 
+### SQLA-6: Two statements that each change several rows of one table can deadlock
+
+**The Flaw:** Writing `UPDATE ... WHERE user_id = :id` in one place and `UPDATE ... WHERE id IN (...)` in another, and assuming that single statements cannot deadlock. PostgreSQL locks rows in whatever order the query plan reads them. Two statements with different plans, or one transaction that updates the same rows in two groups, take the locks in different orders.
+
+**Why It Matters:** Each ends up holding a row the other needs, and after a second PostgreSQL kills one of them. The victim is arbitrary: here it was usually a user's request, which returned a 500, and sometimes a background job's record of work it had already done outside the database, which it would then have done again. Tests pass, because they run one statement at a time and small tables are read in insertion order, which looks like id order.
+
+**The Fix:** Lock first, in one order. For `notifications`, use `locked_notification_ids(...)` from `services/notification_locks.py` inside the statement: `Notification.id.in_(locked_notification_ids(<conditions>))` selects the rows `ORDER BY id FOR NO KEY UPDATE`. A transaction with several such statements must lock the union of their rows before the first. Across tables, keep one order too; for Discord delivery it is user, webhook, notifications.
+
+Test the order, not the absence of a deadlock: give rows ids that run against their order on disk, hold a lock on the middle one from a second connection, start the statement, and check with `SKIP LOCKED` that only the higher ids are still free (`tests/services/test_notification_locks.py`). That fails every time when the order is wrong, while a race fails now and then.
+
+**Where It Bit Us:** "Mark all read" against the recording of Discord deliveries (2026-12-22). Found by a security review before release, which got 22 deadlocks in 400 forced rounds.
+
+---
+
 ### §2.C — Review Checklist
 
 - [ ] **Pagination over a one-to-many join paginates distinct parent IDs, not duplicated joined rows** — grouped subquery with aggregate-based ordering; page entities re-loaded and restored to the ID order (SQLA-1)
@@ -216,6 +230,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **`ON CONFLICT` against a partial unique index restates the index predicate** — `index_where=` matches the index's `WHERE`, and every indexed column is non-NULL on insert (Postgres NULLs never conflict) (SQLA-2)
 - [ ] **No log site renders a SQLAlchemy exception with an unscrubbed `str()`** — the engine sets `hide_parameters=True`, and any redaction claim is tested against the whole record with a real `StatementError` carrying the value as a bind (SQLA-4)
 - [ ] **Every enrichment-derived column in an upsert row decides what NULL means on conflict** — maintained-elsewhere columns are absent from the row, re-derived-each-run columns are in `preserve_on_null` (COALESCE keeps the stored value), and only genuinely clearable columns keep plain copy semantics (SQLA-5)
+- [ ] **A statement that changes several rows other code also changes takes its locks in one order** — `locked_notification_ids` for `notifications`; a transaction with several such statements locks the union first (SQLA-6)
 
 ---
 
@@ -672,6 +687,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 ---
 
 # Appendix A: Historical Changelog
+
+## 2026-12-22 — SQLA-6 added: multi-row updates deadlock without a lock order
+
+- Added SQLA-6. A security review of the Discord delivery branch forced "mark all read" to run against the recording of deliveries and got deadlocks. Every path that changes several notifications now locks them by ascending id, the matcher's prune included.
 
 ## 2026-12-22 — FASTAPI-4, HTTPX-1 and WEB-3 added: places a pasted secret survives
 

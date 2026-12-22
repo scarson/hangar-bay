@@ -19,6 +19,7 @@ def test_not_configured_when_empty(monkeypatch):
     from pydantic import SecretStr
     monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr("  \n "))
     assert tc.is_token_cipher_configured() is False
+    assert tc.is_token_cipher_usable() is False
     with pytest.raises(RuntimeError):
         tc.encrypt_token("hello")   # lazy build raises, never a boot crash
 
@@ -29,6 +30,7 @@ def test_round_trip_with_configured_key(monkeypatch):
     key = Fernet.generate_key().decode()
     monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr(key))
     assert tc.is_token_cipher_configured() is True
+    assert tc.is_token_cipher_usable() is True
     ct = tc.encrypt_token("refresh-token-abc")
     assert ct != "refresh-token-abc"          # ciphertext != plaintext
     assert tc.decrypt_token(ct) == "refresh-token-abc"
@@ -67,6 +69,7 @@ def test_malformed_key_is_configured_but_fails_loudly(monkeypatch):
     from pydantic import SecretStr
     monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr("not-a-valid-fernet-key"))
     assert tc.is_token_cipher_configured() is True   # non-empty config counts as configured
+    assert tc.is_token_cipher_usable() is False
     with pytest.raises(ValueError) as exc:
         tc.encrypt_token("x")
     assert "not-a-valid-fernet-key" not in str(exc.value)   # no key material in the error

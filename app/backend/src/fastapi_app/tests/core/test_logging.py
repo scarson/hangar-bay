@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import logging.config
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -237,6 +238,37 @@ def test_uvicorn_access_lines_are_redacted_and_keep_their_format(
     assert FAKE_TOKEN not in out
 
 
+@pytest.mark.parametrize("times_encoded", [1, 2, 3])
+@pytest.mark.parametrize("lower_case", [False, True])
+def test_an_encoded_webhook_url_in_a_query_string_is_redacted(
+    apply_uvicorn_logging, capsys, monkeypatch, times_encoded, lower_case
+):
+    """For example, a webhook URL pasted into the contract search box by mistake."""
+    monkeypatch.delenv("LOG_FILE", raising=False)
+    apply_uvicorn_logging()
+    setup_logging(_make_settings())
+    encoded = webhook_url()
+    for _ in range(times_encoded):
+        encoded = quote(encoded, safe="")
+    if lower_case:
+        encoded = encoded.replace("%2F", "%2f").replace("%252F", "%252f")
+    path = f"/contracts/?search={encoded}&page=2"
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "127.0.0.1:1", "GET", path, "1.1", 200
+    )
+    structlog.get_logger("test.redaction").info("request", query=path)
+    out = capsys.readouterr().out
+    assert FAKE_TOKEN not in out
+    assert out.count("[redacted]&page=2") == 2    # the rest of the line survives
+
+
+@pytest.mark.parametrize("separator", ["%2F", "%2f", "%252F"])
+def test_the_stored_form_is_redacted_when_encoded(separator):
+    formatter = RedactingFormatter(logging.Formatter("%(message)s"))
+    record = logging.makeLogRecord({"msg": f"q={FAKE_WEBHOOK_ID}{separator}{FAKE_TOKEN}"})
+    assert formatter.format(record) == f"q={FAKE_WEBHOOK_ID}{separator}[redacted]"
+
+
 def test_the_stored_form_of_a_credential_is_redacted_too():
     formatter = RedactingFormatter(logging.Formatter("%(message)s"))
     record = logging.makeLogRecord({"msg": f"value='{FAKE_WEBHOOK_ID}/{FAKE_TOKEN}'"})
@@ -249,6 +281,7 @@ def test_ordinary_lines_pass_through_unchanged(restore_logging, capsys, monkeypa
     lines = [
         'HTTP Request: GET https://esi.evetech.net/contracts/public/items/210000001/?page=1 "200 OK"',
         "/me/discord-webhook/test 2026/12/22",
+        '"GET /contracts/?search=Orca%2FCharon&page=1 HTTP/1.1" 200',
     ]
     for line in lines:
         logging.getLogger("test.redaction").info(line)

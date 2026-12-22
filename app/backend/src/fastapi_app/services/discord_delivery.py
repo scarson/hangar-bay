@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional, Sequence
 
 from sqlalchemy import Row, func, literal_column, or_, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import metrics
@@ -27,7 +28,12 @@ from .contract_service import outstanding_contract
 from .discord_message import MAX_EMBEDS, ContractAlert, build_alert_message
 from .discord_pause import DiscordPause
 from .discord_sender import DiscordSender, SendOutcome, SendResult
-from .discord_webhook_service import disable_webhook, read_credential
+from .discord_webhook_service import (
+    disable_webhook,
+    read_credential,
+    remove_previous_owners_webhooks,
+)
+from .notification_locks import locked_notification_ids
 
 logger = get_logger(__name__)
 
@@ -44,6 +50,7 @@ _BACKOFF_MINUTES = (1, 2, 4, 8, 16, 30)
 # Our own waits are measured from the start of the tick and shortened by this much. A 60 s wait
 # that ended a moment after the next tick began would double to 120 s.
 _SCHEDULING_SLACK_SECONDS = 5
+_DEADLOCK_DETECTED = "40P01"
 
 # A literal, not a bind value: PostgreSQL uses the partial index on pending rows only when it
 # can see the predicate in the statement (SQLA-2).
@@ -60,6 +67,7 @@ class Claim:
     tick_started_at: datetime
     ciphertext: str = field(repr=False)
     rows: Sequence[Row] = field(repr=False)  # one per alert, newest contract first
+    has_more: bool = False  # further alerts were waiting beyond the limit of one claim
 
 
 class DiscordDeliveryService:
@@ -126,6 +134,8 @@ class DiscordDeliveryService:
             ):
                 metrics.discord_oldest_pending_age_seconds.set(0)
                 return
+            # First, so that the alerts queued for these webhooks are dropped with the rest.
+            await remove_previous_owners_webhooks(db)
             await self._drop_undeliverable(db)
             await db.commit()
 
@@ -168,9 +178,7 @@ class DiscordDeliveryService:
                     kind="alert", outcome=result.outcome.value
                 ).inc()
             self._update_pause(claim, result)
-            async with AsyncSessionLocal() as db:
-                await self._record(db, claim, result)
-                await db.commit()
+            await self._store_result(claim, result)
             return result.outcome.value
         except Exception:  # noqa: BLE001 — see the docstring
             logger.error(
@@ -179,6 +187,25 @@ class DiscordDeliveryService:
                 exc_info=True,
             )
             return "error"
+
+    async def _store_result(self, claim: Claim, result: SendResult) -> None:
+        """Losing the record of an accepted message would send it again, so a deadlock gets one
+        more try. Only the database work is repeated, and it was rolled back; nothing is sent.
+        """
+        try:
+            await self._store_result_once(claim, result)
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) != _DEADLOCK_DETECTED:
+                raise
+            logger.warning(
+                "discord_delivery_record_retried", webhook_row_id=claim.webhook_id
+            )
+            await self._store_result_once(claim, result)
+
+    async def _store_result_once(self, claim: Claim, result: SendResult) -> None:
+        async with AsyncSessionLocal() as db:
+            await self._record(db, claim, result)
+            await db.commit()
 
     # ---------- queue ----------
 
@@ -196,18 +223,19 @@ class DiscordDeliveryService:
             Contract.contract_id == Notification.contract_id,
             Contract.date_expired <= now,
         )
+        undeliverable = locked_notification_ids(
+            _IS_PENDING,
+            or_(
+                Notification.discord_attempts >= MAX_ATTEMPTS,
+                Notification.created_at <= now - MAX_ALERT_AGE,
+                ~active_webhook.exists(),
+                alerts_off.exists(),
+                expired_contract.exists(),
+            ),
+        )
         result = await db.execute(
             update(Notification)
-            .where(
-                _IS_PENDING,
-                or_(
-                    Notification.discord_attempts >= MAX_ATTEMPTS,
-                    Notification.created_at <= now - MAX_ALERT_AGE,
-                    ~active_webhook.exists(),
-                    alerts_off.exists(),
-                    expired_contract.exists(),
-                ),
-            )
+            .where(Notification.id.in_(undeliverable))
             .values(discord_state=DiscordAlertState.DROPPED)
             .execution_options(synchronize_session=False)
         )
@@ -251,6 +279,7 @@ class DiscordDeliveryService:
                     DiscordWebhook.lease_expires_at <= now,
                 ),
                 User.watchlist_alerts_enabled.is_(True),
+                User.owner_hash == DiscordWebhook.owner_hash,
                 sendable.exists(),
             )
             .order_by(DiscordWebhook.next_attempt_at, DiscordWebhook.id)
@@ -268,12 +297,13 @@ class DiscordDeliveryService:
             webhook.next_attempt_at = tick_started_at + timedelta(seconds=1)
             await db.flush()
             return await self._claim_next(db, tick_started_at)
+        rows, has_more = _limit_to_one_claim(rows)
         webhook.lease_token = uuid.uuid4()
         webhook.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
         await db.flush()
         await db.execute(
             update(Notification)
-            .where(Notification.id.in_([row.id for row in rows]))
+            .where(Notification.id.in_(_locked([row.id for row in rows])))
             .values(discord_attempts=Notification.discord_attempts + 1)
             .execution_options(synchronize_session=False)
         )
@@ -284,6 +314,7 @@ class DiscordDeliveryService:
             tick_started_at=tick_started_at,
             ciphertext=webhook.credential_ciphertext,
             rows=rows,
+            has_more=has_more,
         )
 
     # ---------- send ----------
@@ -297,7 +328,10 @@ class DiscordDeliveryService:
             return SendResult(SendOutcome.UNDECRYPTABLE)
         alerts = _group_by_contract(claim.rows)
         payload = build_alert_message(
-            alerts[:MAX_EMBEDS], len(alerts), self.settings.FRONTEND_ORIGIN
+            alerts[:MAX_EMBEDS],
+            len(alerts),
+            self.settings.FRONTEND_ORIGIN,
+            has_more=claim.has_more,
         )
         return await sender.send(credential, payload)
 
@@ -306,6 +340,10 @@ class DiscordDeliveryService:
             self.pause.pause_for(result.retry_after)
         elif result.outcome in (SendOutcome.BLOCKED, SendOutcome.UNAVAILABLE):
             self.pause.record_failure(claim.webhook_id)
+        elif result.outcome is SendOutcome.REJECTED:
+            self.pause.record_refusal(claim.webhook_id)
+        elif result.outcome is SendOutcome.DELIVERED:
+            self.pause.record_accepted()
         elif result.outcome is not SendOutcome.UNDECRYPTABLE:
             self.pause.record_answer()
 
@@ -352,30 +390,28 @@ class DiscordDeliveryService:
         # Refusals and other failures are counted separately, in one column: the count starts
         # again whenever the kind changes.
         same_kind = refused == (webhook.last_failure == SendOutcome.REJECTED)
-        webhook.consecutive_failures = (
-            webhook.consecutive_failures + 1 if same_kind else 1
-        )
+        if not same_kind:
+            webhook.consecutive_failures = 0
+        if not (refused and self.pause.refusals_look_like_our_fault()):
+            webhook.consecutive_failures += 1
         webhook.last_failure = result.outcome
-        backoff = _BACKOFF_MINUTES[
-            min(webhook.consecutive_failures, len(_BACKOFF_MINUTES)) - 1
-        ]
+        step = min(max(webhook.consecutive_failures, 1), len(_BACKOFF_MINUTES))
+        backoff = _BACKOFF_MINUTES[step - 1]
         webhook.next_attempt_at = _next_attempt(claim, result, backoff * 60, now)
         if refused:
-            # Sending the same content again would be refused again.
-            await _set_state(
-                db, [row.id for row in claim.rows], DiscordAlertState.DROPPED
-            )
             if webhook.consecutive_failures >= REFUSALS_BEFORE_DISABLING:
+                # Drops the refused alerts too, with all the others in one statement.
                 await disable_webhook(db, webhook, result.outcome, now)
+                return
+            # Sending the same content again would be refused again. The alerts that were not
+            # in the message stay queued.
+            shown, _ = _split_by_shown(claim.rows)
+            await _set_state(db, shown, DiscordAlertState.DROPPED)
 
     async def _mark_sent(self, db: AsyncSession, claim: Claim, now: datetime) -> None:
-        shown_contracts = {
-            alert.contract_id for alert in _group_by_contract(claim.rows)[:MAX_EMBEDS]
-        }
-        shown = [row.id for row in claim.rows if row.contract_id in shown_contracts]
-        others = [
-            row.id for row in claim.rows if row.contract_id not in shown_contracts
-        ]
+        shown, others = _split_by_shown(claim.rows)
+        # Two statements follow, so take every lock first, in one order.
+        await db.execute(_locked(shown + others))
         await _set_state(
             db, shown, DiscordAlertState.DELIVERED, discord_delivered_at=now
         )
@@ -432,8 +468,22 @@ def _sendable_alerts(user_id: int):
         .order_by(
             Contract.date_issued.desc(), Contract.contract_id.desc(), Notification.id
         )
-        .limit(MAX_ALERTS_PER_CLAIM)
+        .limit(MAX_ALERTS_PER_CLAIM + 1)  # one extra, to learn whether there are more
     )
+
+
+def _limit_to_one_claim(rows: Sequence[Row]) -> tuple[Sequence[Row], bool]:
+    """At most MAX_ALERTS_PER_CLAIM rows, and whether others were left out.
+
+    A contract is never split: its remaining alerts would announce it a second time.
+    """
+    if len(rows) <= MAX_ALERTS_PER_CLAIM:
+        return rows, False
+    kept = rows[:MAX_ALERTS_PER_CLAIM]
+    first_left_out = rows[MAX_ALERTS_PER_CLAIM].contract_id
+    whole = [row for row in kept if row.contract_id != first_left_out]
+    # Empty only if one contract fills the whole claim; splitting it beats never sending it.
+    return whole or kept, True
 
 
 def _group_by_contract(rows: Sequence[Row]) -> list[ContractAlert]:
@@ -461,6 +511,16 @@ def _group_by_contract(rows: Sequence[Row]) -> list[ContractAlert]:
     ]
 
 
+def _split_by_shown(rows: Sequence[Row]) -> tuple[list[int], list[int]]:
+    """Notification ids of the alerts a message shows as embeds, and of all the others."""
+    shown_contracts = {
+        alert.contract_id for alert in _group_by_contract(rows)[:MAX_EMBEDS]
+    }
+    shown = [row.id for row in rows if row.contract_id in shown_contracts]
+    others = [row.id for row in rows if row.contract_id not in shown_contracts]
+    return shown, others
+
+
 def _next_attempt(
     claim: Claim, result: SendResult, own_wait: float, now: datetime
 ) -> datetime:
@@ -472,6 +532,10 @@ def _next_attempt(
     return max(ours, now + timedelta(seconds=result.retry_after))
 
 
+def _locked(notification_ids: list[int]):
+    return locked_notification_ids(Notification.id.in_(notification_ids))
+
+
 async def _set_state(
     db: AsyncSession,
     notification_ids: list[int],
@@ -480,7 +544,7 @@ async def _set_state(
 ) -> None:
     result = await db.execute(
         update(Notification)
-        .where(Notification.id.in_(notification_ids))
+        .where(Notification.id.in_(_locked(notification_ids)))
         .values(discord_state=state, **values)
         .execution_options(synchronize_session=False)
     )

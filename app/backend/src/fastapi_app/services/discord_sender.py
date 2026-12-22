@@ -21,6 +21,9 @@ SEND_DEADLINE_SECONDS = 5
 _DEFAULT_RETRY_AFTER_SECONDS = 60.0
 _MIN_RETRY_AFTER_SECONDS = 1.0
 _MAX_RETRY_AFTER_SECONDS = 86_400.0
+# A limit that covers every webhook stops all delivery, and any user can provoke that answer with
+# a test post. Alerts are given up after 24 hours, so a day-long wait would lose every one of them.
+_MAX_GLOBAL_RETRY_AFTER_SECONDS = 3_600.0
 
 
 class SendOutcome(StrEnum):
@@ -38,7 +41,9 @@ class SendOutcome(StrEnum):
 @dataclass(frozen=True)
 class SendResult:
     outcome: SendOutcome
-    retry_after: Optional[float] = None  # seconds; finite and clamped to 1..86400
+    retry_after: Optional[float] = (
+        None  # seconds; finite, 1..86400, or 1..3600 if global
+    )
     is_global: bool = False  # a rate limit that covers every webhook we send to
 
 
@@ -93,10 +98,14 @@ def _classify(status: int, headers: httpx.Headers) -> SendResult:
             SendOutcome.DELIVERED, retry_after=_exhausted_allowance_wait(headers)
         )
     if status == 429:
+        is_global = _is_global_limit(headers)
+        longest = (
+            _MAX_GLOBAL_RETRY_AFTER_SECONDS if is_global else _MAX_RETRY_AFTER_SECONDS
+        )
         return SendResult(
             SendOutcome.RATE_LIMITED,
-            retry_after=_bounded_seconds(headers.get("Retry-After")),
-            is_global=_is_global_limit(headers),
+            retry_after=min(_bounded_seconds(headers.get("Retry-After")), longest),
+            is_global=is_global,
         )
     if status in _OUTCOME_BY_STATUS:
         return SendResult(_OUTCOME_BY_STATUS[status])

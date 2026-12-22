@@ -52,7 +52,10 @@ async def _list_contracts(db, contract_ids) -> None:
 
 async def _save_webhook(db, user, **fields) -> None:
     db.add(
-        DiscordWebhook(user_id=user.id, credential_ciphertext="c", id_hint="0001", **fields)
+        DiscordWebhook(
+            user_id=user.id, owner_hash=user.owner_hash, credential_ciphertext="c",
+            id_hint="0001", **fields,
+        )
     )
     await db.flush()
 

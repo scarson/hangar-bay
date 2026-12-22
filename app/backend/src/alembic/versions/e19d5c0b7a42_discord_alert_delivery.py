@@ -36,6 +36,7 @@ def upgrade() -> None:
         sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.Integer(), nullable=False),
         sa.Column('credential_ciphertext', sa.Text(), nullable=False),
+        sa.Column('owner_hash', sa.String(length=255), nullable=False),
         sa.Column('id_hint', sa.String(length=4), nullable=False),
         sa.Column('status', sa.String(length=16), server_default='active', nullable=False),
         sa.Column('disabled_reason', sa.String(length=16), nullable=True),

@@ -14,6 +14,7 @@ class DiscordPause:
         self._clock = clock
         self._until = clock()
         self._failing_webhook_ids: set[int] = set()
+        self._refused_webhook_ids: set[int] = set()
 
     def is_active(self) -> bool:
         return self._clock() < self._until
@@ -32,3 +33,26 @@ class DiscordPause:
     def record_answer(self) -> None:
         """Discord dealt with a request normally, whatever it said about that webhook."""
         self._failing_webhook_ids.clear()
+
+    def record_accepted(self) -> None:
+        """Discord accepted an alert message, so the messages we build are sound."""
+        self._failing_webhook_ids.clear()
+        self._refused_webhook_ids.clear()
+
+    def record_refusal(self, webhook_id: int) -> None:
+        """Discord refused the message itself.
+
+        A pause does not clear these, unlike failures: while nothing is accepted, each pause is
+        followed by one attempt, and another refusal starts the next pause. Every refused
+        message costs its alerts, so trying faster would only lose more of them.
+        """
+        self.record_answer()
+        self._refused_webhook_ids.add(webhook_id)
+        if len(self._refused_webhook_ids) >= FAILING_WEBHOOKS_BEFORE_PAUSE:
+            self.pause_for(FAILURE_PAUSE_SECONDS)
+
+    def refusals_look_like_our_fault(self) -> bool:
+        """More than one webhook was refused since a message was last accepted. The webhooks
+        have nothing in common but our message, so none of them should be disabled for it.
+        """
+        return len(self._refused_webhook_ids) > 1

@@ -25,6 +25,8 @@
 | 12. Documentation | Done |
 | 13. Rollout (Sam) | Not started |
 
+An independent security review of Tasks 1–9 led to fixes, all on the same branch. The task descriptions below include them; the reasons are in the spec's reasoning record (§12).
+
 ## Ground rules
 
 - **Merge classification for every PR: `Review — schema, secrets, SSRF`.** No agent merges these.
@@ -85,6 +87,7 @@ def parse_stored_credential(raw: str) -> WebhookCredential: ...    # same id and
 - A logged exception whose message holds a webhook URL is redacted in the traceback, on stdout and in the `LOG_FILE` sink.
 - **(M)** The same exception logged through `uvicorn.error`, with uvicorn's `LOGGING_CONFIG` applied first, is redacted too.
 - Calling `setup_logging` twice does not wrap a formatter twice.
+- **(M)** A percent-encoded webhook URL in an access line's query string is redacted, encoded once, twice or three times, and the rest of the line survives.
 - ESI request lines still appear unchanged.
 
 **Commit:** `feat(api): redact webhook tokens from every log line`
@@ -115,7 +118,7 @@ class SendOutcome(StrEnum):
 @dataclass(frozen=True)
 class SendResult:
     outcome: SendOutcome
-    retry_after: float | None = None    # finite, clamped to 1..86400
+    retry_after: float | None = None    # finite, clamped to 1..86400, or 1..3600 if global
     is_global: bool = False
 
 class DiscordSender:                    # async context manager; owns its own client
@@ -130,6 +133,7 @@ The client sets `follow_redirects=False`, `trust_env=False` and `User-Agent: Dis
 - **(M)** A server sending one byte a second ends as `unavailable` in about 5 s.
 - A 50 MB body is not read.
 - `Retry-After` of `65`, `0.5`, `-1`, `nan`, `inf`, `1e99`, a date, or missing.
+- **(M)** A wait that covers every webhook is at most an hour, whether delivery or a test post received it.
 - 429 with `X-RateLimit-Global`, with scope `user`, `shared` and `global`, and with no scope header.
 - `X-RateLimit-Remaining: 0` with `Reset-After` on a 200 sets `retry_after`.
 - The outgoing user agent is not `ESI_USER_AGENT`.
@@ -186,8 +190,9 @@ Pure functions, no I/O. Content rules are in §8.
 - The sixth test post in ten minutes is refused without contacting Discord, and deleting the webhook does not reset the count.
 - `POST /test` on a disabled webhook re-enables it; a 404 on `/test` disables an active one, unless the webhook was replaced while the test was in progress.
 - A character transfer that commits while a `PUT` is sending leaves no webhook behind.
+- **(M)** A webhook whose `owner_hash` no longer matches the user's is invisible to `GET`, and is deleted by `/test` and by the delivery job, never used.
 - **(M)** No database connection is checked out while the send is in progress.
-- `DELETE` twice returns 204 both times and drops pending rows. `GET` and `DELETE` work with the flag off; `PUT` and `/test` return 503.
+- `DELETE` twice returns 204 both times and drops pending rows. `GET` and `DELETE` work with the flag off or without a working cipher, and `available` is then false; `PUT` and `/test` return 503.
 
 **Commits:** `feat(api): add discord webhook settings endpoints`, then `chore(web): regenerate api client for discord webhook endpoints`
 
@@ -222,16 +227,19 @@ class DiscordDeliveryService:
     async def _record(self, db, claim: Claim, result: SendResult) -> None: ...
 ```
 
-Behaviour is in §7. Check for any pending row first, so an idle tick costs one indexed query and never evaluates the listing watermark. A credential that fails to decrypt is recorded as `undecryptable` without calling the sender. Claim at most 2,000 rows at a time. When `lease_token` no longer matches, `_record` marks rows on success and ignores every other outcome.
+Behaviour is in §7. Check for any pending row first, so an idle tick costs one indexed query and never evaluates the listing watermark. A credential that fails to decrypt is recorded as `undecryptable` without calling the sender. Claim at most 2,000 rows at a time, read one more to learn whether others were left out, and never split a contract. When `lease_token` no longer matches, `_record` marks rows on success and ignores every other outcome.
 
 **Tests first**
 - One case per outcome row: states, `next_attempt_at`, `last_failure`, disabled fields.
 - A webhook served in one tick is due again in the next one 60 s later, and a one-second `Retry-After` does not get it claimed twice in one tick.
 - Two timeouts and then one refusal do not disable a webhook; three refusals do.
+- **(M)** A refusal drops only the alerts the message showed. When every webhook is refused, none is disabled and delivery pauses, with one attempt after each pause.
 - **(M)** Each crash point in §7, by raising at that point and running a second tick. Exactly the two marked cases send twice, and none loses an alert.
 - **(M)** The webhook is replaced while a send is in progress and the old URL returns 404: the new webhook stays active and the rows stay pending. If the old URL succeeds instead, the rows are `delivered`.
 - Two concurrent claims take different webhooks. Use two real connections, because the savepoint fixture cannot show this.
+- **(M)** Every path that changes several notifications locks them from the lowest id up, and recording a success while the user marks all as read does not deadlock. A deadlock while recording is retried once without another POST.
 - 27 contracts: one POST, 10 embeds, 10 `delivered`, 17 `summarized`, nothing next tick.
+- **(M)** A claim is capped, and a message that leaves alerts out says "2000+", not "2000".
 - Two watched hulls in one contract: one embed naming both, and both rows `delivered`.
 - **(M)** A contract with an item where `is_included` is false is posted with "plus requested items"; one with only included items is not.
 - A contract that is unlisted while pending is not sent. It is sent if it returns, and dropped after 24 hours or at expiry if not. A webhook with only such rows is never claimed.

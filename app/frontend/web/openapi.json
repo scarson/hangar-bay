@@ -884,7 +884,7 @@
         "description": "What the settings page may know. There is deliberately no URL, token or full id here.",
         "properties": {
           "available": {
-            "description": "False while Discord delivery is switched off.",
+            "description": "False while Discord delivery is switched off or not fully configured.",
             "title": "Available",
             "type": "boolean"
           },

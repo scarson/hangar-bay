@@ -1,6 +1,7 @@
 # ABOUTME: Tests for the Discord delivery run: outcomes, crash points, races, queue tidying and pausing.
 # ABOUTME: Everything commits for real, because the guarantees are about what survives a commit boundary.
 import asyncio
+import json
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -10,7 +11,7 @@ import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
-from sqlalchemy import false, true, update
+from sqlalchemy import false, text, true, update
 from structlog.testing import capture_logs
 
 import fastapi_app.services.discord_delivery as delivery
@@ -18,6 +19,7 @@ from fastapi_app.core import token_cipher
 from fastapi_app.core.config import settings
 from fastapi_app.models import Notification, User
 from fastapi_app.services import discord_webhook_service
+from fastapi_app.tests.db_locks import wait_until_blocked
 from fastapi_app.tests.services.discord_delivery_world import DeliveryWorld
 
 pytestmark = pytest.mark.asyncio
@@ -72,6 +74,61 @@ async def test_twenty_seven_contracts_make_one_message(world):
     assert Counter(await world.states(user)) == {"delivered": 10, "summarized": 17}
     await world.tick()
     assert len(world.posts) == 1
+
+
+async def test_a_claim_is_capped_and_its_message_does_not_claim_to_be_complete(
+    world, monkeypatch
+):
+    assert delivery.MAX_ALERTS_PER_CLAIM == 2000
+    monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 12)
+    user = await world.user()
+    for contract_id in range(1, 15):
+        await world.alert(user, contract_id)
+    await world.tick()
+    content = json.loads(world.posts[-1].content)["content"]
+    assert content.startswith("12+ new watchlist matches\nShowing the 10 newest. All 12+: <")
+    # The two oldest were not in the claim, and are announced next.
+    assert Counter(await world.states(user)) == {
+        "pending": 2, "delivered": 10, "summarized": 2,
+    }
+    assert [n.discord_attempts for n in await world.notifications(user)] == [0] * 2 + [1] * 12
+
+    await world.tick()
+    content = json.loads(world.posts[-1].content)["content"]
+    assert content == "2 new watchlist matches"
+    assert "pending" not in await world.states(user)
+
+
+async def test_a_claim_reads_no_more_rows_than_it_needs(world, monkeypatch):
+    """The limit is there to bound memory, so it has to be in the query."""
+    monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 2)
+    user = await world.user()
+    for contract_id in range(1, 6):
+        await world.alert(user, contract_id)
+    async with world.sessions() as db:
+        assert len((await db.execute(delivery._sendable_alerts(user.id))).all()) == 3
+
+
+async def test_exactly_a_full_claim_is_reported_as_complete(world, monkeypatch):
+    monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 12)
+    user = await world.user()
+    for contract_id in range(1, 13):
+        await world.alert(user, contract_id)
+    await world.tick()
+    assert "All 12: <" in json.loads(world.posts[-1].content)["content"]
+
+
+async def test_a_claim_never_splits_the_alerts_of_one_contract(world, monkeypatch):
+    """Half a contract would be announced now, and the same contract again a minute later."""
+    monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 2)
+    user = await world.user()
+    await world.alert(user, 1, type_ids=(621, 587))
+    await world.alert(user, 2)
+    await world.tick()
+    assert json.loads(world.posts[-1].content)["content"] == "1+ new watchlist matches"
+    assert await world.states(user) == ["pending", "pending", "delivered"]
+    await world.tick()
+    assert await world.states(user) == ["delivered"] * 3
 
 
 async def test_two_watched_hulls_in_one_contract_make_one_embed(world):
@@ -137,6 +194,26 @@ async def test_a_longer_reset_after_delays_the_next_send(world):
     await world.alert(user, 1)
     await world.tick()
     assert _seconds(world, (await world.webhook(user)).next_attempt_at) == 300
+
+
+@pytest.mark.parametrize(
+    "status, headers",
+    [
+        (429, {"Retry-After": "700", "X-RateLimit-Scope": "user"}),
+        (200, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "700"}),
+    ],
+)
+async def test_discords_wait_starts_when_it_answers(world, status, headers):
+    user = await world.user()
+    await world.alert(user)
+
+    def answer_slowly(_request):
+        world.now += timedelta(seconds=4)
+        return httpx.Response(status, headers=headers)
+
+    world.answer = answer_slowly
+    await world.tick()
+    assert _seconds(world, (await world.webhook(user)).next_attempt_at) == 700
 
 
 async def test_the_longest_waiting_webhook_goes_first(world):
@@ -209,6 +286,71 @@ async def test_three_refusals_in_a_row_disable_the_webhook(world, status):
         assert (await world.states(user))[number - 1] == "dropped"
     webhook = await world.webhook(user)
     assert (webhook.status, webhook.disabled_reason) == ("disabled", "rejected")
+
+
+async def test_a_refusal_drops_only_the_alerts_that_were_in_the_message(world):
+    user = await world.user()
+    await world.alert(user, 100, type_ids=(621, 587))
+    for contract_id in range(1, 12):
+        await world.alert(user, contract_id)
+    world.answer_with(400)
+    await world.tick()
+    # The newest ten: contract 100, with both its alerts, and contracts 11 to 3.
+    assert await world.states(user) == ["pending"] * 2 + ["dropped"] * 11
+
+    world.answer_with(204)
+    await world.tick()
+    assert sorted(embed["url"].rsplit("/", 1)[1] for embed in world.embeds) == ["1", "2"]
+    assert await world.states(user) == ["delivered"] * 2 + ["dropped"] * 11
+
+
+async def test_refusals_of_every_webhook_are_our_fault_and_disable_none(world, monkeypatch):
+    """A fault in our own payload is refused everywhere; it must not disconnect every user."""
+    monkeypatch.setattr(delivery, "MAX_EMBEDS", 1)
+    users = [await world.user(n) for n in range(1, 5)]
+    for number in range(80):
+        await world.alert(users[number % 4], number)
+    world.answer_with(400)
+    await world.tick()
+    assert len(world.posts) == 3
+    assert world.pause.is_active()
+
+    for _ in range(120):
+        await world.tick()
+    webhooks = [await world.webhook(user) for user in users]
+    assert [webhook.status for webhook in webhooks] == ["active"] * 4
+    # Only the very first refusal could have been the webhook's own fault.
+    assert sorted(webhook.consecutive_failures for webhook in webhooks) == [0, 0, 0, 1]
+    # One message per pause, not one per webhook and minute.
+    assert len(world.posts) <= 3 + 120 / 5
+
+    world.answer_with(204)
+    await world.tick(1800)
+    assert [(await world.webhook(user)).last_failure for user in users] == [None] * 4
+    assert not world.pause.refusals_look_like_our_fault()
+
+
+async def test_a_webhook_near_its_limit_survives_a_fault_of_ours(world):
+    first = await world.user(1, next_attempt_at=world.now - timedelta(hours=1))
+    second = await world.user(2, last_failure="rejected", consecutive_failures=2)
+    await world.alert(first, 1)
+    await world.alert(second, 2)
+    world.answer_with(400)
+    await world.tick()
+    webhook = await world.webhook(second)
+    assert (webhook.status, webhook.consecutive_failures) == ("active", 2)
+    assert await world.states(second) == ["dropped"]
+
+
+async def test_a_refused_webhook_is_disabled_while_others_are_accepted(world):
+    broken, healthy = await world.user(1), await world.user(2)
+    world.answer = lambda request: httpx.Response(400 if "-1-" in request.url.path else 204)
+    for number in range(3):
+        await world.alert(broken, 10 + number)
+        await world.alert(healthy, 20 + number)
+        await world.tick(600)
+    assert (await world.webhook(broken)).status == "disabled"
+    assert await world.states(healthy) == ["delivered"] * 3
 
 
 async def test_two_timeouts_and_a_refusal_are_not_three_refusals(world):
@@ -369,6 +511,30 @@ async def test_a_failure_while_recording_one_webhook_does_not_stop_the_others(
     assert await world.states(second) == ["delivered"]
 
 
+@pytest.mark.parametrize(
+    "deadlocks, attempts, state", [(1, 2, "delivered"), (5, 2, "pending")],
+    ids=["one deadlock", "deadlocks every time"],
+)
+async def test_recording_is_retried_once_after_a_deadlock_without_sending_again(
+    world, monkeypatch, deadlocks, attempts, state
+):
+    user = await world.user()
+    await world.alert(user)
+    record = delivery.DiscordDeliveryService._record
+    calls = []
+
+    async def record_or_deadlock(self, db, claim, result):
+        calls.append(claim)
+        await record(self, db, claim, result)
+        if len(calls) <= deadlocks:
+            await db.execute(text("DO $$ BEGIN RAISE deadlock_detected; END $$"))
+
+    monkeypatch.setattr(delivery.DiscordDeliveryService, "_record", record_or_deadlock)
+    await world.tick()
+    assert (len(calls), len(world.posts)) == (attempts, 1)
+    assert await world.states(user) == [state]
+
+
 # ---------- changes while a send is in progress ----------
 
 @pytest.mark.parametrize(
@@ -382,7 +548,7 @@ async def test_a_late_answer_for_a_replaced_webhook(world, status, state):
     async def replace_then_answer(_request):
         async with world.sessions.begin() as db:
             await discord_webhook_service._store_webhook(
-                db, user.id, replacement, "0003",
+                db, user.id, user.owner_hash, replacement, "0003",
                 delivery.SendResult(delivery.SendOutcome.DELIVERED),
             )
         # The save uses the real clock, which this test's clock has already overtaken.
@@ -401,6 +567,33 @@ async def test_a_late_answer_for_a_replaced_webhook(world, status, state):
         await world.tick()
         assert "/300000000000000003/" in world.posts[-1].url.path
         assert await world.states(user) == ["delivered"]
+
+
+async def test_a_404_waits_for_a_replacement_that_is_being_saved(world):
+    """Without the row lock it would read the old webhook, then disable the new one."""
+    user = await world.user()
+    await world.alert(user)
+    async with world.sessions.begin() as db:
+        claim = await world.service._claim_next(db, world.now)
+    replacement = token_cipher.encrypt_token("300000000000000003/NEW-fake-token-" + "z" * 40)
+
+    async def record():
+        async with world.sessions.begin() as db:
+            gone = delivery.SendResult(delivery.SendOutcome.GONE)
+            await world.service._record(db, claim, gone)
+
+    async with world.sessions() as saving:
+        await discord_webhook_service._store_webhook(
+            saving, user.id, user.owner_hash, replacement, "0003",
+            delivery.SendResult(delivery.SendOutcome.DELIVERED),
+        )
+        recording = asyncio.create_task(record())
+        await wait_until_blocked(world.sessions)
+        await saving.commit()
+    await asyncio.wait_for(recording, 10)
+    webhook = await world.webhook(user)
+    assert (webhook.id_hint, webhook.status, webhook.last_failure) == ("0003", "active", None)
+    assert await world.states(user) == ["pending"]
 
 
 async def test_a_webhook_removed_while_sending_stays_removed(world):
@@ -557,6 +750,29 @@ async def test_an_idle_tick_runs_one_query(world):
     assert "'pending'" in statements[0]    # a literal, so the partial index can be used
 
 
+# ---------- a webhook left behind by a previous owner ----------
+
+async def test_a_previous_owners_webhook_is_deleted_and_never_used(world):
+    """Login normally deletes it. After a rollback, an older release may have handled the login."""
+    sold, kept = await world.user(1), await world.user(2)
+    await world.alert(sold, 1)
+    await world.alert(kept, 2)
+    await world.transfer(sold)
+    await world.tick()
+    assert ["-2-" in post.url.path for post in world.posts] == [True]
+    assert await world.webhook(sold) is None
+    assert await world.states(sold) == ["dropped"]
+    assert await world.states(kept) == ["delivered"]
+
+
+async def test_a_character_sold_after_the_tidy_up_is_not_claimed(world):
+    user = await world.user()
+    await world.alert(user)
+    await world.transfer(user)
+    async with world.sessions() as db:
+        assert await world.service._claim_next(db, world.now) is None
+
+
 # ---------- pausing and the time budget ----------
 
 async def test_three_different_failing_webhooks_pause_delivery(world):
@@ -573,6 +789,35 @@ async def test_three_different_failing_webhooks_pause_delivery(world):
     await world.tick(60)
     assert len(world.posts) == 7
     assert [await world.states(user) for user in users] == [["delivered"]] * 4
+
+
+async def _fail_around(world, third: dict, third_status: int = 500, **headers):
+    """Four webhooks in one tick: two fail, the third is special, the fourth fails."""
+    start = world.now - timedelta(hours=1)
+    for number in range(1, 5):
+        fields = third if number == 3 else {}
+        due = start + timedelta(minutes=number)
+        await world.alert(await world.user(number, next_attempt_at=due, **fields), number)
+    world.answer = lambda request: httpx.Response(
+        third_status if "-3-" in request.url.path else 500, headers=headers
+    )
+    await world.tick()
+
+
+@pytest.mark.parametrize(
+    "status, headers", [(204, {}), (404, {}), (400, {}), (429, {"X-RateLimit-Scope": "user"})]
+)
+async def test_an_answer_from_discord_breaks_a_run_of_failures(world, status, headers):
+    await _fail_around(world, {}, status, **headers)
+    assert len(world.posts) == 4
+    assert not world.pause.is_active()
+
+
+async def test_an_unreadable_webhook_does_not_break_a_run_of_failures(world):
+    """Nothing was sent, so it says nothing about whether Discord answers."""
+    await _fail_around(world, {"credential_ciphertext": "unreadable"})
+    assert len(world.posts) == 3
+    assert world.pause.is_active()
 
 
 async def test_one_broken_webhook_does_not_pause_the_rest(world):

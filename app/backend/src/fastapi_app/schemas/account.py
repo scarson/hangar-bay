@@ -154,7 +154,9 @@ class DiscordWebhookUpdate(BaseModel):
 class DiscordWebhookStatusSchema(BaseModel):
     """What the settings page may know. There is deliberately no URL, token or full id here."""
 
-    available: bool = Field(..., description="False while Discord delivery is switched off.")
+    available: bool = Field(
+        ..., description="False while Discord delivery is switched off or not fully configured."
+    )
     state: Literal["not_configured", "active", "disabled"]
     id_hint: Optional[str] = Field(None, description="Last four digits of the webhook id.")
     disabled_reason: Optional[Literal["gone", "unauthorized", "rejected"]] = None

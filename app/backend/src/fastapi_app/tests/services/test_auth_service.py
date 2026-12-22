@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from fastapi_app.core import token_cipher as tc
@@ -15,6 +15,7 @@ from fastapi_app.db import Base
 from fastapi_app.models import DiscordWebhook, Notification, User
 from fastapi_app.services import auth_service
 from fastapi_app.services.sso import VerifiedIdentity
+from fastapi_app.tests.db_locks import wait_until_blocked
 
 
 @pytest.fixture(autouse=True)
@@ -263,7 +264,9 @@ async def _login(db, owner_hash):
 
 
 def _webhook(user_id):
-    return DiscordWebhook(user_id=user_id, credential_ciphertext="c", id_hint="0001")
+    return DiscordWebhook(
+        user_id=user_id, owner_hash="OWN1", credential_ciphertext="c", id_hint="0001"
+    )
 
 
 def _queued(user_id, contract_id=1, state="pending"):
@@ -312,21 +315,6 @@ async def test_a_transfer_leaves_other_users_webhooks_alone(db_session):
     assert await _discord_rows(db_session) == (1, ["pending"])
 
 
-async def _wait_until_blocked(sessions):
-    """Returns once some connection is waiting for a lock, so no test relies on a sleep."""
-    async with sessions() as db:
-        for _ in range(500):
-            waiting = await db.scalar(text(
-                "SELECT count(*) FROM pg_stat_activity "
-                "WHERE wait_event_type = 'Lock' AND datname = current_database()"
-            ))
-            await db.rollback()    # the view is frozen within a transaction
-            if waiting:
-                return
-            await asyncio.sleep(0.01)
-    raise AssertionError("nothing is waiting for a lock")
-
-
 @pytest.mark.asyncio
 async def test_a_webhook_saved_while_the_new_owner_logs_in_is_still_removed(committed_sessions):
     """The previous owner's save holds the user row; the login must wait, then see the webhook."""
@@ -344,7 +332,7 @@ async def test_a_webhook_saved_while_the_new_owner_logs_in_is_still_removed(comm
         saving.add(_webhook(user.id))
         await saving.flush()
         login = asyncio.create_task(transfer())
-        await _wait_until_blocked(committed_sessions)
+        await wait_until_blocked(committed_sessions)
         await saving.commit()
     await asyncio.wait_for(login, 10)
 
