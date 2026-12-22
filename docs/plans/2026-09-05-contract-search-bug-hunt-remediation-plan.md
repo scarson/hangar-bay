@@ -126,7 +126,7 @@ notes and commit messages.
 - Database preflight: satisfied. This worktree has its own disposable PostgreSQL instance that no other process shares, so both `DATABASE_URL_TESTS` and the fixed-name `m4_equiv_check` migration database are exclusively owned and may be dropped.
 - The frontend unit suite is sensitive to machine load: the first page render in a test file takes about 450 ms, against a one-second default wait. The base commit fails the same tests under the same load. A longer suite-wide wait is the likely remedy and is left as a separate decision.
 - Two guards from Task 2.1 have no test that fails without them: the `!isPlaceholderData` clause and the recheck inside the page-correction updater. The request-identity comparison already covers the reachable cases. Both stay as the second layer the task specifies.
-- While a response is held during the 300 ms search debounce or a refetch, `Pagination` in `ContractsPage.tsx` receives the live `search.page` with the held rows' total, so it can briefly read "Page 3 of 1". It is cosmetic, predates this work and is left alone.
+- Leaving a valid page alone while another request's rows are held exposed the pager to a mismatch: `Pagination` in `ContractsPage.tsx` took its page from the URL and its total from the held response, so Back to page 3 briefly read "Page 3 of 1". This work introduced it; before, the page was rewritten to 1 at once. The pager now takes both from the response, as WEB-1 (view shape must follow the rows, not the URL) requires. One consequence is that a click on Next changes the page number when the rows arrive, not on the click.
 
 ## Sources and approved scope
 

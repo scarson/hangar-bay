@@ -365,8 +365,10 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
                   onSort={handleSort}
                   isRefreshing={isFetching}
                 />
+                {/* The page and the total come from one response: rows held from
+                    another request belong to that request's page (WEB-1). */}
                 <Pagination
-                  page={search.page}
+                  page={data.countsSearch.page}
                   size={data.size ?? DEFAULT_SIZE}
                   total={data.total}
                   onPage={goToPage}

@@ -485,9 +485,13 @@ describe('page correction belongs to the response it was computed from', () => {
       expect(router.state.location.search).toMatchObject({ search: 'Tristan', page: 3 })
       expect(screen.getByText('Rifter page 1')).toBeInTheDocument()
       expect(screen.queryByRole('status', { name: 'Loading contracts' })).not.toBeInTheDocument()
+      // The pager counts the held rows' pages, so it names their page too.
+      const pager = screen.getByRole('navigation', { name: 'Pagination' })
+      expect(pager).toHaveTextContent('Page 1 of 1 · 10 contracts')
 
       await act(() => vi.advanceTimersByTimeAsync(300))
       expect(screen.getByText('Tristan page 3')).toBeInTheDocument()
+      expect(pager).toHaveTextContent('Page 3 of 4 · 200 contracts')
       expect(router.state.location.search).toMatchObject({ search: 'Tristan', page: 3 })
     } finally {
       vi.useRealTimers()
