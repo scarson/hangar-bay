@@ -459,7 +459,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for stationâ†
 
 **The Fix:**
 *   Keep the **lowest** figure reported within one window. `EsiGovernor` (`core/esi_governor.py`) does this; do not read the headers anywhere else.
-*   Tell windows apart by when they end. They are fixed clock minutes and `X-Esi-Error-Limit-Reset` counts down to the next one, rounded up to whole seconds. A response can arrive after the next minute has begun: ignore its figure, and never let it move the current window's end earlier.
+*   Tell windows apart by when they end. They are fixed clock minutes and `X-Esi-Error-Limit-Reset` counts down to the next one, rounded up to whole seconds. A response can arrive after the next minute has begun: ignore it. Within one window keep the earliest end, because a slow response makes its window seem to end later than it does.
 *   Do not hold back healthy requests because the figure is low. Render shares our outbound addresses with other services, so the errors may not be ours, and a successful request costs no budget. Limit the errors we cause, and let the reported figure stop only a kind of request that has itself failed in that window.
 *   Send every request through `ESIClient._send`, so that it is both counted and held back.
 *   A 420 has no `Retry-After`. Wait for `X-Esi-Error-Limit-Reset`; retrying sooner is refused again.

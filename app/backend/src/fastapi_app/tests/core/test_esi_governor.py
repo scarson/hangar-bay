@@ -271,9 +271,23 @@ def test_a_late_response_cannot_end_a_window_early(
     """A response sent just before the minute turned can arrive after one sent since."""
     _fail(governor, 1, _budget("4", "59"), lanes=Lane)
     clock.now += 1
-    for reset in ("2", "29", "40"):
+    for reset in ("2", "28"):
         governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("90", reset))
         assert _waits(governor) == dict.fromkeys(NO_WAITS, 58.0)
+
+
+@pytest.mark.parametrize("arrival", ["slow-first", "slow-last"])
+def test_a_slow_response_does_not_prolong_its_window(
+    governor: EsiGovernor, clock: _Seconds, arrival
+):
+    """Reset is counted from when a response arrives, so one that took 18 s makes its minute
+    seem to end 18 s later than a prompt one does."""
+    _fail(governor, 1, {}, lanes=Lane)
+    prompt, slow = _budget("4", "20"), _budget("4", "38")
+    for headers in (slow, prompt) if arrival == "slow-first" else (prompt, slow):
+        governor.observe(Lane.DISCOVERY, "region_contracts", 200, headers)
+    clock.now += 1
+    assert _waits(governor) == dict.fromkeys(NO_WAITS, 19.0)
 
 
 @pytest.mark.parametrize("late_reset, held", [("30", False), ("31", True)])
@@ -284,7 +298,7 @@ def test_a_figure_of_the_window_before_is_not_held_against_this_one(
     _fail(governor, 1, {}, lanes=Lane)
     governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("100", "60"))
     governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("0", late_reset))
-    assert _waits(governor) == dict.fromkeys(NO_WAITS, 60.0 if held else 0.0)
+    assert _waits(governor) == dict.fromkeys(NO_WAITS, 31.0 if held else 0.0)
 
 
 def test_the_first_figure_is_taken_as_it_is(governor: EsiGovernor):

@@ -51,7 +51,7 @@
   - Stamping `enrichment_version` on incomplete rows survives restarts, but existing tests deliberately pin that column as "enriched at this version".
   - Marking the contract `COMPLETED` after a 404 stops the retries, but the item stays nameless if CCP later serves the type.
   - A retry limit needs the columns of Slice 5b-schema. Slice 5b should replace the in-memory set with them.
-- **Slice 4, the lowest reported figure is kept, not the latest:** live responses in one window said 98, 99 and 100 left, in no order, so the latest figure could hide that ESI is about to refuse (pitfall ESI-10). A new window replaces the old figure. A late response from the window before is ignored, and nothing moves a window's end earlier.
+- **Slice 4, the lowest reported figure is kept, not the latest:** live responses in one window said 98, 99 and 100 left, in no order, so the latest figure could hide that ESI is about to refuse (pitfall ESI-10). A new window replaces the old figure. A late response from the window before is ignored. Within a window the earliest end is kept, because delay can only make it look later.
 - **Slice 4, a lane is held for the reported figure only after an error of its own:** the plan held each lane at its floor whoever caused the errors. Render [shares outbound addresses](https://render.com/docs/outbound-ip-addresses) among all services in a region, so others could keep the figure low for hours. Successful requests cost no budget, so holding healthy lanes protected nothing. It cut enrichment to one fetch a minute with others at 80 errors, and with others at 90 it stretched a 32-page sweep from 10 s until its deadline stopped it at 2661 s.
 - **Slice 4, enrichment may cause 20 errors a minute:** the plan stopped it at 50 reported errors left. The limit now counts only errors enrichment causes. It is 20 because others may spend theirs later in the minute: at 50, with others spreading 60 errors over each minute, more than a quarter of user requests were refused in simulation.
 - **Slice 4, a 420 or 429 is waited out once:** the client's own backoff is skipped when the governor already holds the next attempt back. It still applies to a 429 with no usable `Retry-After`.
@@ -91,7 +91,7 @@
   | Types, in the 300 s reserved for lookups | 50 | 160 to 170 |
 
   An allowance of 50 put the contracts answering 503 at about 670, so the lower one costs this. Types have longer when the item stage ends early. The warnings that name how many contracts or ids were left, repeated from run to run, are the sign. Slice 5b's retry times fix it for contracts; types need the same there.
-- **A slow response can hold a lane too long.** `Reset` is counted from when a response arrives, so the first response of a window makes it seem to end later by as long as that response took. An 18 s response held a lane for up to 18 s too long, and one more than 30 s late for up to 57 s. Only a lane with errors is affected. Left as it is, because the error is on the safe side.
+- **What very slow responses still get wrong.** `Reset` is counted from when a response arrives. If the first response of a window is slow, a lane with errors is held too long until a prompt response corrects it. A response more than 30 s late is taken for the wrong window: its figure can be ignored, or end a hold early. And if the first error of a minute was sent just before the minute turned, enrichment's own count expires about a second later and allows 20 more. In the reviewer's simulation that took enrichment past 27 errors in 2 of about 5,000 minutes, up to 52, with every lookup failing. Left as it is: ESI's 420 still stops everything.
 - **While one job does both, every governor wait delays discovery.** New contracts are committed only after the item stage, so a low error budget can delay them by up to 2400 s. That is an argument for the split in decision 8. Without the split, committing discovery before fetching items would remove it. In a healthy hour neither matters.
 - **ESI's error windows are clock minutes.** `Reset` was 60 less the current second in every response read, so it is rounded up and needs no margin.
 - **Worst-case times after Slice 3, at the hourly interval.** "Without the run's deadline" means with the 60 s attempt limit alone.
@@ -432,7 +432,7 @@ class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_cod
 **Behaviour**
 
 - The governor never sleeps. The client asks `wait_needed` before each attempt and sleeps through `_sleep`, so the Slice 3 deadline clips every governor wait in one place.
-- `observe` stores the reported `Remain` and `now + Reset`. Within one window it keeps the lowest `Remain` and the latest end, and it ignores a late response from the window before. It trusts ESI's figure over a local count, because other clients may share our outbound address. State expires with the window.
+- `observe` stores the reported `Remain` and `now + Reset`. Within one window it keeps the lowest `Remain` and the earliest end, and it ignores a late response from the window before. It trusts ESI's figure over a local count, because other clients may share our outbound address. State expires with the window.
 - 420 stops **all** lanes until `Reset`, or for 60 s if the header is missing. 429 stops **that route** for `Retry-After`, capped at 60 s.
 - Missing or unreadable headers change nothing: the governor fails open.
 - **The reported figure holds only a lane that has had an error of its own in the window.** A healthy lane is never held for the errors of others. An error is any response that is neither 2xx nor 3xx, as ESI counts them; a request that got no response is not one. The count ends at the `Reset` of the first error, whichever lane it was in, or 60 s after it if ESI sent none.
@@ -689,7 +689,8 @@ class Settings:
 | 2 | If ESI's page headers disagree on healthy sweeps, all discovery fails | Missing `Last-Modified` only warns; the rest is accepted and listed as uncertain |
 | 3 | A boot-time validator on the run budget could stop the service starting | Clamp instead of raise |
 | 4 | An endless wait if the budget never recovers | Three waits, then an error |
-| 4 | An independent review of the code found healthy lanes held for others' errors, user requests refused with 50 errors allowed, and a late response ending a hold early | A lane needs an error of its own; 20 allowed; a window's end never moves earlier |
+| 4 | An independent review of the code found healthy lanes held for others' errors, user requests refused with 50 errors allowed, and a late response ending a hold early | A lane needs an error of its own; 20 allowed; responses of the window before are ignored |
+| 4 | The same reviewer checked those fixes: both confirmed, with no data problem in 150 more histories. A slow response could still prolong a hold | The earliest end of a window is kept |
 | 5b | A spent budget during type lookups would back off 200 healthy contracts | Stop errors leave the batch unchanged |
 | 5b | Retrying an unresolved type after 5 minutes refetches items before expiry | First retry after an hour |
 | 5b | Chunked discovery commits would hide live contracts mid-write | One transaction |
