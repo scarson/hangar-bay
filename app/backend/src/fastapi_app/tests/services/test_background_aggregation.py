@@ -4580,14 +4580,16 @@ async def test_a_stage_that_raises_still_logs_its_duration_and_propagates(
     ]
 
 
-def _failed_item_fetches(caplog) -> list[int]:
-    """The contracts whose item fetch was logged as failed, given nothing else is loud."""
-    matches = [
-        re.match(r"Failed to fetch items for contract (\d+): ", message)
-        for _, _, message in _loud_records(caplog)
-    ]
-    assert all(matches), f"unexpected loud records: {_loud_records(caplog)}"
-    return [int(match[1]) for match in matches]
+def _failed_item_fetches(caplog) -> tuple[list[int], list[str]]:
+    """(contracts whose item fetch was logged as failed, every other loud message)."""
+    failed: list[int] = []
+    others: list[str] = []
+    for _, _, message in _loud_records(caplog):
+        if match := re.match(r"Failed to fetch items for contract (\d+): ", message):
+            failed.append(int(match[1]))
+        else:
+            others.append(message)
+    return failed, others
 
 
 def _item_response(status: int):
@@ -4601,14 +4603,14 @@ async def test_item_fetch_results_are_counted_by_contract(
     """Every contract asked for its items lands in exactly one result, and only a
     complete fetch adds item rows.
 
-    The complete contract spans two pages, so a count of requests or pages differs from
-    a count of contracts. The unmappable one answers 200 with a row the mapping cannot
+    The complete contract holds four rows over two pages, so rows, pages, requests and
+    contracts all count differently. The unmappable one answers 200 with a row the mapping cannot
     read: it must read as failed, not as both complete and failed. The 500 is retried
     twice, which must not make it three failures.
     """
     monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
     pages = {
-        940020: [[_item_row(1, 587), _item_row(2, 34)], [_item_row(3, 34)]],  # complete
+        940020: [[_item_row(1, 587), _item_row(2, 34), _item_row(3, 34)], [_item_row(5, 34)]],  # complete
         940021: [[]],  # empty: 200 with no rows
         940022: [_item_response(204)],  # empty: no content
         940023: [_item_response(403)],  # gone
@@ -4633,7 +4635,21 @@ async def test_item_fetch_results_are_counted_by_contract(
 
     counted = {"complete": 1, "empty": 2, "gone": 2, "failed": 3}
     assert _increases(before, _item_fetches_counted()) == counted
-    assert metric_value(ITEM_ROWS_FETCHED) - rows_before == 3
+    assert metric_value(ITEM_ROWS_FETCHED) - rows_before == 4
+    assert _failed_item_fetches(caplog) == (
+        [940023, 940024, 940025, 940026, 940027],
+        [
+            *(
+                "ESI request to /v1/contracts/public/items/940025/?page=1 failed with "
+                f"status 500. Attempt {n}/3."
+                for n in (1, 2, 3)
+            ),
+            # The unmappable contract was reached before its row failed to map.
+            "3 contracts returned zero items and were not marked COMPLETED (an "
+            "item_exchange/auction contract cannot be empty); they stay in the item "
+            "re-fetch set.",
+        ],
+    )
     assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success", **counted)]
 
 
@@ -4669,7 +4685,7 @@ async def test_losing_the_page_total_header_shows_up_as_failed_item_fetches(
                     await service.run_aggregation()
 
     assert _increases(before, _item_fetches_counted()) == {"failed": 4}
-    assert _failed_item_fetches(caplog) == contract_ids * 2
+    assert _failed_item_fetches(caplog) == (contract_ids * 2, [])
     assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success", failed=2)] * 2
     assert json.loads(store[INGEST_KEY])["outcome"] == "success"
     for cid in contract_ids:
@@ -4703,3 +4719,10 @@ async def test_an_aborted_run_still_reports_the_item_fetches_it_made(
     assert _info_lines(caplog, "Aggregation run finished") == [
         _run_line("failure", complete=1, gone=1)
     ]
+    assert _failed_item_fetches(caplog) == (
+        [940041],
+        [
+            "An unexpected error occurred during the aggregation process: "
+            "simulated item write failure"
+        ],
+    )
