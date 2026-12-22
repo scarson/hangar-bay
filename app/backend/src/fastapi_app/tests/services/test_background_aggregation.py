@@ -5148,6 +5148,27 @@ async def test_a_type_lookup_that_runs_out_of_time_leaves_the_contract_as_it_was
         )
 
 
+async def test_a_half_looked_up_contract_is_not_flagged_from_the_half_that_resolved(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """A flag without any stored items would put a contract on the ships page with nothing
+    to show for it."""
+    server = _LookupRunsOut(
+        Clock(monkeypatch),
+        "/v3/universe/types/34/",
+        item_pages={960001: [[_item_row(1, 587), _item_row(2, 34)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    server.late = True
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.esi_client.get_universe_type(587)
+        await service.esi_client.get_universe_group(25)
+        await service.run_aggregation()
+
+    assert await _enrichment_state(db_session, 960001) == (False, "PENDING_ITEMS", 0)
+    assert await _stored_items(db_session, 960001) == []
+
+
 # --- cancellation ------------------------------------------------------------
 # A deploy stops the scheduler, which cancels the run wherever it happens to be waiting.
 # Everything a run writes is one transaction, so either all of it lands or none does, and
@@ -5330,6 +5351,23 @@ async def test_cancelling_a_run_inside_its_commit_leaves_stored_data_as_it_was(
 
         await service.run_aggregation()
         assert await _visible_contracts(db_session) == {960001, 960003}
+
+
+async def test_a_cancelled_run_that_stored_none_of_its_contracts_is_a_failure(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Its commit finished, but every contract had been rejected, so it stored nothing."""
+    server = _EsiServer(
+        regions={10000002: [{**_ship_contract_dict(960001), "date_expired": "unreadable"}]}
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        hold = _Hold()
+        with monkeypatch.context() as patched:
+            patched.setattr(ESIClient, "__aexit__", lambda self, *exc: hold())
+            await _cancel_once_held(service, hold)
+
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["last_success_at"]) == ("failure", None)
 
 
 async def test_a_run_cancelled_after_its_commit_is_recorded_as_the_success_it_was(

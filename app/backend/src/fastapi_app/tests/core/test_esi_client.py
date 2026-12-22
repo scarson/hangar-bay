@@ -1911,14 +1911,23 @@ async def test_a_response_that_never_finishes_is_cut_off_and_retried(monkeypatch
     ]
 
 
-async def test_an_attempt_is_cut_off_at_the_deadline_and_not_retried():
+@pytest.mark.parametrize(
+    "call, route",
+    [
+        (lambda client: client.get_contract_items(ITEM_CONTRACT_ID), "contract_items"),
+        (lambda client: client.resolve_names(["Rifter"]), "universe_resolve"),
+    ],
+    ids=["items", "names-to-ids"],
+)
+async def test_an_attempt_is_cut_off_at_the_deadline_and_not_retried(call, route, caplog):
     before = _request_counts()
 
     async with _client_over(_never_answers, deadline=Deadline.after(0.02)) as client:
         with patch(ESI_SLEEP, new=AsyncMock()), pytest.raises(ESIDeadlineExceededError):
-            await client.get_contract_items(ITEM_CONTRACT_ID)
+            await call(client)
 
-    assert _counted_since(before) == {("contract_items", "network_error"): 1}
+    assert _counted_since(before) == {(route, "network_error"): 1}
+    assert _loud_messages(caplog) == []
 
 
 async def test_the_attempt_limit_is_a_minute_or_the_time_left_if_that_is_less(monkeypatch):
