@@ -111,7 +111,7 @@ AGGREGATION_REGION_IDS=[10000002]
 Notes:
 
 *   **`AGGREGATION_REGION_IDS` must be a JSON list** (e.g. `[10000002]`). pydantic-settings JSON-decodes complex env fields before any field validator runs, so a bare int or comma-separated string fails at startup.
-*   **Valkey is required.** The aggregation pipeline takes a TTL-bounded lock in Valkey. If the backend is killed mid-ingestion (for example under `--reload`), the lock stays held until its TTL expires, so the next startup logs "already running" and skips ingestion. During development, clear it with `docker exec hangar_bay_valkey valkey-cli DEL "hangar-bay:aggregation:lock"`. It self-heals in production once the TTL lapses.
+*   **Valkey is required.** Contract discovery and item enrichment each take a TTL-bounded lock in Valkey. If the backend is killed mid-ingestion (for example under `--reload`), its lock stays held until the TTL expires, so the next startup logs "already running" and skips that job. During development, clear both with `docker exec hangar_bay_valkey valkey-cli DEL "hangar-bay:discovery:lock" "hangar-bay:enrichment:lock"`. It self-heals in production once the TTL lapses.
 *   **Every backend restart drops and recreates all tables** and immediately re-runs aggregation (dev limit: 100 contracts from the configured regions), so real contract data appears a few minutes after boot, not instantly. An empty contract list right after startup is expected, not a frontend bug.
 *   **`DATABASE_URL_TESTS`** points at a scratch database the test fixtures drop and recreate on every run — never point it at data you care about. Create it once with `createdb hangar_bay_test` (or via the Docker compose in `app/backend/docker/`).
 
