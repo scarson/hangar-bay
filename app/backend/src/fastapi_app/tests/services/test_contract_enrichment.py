@@ -28,6 +28,8 @@ from fastapi_app.tests.ingestion_double import (
     Hold,
     LookupFails,
     enrichment_state,
+    govern,
+    ingestion_over,
     item_row,
     loud_records,
     make_retries_due,
@@ -179,6 +181,43 @@ async def test_discovery_makes_every_restamp_visible_at_once(
 
     assert seen_during_the_write == [ids] * 4
     assert await visible_contracts(db_session) == ids
+
+
+async def test_an_older_sweep_that_commits_last_hides_nothing(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """While a deploy replaces one process by another, both can sweep. The one that read the
+    list first may wait for its turn to write, and then commit after the other."""
+    older = EsiServer(regions={REGION: [ship_contract_dict(cid) for cid in (1, 2, 3)]})
+    newer = EsiServer(regions={REGION: [ship_contract_dict(cid) for cid in (2, 3, 4)]})
+    async with whole_runs_over(older, monkeypatch) as (jobs, store):
+        async with ingestion_over(newer) as other_process:
+            async with jobs.write_lock:
+                look_up = jobs.discovery._look_up_contract_rows
+                read = asyncio.Event()
+
+                async def look_up_and_tell(contracts):
+                    rows = await look_up(contracts)
+                    read.set()
+                    return rows
+
+                monkeypatch.setattr(
+                    jobs.discovery, "_look_up_contract_rows", look_up_and_tell
+                )
+                waiting = asyncio.create_task(jobs.discovery.run_discovery())
+                async with asyncio.timeout(5):
+                    await read.wait()
+                store.clear()  # the job lock of a process that was killed has expired
+                assert await other_process.discovery.run_discovery() is True
+                assert await visible_contracts(db_session) == {2, 3, 4}
+            async with asyncio.timeout(5):
+                assert await waiting is True
+        assert await visible_contracts(db_session) == {2, 3, 4}
+
+        # A contract that a later sweep does not list is still taken off the site.
+        older.regions[REGION] = [ship_contract_dict(3)]
+        await jobs.discovery.run_discovery()
+        assert await visible_contracts(db_session) == {3}
 
 
 async def test_a_sweep_that_finds_nothing_reports_no_commit(

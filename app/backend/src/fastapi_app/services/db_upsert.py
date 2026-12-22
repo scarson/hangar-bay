@@ -19,11 +19,21 @@ def chunk_ids(ids: Iterable[int]) -> Iterator[list[int]]:
         yield id_list[start : start + UPDATE_ID_CHUNK_SIZE]
 
 
+def _on_conflict(stmt, table, name: str, preserve_on_null, never_lowered):
+    """What an upsert writes to one column of a row that exists already."""
+    if name in preserve_on_null:
+        return func.coalesce(stmt.excluded[name], table.c[name])
+    if name in never_lowered:
+        return func.greatest(stmt.excluded[name], table.c[name])
+    return stmt.excluded[name]
+
+
 async def bulk_upsert(
     db: AsyncSession,
     model_class,
     values: List[Dict[str, Any]],
     preserve_on_null: Optional[AbstractSet[str]] = None,
+    never_lowered: Optional[AbstractSet[str]] = None,
 ):
     """
     Performs a bulk "upsert" (insert on conflict update) operation.
@@ -41,11 +51,16 @@ async def bulk_upsert(
             stored value; a non-NULL value still overwrites. Fresh inserts are
             unaffected — NULL inserts as NULL. Supported on PostgreSQL and
             SQLite only; other dialects raise NotImplementedError.
+        never_lowered: Column names whose stored value an update row may raise but
+            not lower, whichever of two writers commits last. A NULL on either side
+            loses to a value. PostgreSQL only; other dialects raise
+            NotImplementedError.
     """
     if not values:
         return
 
     preserve_on_null = preserve_on_null or frozenset()
+    never_lowered = never_lowered or frozenset()
 
     table = model_class.__table__
     primary_key_cols = [c.name for c in inspect(model_class).primary_key]
@@ -57,15 +72,15 @@ async def bulk_upsert(
 
     def _update_cols(stmt):
         return {
-            name: (
-                func.coalesce(stmt.excluded[name], table.c[name])
-                if name in preserve_on_null
-                else stmt.excluded[name]
-            )
+            name: _on_conflict(stmt, table, name, preserve_on_null, never_lowered)
             for name in supplied_cols
         }
 
     dialect = db.bind.dialect.name
+    if never_lowered and dialect != "postgresql":
+        raise NotImplementedError(
+            f"never_lowered is not supported on dialect {dialect!r}"
+        )
     if dialect == "postgresql":
         stmt = pg_insert(table).values(values)
         stmt = stmt.on_conflict_do_update(

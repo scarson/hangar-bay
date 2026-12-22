@@ -574,6 +574,9 @@ class ContractAggregationService:
                 await bulk_upsert(
                     db_session, Contract, batch,
                     preserve_on_null=NAME_COLUMNS_PRESERVED_ON_NULL,
+                    # An older sweep can commit after a newer one, from another process.
+                    # Lowering the stamps would hide every contract but the newest.
+                    never_lowered={"last_seen_at"},
                 )
                 logger.info(f"Successfully upserted batch {i // batch_size + 1}.")
 
