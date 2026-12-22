@@ -16,7 +16,7 @@
 
 | Slice | PR scope | Merge class | Status | SHA / PR |
 |---|---|---|---|---|
-| 1 | Ingestion metrics | Routine | 🚧 claimed 2026-12-22T15:00Z on `claude/ingestion-metrics`, stacked on the item-fetch branch | none |
+| 1 | Ingestion metrics | Routine | 🚧 claimed 2026-12-22T15:00Z on `claude/ingestion-metrics`, stacked on the item-fetch branch; code complete, no PR yet | none |
 | 2 | Complete, consistent region sweeps | Review (data integrity) | ⬜ after 1 | none |
 | 3 | Attempt, request and run deadlines | Review (data integrity) | ⬜ after 2 | none |
 | 4 | Shared rate-limit governor | Routine | ⬜ after 3 | none |
@@ -29,11 +29,15 @@
 
 ### Deviations
 
-- None yet.
+- **Slice 1, base branch:** built on the unmerged item-fetch branch with `dev` merged in, not on `dev`. Its PR must wait for the item-fetch PR.
+- **Slice 1, addition:** the run's log line also carries that run's item-fetch counts, for example `Aggregation run finished: outcome=success duration=12.3s item_fetches_complete=0 item_fetches_empty=0 item_fetches_gone=0 item_fetches_failed=230`. If ESI stopped sending `X-Pages`, every item fetch would fail while the run still recorded a success, and production has no scraper to show the counter. What counts as a successful run is unchanged. `_process_contracts` and `_fetch_item_rows` take an optional tally for this, filled in as fetches happen, so an aborted run still reports its fetches.
+- **Slice 1, addition:** the four `result` series of the item-fetch counter exist from startup. Prometheus `increase()` misses the first jump of a series that appears already holding a value.
 
 ### Discoveries
 
 - **Existing defect, not fixed by any slice:** the HTTP client that user requests share (`core/http_client.py`) sends no `X-Compatibility-Date`, so watchlist adds are answered at ESI's oldest published date (pitfall ESI-4, the compatibility-date floor). Only ingestion's own client sends the header. Fix it separately.
+- **The Slice 1 stages do not add up to the run.** No stage covers name and station resolution, the already-enriched lookup, taxonomy names, the status updates or the commit. Slice 5b's gate reads `sweep + persist_contracts`, but discovery also resolves names and stations, so compare the stage lines with the run's duration before sizing its budget.
+- **A route-wide 403 or 404 on item reads counts as `gone`, not `failed`.** The sign of either wholesale fault is `item_fetches_complete=0` beside a large `gone` or `failed`.
 
 ## What already shipped
 
