@@ -2,7 +2,9 @@ import asyncio
 import json
 import logging
 import math
-from typing import Any, Dict, List, Optional
+import re
+from functools import partial
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
@@ -11,6 +13,7 @@ import redis.asyncio as aioredis
 
 from .exceptions import ESIRequestFailedError
 from .config import Settings
+from .metrics import esi_requests_total
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +26,40 @@ RATE_LIMIT_SLEEP_CEILING = 60.0
 
 # TTL for a page whose response describes no freshness lifetime we can read.
 DEFAULT_CACHE_TTL_SECONDS = 600
+
+# Metric labels for the routes this client calls. First match wins: the item route sits
+# beneath the region route.
+_ESI_ROUTES = (
+    ("contract_items", re.compile(r"^(?:/v\d+)?/contracts/public/items/")),
+    ("region_contracts", re.compile(r"^(?:/v\d+)?/contracts/public/")),
+    ("universe_static", re.compile(r"^(?:/v\d+)?/universe/(?:types|groups|categories|stations)/")),
+    ("universe_resolve", re.compile(r"^(?:/v\d+)?/universe/(?:names|ids)/")),
+)
+
+
+def esi_route_label(path: str) -> str:
+    """The metric label for a request path.
+
+    Never derived from the path itself: paths carry ids, and a label holding one would
+    create a time series per contract.
+    """
+    for label, pattern in _ESI_ROUTES:
+        if pattern.match(path):
+            return label
+    return "other"
+
+
+def esi_outcome_label(status: int) -> str:
+    """The metric label for a response status."""
+    if status == 304:
+        return "not_modified"
+    if status in RATE_LIMIT_STATUSES:
+        return "rate_limited"
+    if 200 <= status < 300:
+        return "ok"
+    if status >= 500:
+        return "server_error"
+    return "client_error"
 
 
 def _parse_cache_control(header: Optional[str]) -> Dict[str, Optional[str]]:
@@ -116,6 +153,7 @@ class ESIClient:
         http_client: Optional[httpx.AsyncClient] = None,
         redis_client: Optional[aioredis.Redis] = None,
         rate_limit_wait_budget: float = RATE_LIMIT_SLEEP_CEILING,
+        caller: str = "ingestion",
     ):
         self.settings = settings
         self._http_client = http_client
@@ -131,6 +169,8 @@ class ESIClient:
         # patience; the request-scoped dependency overrides this down to fail user
         # requests fast (core/dependencies.py).
         self.rate_limit_wait_budget = rate_limit_wait_budget
+        # Who this client's requests are counted for: "ingestion" or "request".
+        self.caller = caller
 
     @property
     def http_client(self) -> httpx.AsyncClient:
@@ -420,6 +460,21 @@ class ESIClient:
             await asyncio.sleep(wait)
         return exc, False
 
+    async def _send(
+        self, path: str, send: Callable[[], Awaitable[httpx.Response]]
+    ) -> httpx.Response:
+        """Issue one HTTP attempt and count it, leaving its response or error untouched."""
+        route = esi_route_label(path)
+        try:
+            response = await send()
+        except httpx.RequestError:
+            esi_requests_total.labels(route, self.caller, "network_error").inc()
+            raise
+        esi_requests_total.labels(
+            route, self.caller, esi_outcome_label(response.status_code)
+        ).inc()
+        return response
+
     async def _get_with_transient_retry(
         self, path: str, headers: Optional[Dict[str, str]] = None
     ) -> httpx.Response:
@@ -435,7 +490,9 @@ class ESIClient:
         last_exception = None
         for attempt in range(max_retries):
             try:
-                response = await self.http_client.get(path, headers=headers)
+                response = await self._send(
+                    path, partial(self.http_client.get, path, headers=headers)
+                )
                 # 420 (ESI error limit) and 429 (token bucket) mean "come back later", not
                 # "this request failed". Treating them as ordinary 4xx burns error budget and
                 # records the run as successful over missing data.
@@ -543,11 +600,14 @@ class ESIClient:
         resolved_names = {}
         unique_ids = sorted(list(set(ids)))
         chunk_size = 1000
+        path = "/v3/universe/names/"
 
         for i in range(0, len(unique_ids), chunk_size):
             chunk = unique_ids[i:i + chunk_size]
             try:
-                response = await self.http_client.post("/v3/universe/names/", json=chunk)
+                response = await self._send(
+                    path, partial(self.http_client.post, path, json=chunk)
+                )
                 response.raise_for_status()
                 for item in response.json():
                     resolved_names[item['id']] = item['name']
@@ -569,8 +629,9 @@ class ESIClient:
         an authoritative resolution. Non-2xx statuses and network errors surface as
         ESIRequestFailedError so the caller can map 4xx→400 / 5xx→502 (design §4.5).
         """
+        path = "/v1/universe/ids/"
         try:
-            response = await self.http_client.post("/v1/universe/ids/", json=names)
+            response = await self._send(path, partial(self.http_client.post, path, json=names))
         except httpx.RequestError as e:
             # RequestError covers ReadTimeout / ConnectError / ConnectTimeout / etc. — any transport
             # failure surfaces as ESIRequestFailedError so the caller maps it to 502, never a raw 500.
