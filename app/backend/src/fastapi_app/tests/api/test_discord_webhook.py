@@ -64,7 +64,7 @@ class Api:
     async def act_as(self, user: User) -> None:
         sid = await sess.create_session(
             self.redis, user_id=user.id, character_id=user.character_id,
-            character_name=user.character_name,
+            character_name=user.character_name, owner_hash=user.owner_hash,
         )
         self.http.cookies.set(settings.SESSION_COOKIE_NAME, sid)
 

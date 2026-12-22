@@ -13,6 +13,7 @@ import fastapi_app.main as main_mod
 from fastapi_app.core.config import settings
 from fastapi_app.core.scheduler import (
     add_aggregation_job,
+    add_discord_delivery_job,
     add_watchlist_matcher_job,
     create_scheduler,
     stop_scheduler,
@@ -74,6 +75,12 @@ class _SlowToStopService:
 
     run_aggregation = _run
     run_matching = _run
+    run_delivery = _run
+
+
+def _add_delivery_job_now(scheduler, service, app_settings):
+    add_discord_delivery_job(scheduler, service, app_settings)
+    scheduler.modify_job("deliver_discord_alerts", next_run_time=datetime.now())
 
 
 def _add_matcher_job_now(scheduler, service, app_settings):
@@ -82,7 +89,7 @@ def _add_matcher_job_now(scheduler, service, app_settings):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("add_job", [add_aggregation_job, _add_matcher_job_now])
+@pytest.mark.parametrize("add_job", [add_aggregation_job, _add_matcher_job_now, _add_delivery_job_now])
 async def test_stopping_waits_for_a_running_job_to_clean_up(add_job):
     scheduler = create_scheduler(FastAPI(), settings)
     service = _SlowToStopService()
@@ -131,7 +138,9 @@ async def test_the_application_waits_for_its_running_job_before_it_exits(monkeyp
         monkeypatch.setattr(main_mod, name, MagicMock())
     monkeypatch.setattr(main_mod, "ContractAggregationService", lambda **kwargs: service)
 
+    app = FastAPI()
+    app.state.discord_pause = main_mod.DiscordPause()
     async with asyncio.timeout(5):
-        async with main_mod.lifespan(FastAPI()):
+        async with main_mod.lifespan(app):
             await service.started.wait()
     assert service.cleaned_up
