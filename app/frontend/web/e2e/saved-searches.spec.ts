@@ -158,3 +158,32 @@ test.describe('saved searches keyboard focus', () => {
     await expect(apply).toBeFocused()
   })
 })
+
+test.describe('saved searches on a 320 px screen', () => {
+  test.use({ viewport: { width: 320, height: 640 } })
+
+  test('a row shows its whole name and summary, and nothing scrolls sideways', async ({ page }) => {
+    const name = 'Cheap frigates and destroyers around Jita for the weekend'
+    await interceptCurrentUser(page, makeCurrentUser())
+    await interceptNotifications(page, { unread: 0 })
+    await interceptSavedSearches(page, [makeSavedSearch({ name }), makeSavedSearch({ id: 2, name: 'x'.repeat(100) })])
+    await stubPortraits(page)
+    await page.goto('/saved-searches')
+
+    const row = page.getByRole('listitem').filter({ hasText: name })
+    for (const text of [row.getByText(name), row.getByText(/sorted by price asc/)]) {
+      await expect(text).toBeVisible()
+      // Text cut off by an ellipsis is wider than the box it is shown in.
+      expect(await text.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
+      expect(await text.evaluate((node) => node.clientWidth)).toBeGreaterThan(200)
+    }
+
+    const fitsAcross = () =>
+      page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)
+    expect(await fitsAcross()).toBe(true)
+    // The confirmation is the widest the actions get.
+    await row.getByRole('button', { name: 'Delete' }).click()
+    await expect(row.getByRole('button', { name: 'Confirm delete?' })).toBeVisible()
+    expect(await fitsAcross()).toBe(true)
+  })
+})

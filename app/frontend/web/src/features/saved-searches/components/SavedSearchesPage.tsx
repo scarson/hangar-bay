@@ -207,7 +207,9 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
 
   return (
     <li className="flex flex-wrap items-center gap-3 rounded-md border border-line bg-surface px-4 py-3">
-      <div className="min-w-0 flex-1">
+      {/* Below sm the text takes a line to itself and wraps: beside the actions
+          there is room for only a letter or two. */}
+      <div className="min-w-0 basis-full sm:flex-1">
         {renaming ? (
           <form onSubmit={submitRename} className="flex flex-wrap items-center gap-2" aria-label={`Rename ${saved.name}`}>
             <label htmlFor={`rename-${saved.id}`} className="sr-only">New name</label>
@@ -221,13 +223,13 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
           </form>
         ) : (
           <>
-            <p className="truncate font-medium text-ink">{saved.name}</p>
-            <p className="truncate text-xs text-ink-dim">{summarizeSearch(saved.search_parameters as SavedSearchParameters)}</p>
+            <p className="font-medium break-words text-ink sm:truncate">{saved.name}</p>
+            <p className="text-xs break-words text-ink-dim sm:truncate">{summarizeSearch(saved.search_parameters as SavedSearchParameters)}</p>
           </>
         )}
       </div>
       {!renaming ? (
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
           <Button variant="primary" onClick={apply}>Apply</Button>
           <Button onClick={openRename}>Rename</Button>
           {confirmDelete ? (
