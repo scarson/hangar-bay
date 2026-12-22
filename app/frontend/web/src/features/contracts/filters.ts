@@ -11,6 +11,8 @@ export const SORT_FIELDS = [
   'ship_name',
   'volume',
   'reward_per_volume',
+  'jumps',
+  'reward_per_jump',
   'days_to_complete',
   'buyout',
 ] as const
@@ -197,9 +199,12 @@ export const DEFAULT_DIRECTION: Record<SortField, 'asc' | 'desc'> = {
   collateral: 'asc',
   ship_name: 'asc',
   volume: 'desc',
-  // Hauling figures read best-offer-first: the most ISK per m³ and the most
-  // days to deliver in. Buyout follows the price convention, cheap-first.
+  // Hauling figures read best-offer-first: the most ISK per m³ or per jump, the
+  // shortest trip, and the most days to deliver in. Buyout follows the price
+  // convention, cheap-first.
   reward_per_volume: 'desc',
+  jumps: 'asc',
+  reward_per_jump: 'desc',
   days_to_complete: 'desc',
   buyout: 'asc',
 }

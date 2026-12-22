@@ -18,7 +18,10 @@ describe('columnsFor', () => {
     { segment: undefined, fields: ['ship_name', 'price', 'date_expired', 'date_issued'] },
     { segment: 'item_exchange', fields: ['ship_name', 'price', 'date_expired', 'date_issued'] },
     { segment: 'auction', fields: ['ship_name', 'price', 'buyout', 'date_expired', 'date_issued'] },
-    { segment: 'courier', fields: ['reward_per_volume', 'days_to_complete', 'date_expired'] },
+    {
+      segment: 'courier',
+      fields: ['reward_per_volume', 'jumps', 'reward_per_jump', 'days_to_complete', 'date_expired'],
+    },
     { segment: 'loan', fields: ['ship_name', 'price', 'date_expired', 'date_issued'] },
     { segment: 'unknown', fields: ['ship_name', 'price', 'date_expired', 'date_issued'] },
   ] satisfies { segment: ContractTypeValue | undefined; fields: string[] }[])(
@@ -94,6 +97,9 @@ describe('responsive column visibility', () => {
     route: undefined,
     reward: undefined,
     reward_per_volume: undefined,
+    // The detail page shows neither of these two.
+    jumps: undefined,
+    reward_per_jump: undefined,
     // Deliberately never hidden despite being narrow — the days a hauler has to
     // deliver in appear nowhere else in the app, so hiding it deletes a field
     // Criterion 5.3 requires.

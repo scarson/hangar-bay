@@ -11,6 +11,8 @@ import {
   formatDate,
   formatDeadline,
   formatIsk,
+  formatJumps,
+  formatRewardPerJump,
   formatRewardPerVolume,
   formatVolume,
   locationLabel,
@@ -20,6 +22,7 @@ import {
 import { ITEM_LESS_TYPES, type ContractTypeValue, type SortField } from './filters'
 
 type BlueprintSummary = components['schemas']['BlueprintSummary']
+type RouteSecurityTier = components['schemas']['RouteSecurityTier']
 
 /** Values shared by more than one renderer on the same row, computed once. */
 export interface RowContext {
@@ -250,11 +253,51 @@ export const AUCTION_COLUMNS: Column[] = [
 ]
 
 /**
+ * What each tier says about the counted route. Neither says "safe": staying in
+ * high-sec is a fact about the systems on the way, not a promise about the trip.
+ */
+const TIER_LABELS: Record<RouteSecurityTier, string> = {
+  high_sec: 'High-sec',
+  crosses_low_sec: 'Leaves high-sec',
+}
+
+/**
+ * A distance never appears without the kind of route it was counted along. Where
+ * keeping to high-sec is the long way round, the label's title gives the shortest
+ * count too.
+ */
+function jumpsCell(contract: Contract): ReactNode {
+  const { jumps, shortest_jumps: shortest, route_security_tier: tier } = contract
+  if (jumps == null) {
+    return (
+      <span title="Jump count unknown">
+        <span aria-hidden="true">{formatJumps(jumps)}</span>
+        <span className="sr-only">Jump count unknown</span>
+      </span>
+    )
+  }
+  const detour =
+    shortest != null && shortest < jumps
+      ? `Shortest route is ${formatJumps(shortest)} jumps, leaving high-sec`
+      : undefined
+  return (
+    <>
+      {formatJumps(jumps)}
+      {tier ? (
+        <div className="text-xs whitespace-nowrap text-ink-faint" title={detour}>
+          {TIER_LABELS[tier]}
+        </div>
+      ) : null}
+    </>
+  )
+}
+
+/**
  * Couriers. A hauling job's money is in the reward against the collateral, and
  * its shape is the route and the cargo — none of which the sale columns carry.
- * Reward per m³ is the only normalization the row offers: jumps, reward per
- * jump, and route security are deferred work, and a row must not imply a
- * distance it cannot compute (Criterion 5.6, spec §8).
+ * Reward per m³ and reward per jump are both figures for comparing offers, not
+ * haulage quotes, and a row whose distance is unknown says so rather than
+ * implying one (F008 spec §15.2, the display rules for courier distance).
  */
 export const COURIER_COLUMNS: Column[] = [
   { ...NAME_COLUMN, label: 'Contract', sortField: undefined },
@@ -298,6 +341,24 @@ export const COURIER_COLUMNS: Column[] = [
     align: 'right',
     cellClass: 'text-data text-ink',
     cell: (contract) => formatRewardPerVolume(contract.reward_per_volume),
+  },
+  {
+    key: 'jumps',
+    // Neither this nor Reward/jump is hidden at a breakpoint: the detail page
+    // shows neither, and the rate means little without the tier beside it.
+    label: 'Jumps',
+    sortField: 'jumps',
+    align: 'right',
+    cellClass: 'text-data text-ink-dim',
+    cell: jumpsCell,
+  },
+  {
+    key: 'reward_per_jump',
+    label: 'Reward/jump',
+    sortField: 'reward_per_jump',
+    align: 'right',
+    cellClass: 'text-data text-ink',
+    cell: (contract) => formatRewardPerJump(contract.reward_per_jump),
   },
   {
     key: 'days_to_complete',

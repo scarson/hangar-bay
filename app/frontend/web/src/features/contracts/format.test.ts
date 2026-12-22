@@ -6,6 +6,8 @@ import {
   formatComposition,
   formatDate,
   formatDeadline,
+  formatJumps,
+  formatRewardPerJump,
   formatIsk,
   formatRewardPerVolume,
   formatVolume,
@@ -174,6 +176,29 @@ describe('formatDeadline', () => {
     expect(formatDeadline(0)).toBe('0d')
     expect(formatDeadline(null)).toBe('—')
     expect(formatDeadline(undefined)).toBe('—')
+  })
+})
+
+describe('formatJumps', () => {
+  it('distinguishes a delivery within one system from an unknown distance', () => {
+    expect(formatJumps(34)).toBe('34')
+    expect(formatJumps(0)).toBe('0')
+    expect(formatJumps(null)).toBe('—')
+    expect(formatJumps(undefined)).toBe('—')
+  })
+})
+
+describe('formatRewardPerJump', () => {
+  it('shows whole ISK, and a dash where the server derived no rate', () => {
+    expect(formatRewardPerJump(2_352_941.18)).toBe('2,352,941')
+    expect(formatRewardPerJump(null)).toBe('—')
+    expect(formatRewardPerJump(undefined)).toBe('—')
+  })
+
+  it('keeps the fraction of a rate small enough for it to matter', () => {
+    // 10 ISK over 34 jumps is a real, terrible offer. "0" would say it pays nothing.
+    expect(formatRewardPerJump(10 / 34)).toBe('0.29')
+    expect(formatRewardPerJump(0)).toBe('0')
   })
 })
 
