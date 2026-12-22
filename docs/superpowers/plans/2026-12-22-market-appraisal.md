@@ -100,9 +100,10 @@ the volume column must be 64-bit.
   minutes in production.
 - Log pages, orders kept, types priced, duration and outcome. Log a discarded pull at ERROR.
 
-**Tests:** a failed page leaves the old prices untouched; a pull with under half the previous types
-is discarded; a type that disappears loses its row; a second successful run updates existing rows
-(TEST-26); a write larger than one batch (TEST-11); 429 stops the pull; disabled by default.
+**Tests:** a failed page, or a failed averages request, leaves the old prices untouched; a pull with
+under half the previous types is discarded; a type that disappears loses its row; a second
+successful run updates existing rows (TEST-26); a write larger than one batch (TEST-11); 429 stops
+the pull; disabled by default.
 
 **Measure before merging:** peak memory of the container during a full pull with ingestion running.
 The simulation added about 70 MB; stop and report if the total exceeds 400 MB of the starter
@@ -135,6 +136,7 @@ instance's 512 MB. Confirm that instance size first.
 | Sell price just inside and outside 2× the average; no average | priced; `price_disputed` twice |
 | Auction; missing price; price of 0 | no ratio; no ratio; ratio 0 |
 | Prices 3 h old, just over 3 h, and absent | ratio; `prices_stale`; `prices_missing` |
+| Expired contract | value shown, no ratio, `expired` |
 | Items not marked complete | none, no value |
 
 ### Task 1.6: API
@@ -150,7 +152,8 @@ is (FASTAPI-3). Assert through HTTP that a partial contract's JSON has a null `i
 **Files:** modify `ContractDetailPage.tsx`, `format.ts` and tests; add an E2E case to
 `detail.spec.ts`
 
-Follow spec §8. Give the difference its own formatter (WEB-2) with tests at −2.1%, −2%, 0, +2%,
+Follow spec §8. The API returns items in `record_id` order; sort them by line total in the client,
+unpriced items last. Give the difference its own formatter (WEB-2) with tests at −2.1%, −2%, 0, +2%,
 +2.1%, 9.9× and 10×. Test that no reason code reaches the page as raw text, that a stale or partial
 contract shows no difference, and that the axe check passes.
 
@@ -167,7 +170,8 @@ contracts of his choosing against the game.
 `background_aggregation.py`
 
 - `contract_appraisals`: `contract_id` primary key, the spec §7 contract-level fields, an index on
-  `ask_to_value`. A separate table on purpose: see spec §6 on ingestion's locks.
+  `ask_to_value`, and no foreign key to `contracts`. Spec §6 explains both choices (ingestion's
+  long-held locks).
 - The job loads live contracts in chunks of 1,000, calls `appraise`, writes the results, and
   deletes rows for contracts no longer live.
 - After ingestion commits, appraise contracts that have no row. A failure here must not mark the
@@ -193,8 +197,11 @@ hide "Issued" before hiding this.
 
 ## Phase 3 — Audit
 
-No product code. After Phase 2 has been live for 7 days, take the 50 ship contracts with the lowest
-`ask_to_value`, all from one moment, and check each by hand against the game.
+No product code. This needs a read-only query on the production database, because the list cannot be
+sorted by the gap yet; arrange access with Sam before the phase starts.
+
+After Phase 2 has been live for 7 days, take the 50 ship contracts with the lowest `ask_to_value`,
+all from one moment, and check each by hand against the game.
 
 Record for each: contract ID, stored value, hand value, and verdict. A row **holds up** if the hand
 value is within 5% **and** the reader would not be misled by something the figure omits. Also record
@@ -212,10 +219,12 @@ under `docs/audits/`.
 ## Phase 4 — Sort and filter
 
 **Backend:** `ask_to_value` in `SortableContractFields`, `SORT_MAP` and `NULLABLE_SORTS`;
-`max_ask_pct` in `ContractFilters`; `unappraised_excluded` in the response. Join
-`contract_appraisals` one-to-one with an outer join, with the freshness check **in the join
-condition** so stale rows become NULL instead of dropping the contract. Apply the filter in
-`_apply_contract_filters`, so page, total and segment counts agree.
+`max_ask_pct` in `ContractFilters`; `unappraised_excluded` in the response.
+
+- *Sort:* outer-join `contract_appraisals` in both page-fetch paths, with the freshness check **in
+  the join condition**, so stale rows become NULL instead of dropping the contract.
+- *Filter:* a correlated EXISTS in `_apply_contract_filters`, with the same freshness check. The
+  count queries go through that function without the join, so page, total and segment counts agree.
 
 **Saved searches:** add `max_ask_pct` to `SavedSearchParameters`. It rejects unknown keys, so
 without this, saving such a search fails.
@@ -225,9 +234,8 @@ input "Asks at most __ % of Jita value", the column's `sortField`, and the line 
 contracts have no figure.
 
 **Tests:** NULLs last in both directions, across a page boundary (TEST-4); no duplicates when
-combined with a text search, which joins items (SQLA-1); stale figures sort as NULL; excluded count
-plus matches equals the unfiltered total, with some appraised contracts above the limit counted
-separately; the URL round-trips; a saved search round-trips.
+combined with a text search, which joins items (SQLA-1); stale figures sort as NULL and match no
+filter; matches, contracts above the limit and `unappraised_excluded` add up to the unfiltered total; the URL round-trips; a saved search round-trips.
 
 **Measure:** query plan and time for the sorted ships view on a production-sized database.
 
@@ -237,7 +245,7 @@ separately; the URL round-trips; a saved search round-trips.
 
 Set `MARKET_PRICE_REFRESH_ENABLED` to `"false"`. Within 3 hours every difference is withdrawn as out
 of date, with no deploy of new code. To remove figures at once, also empty `market_type_prices` and
-`contract_appraisals`; both are rebuilt by the next refresh.
+`contract_appraisals`; both are rebuilt by the first refresh after it is switched back on.
 
 ## Later, each needing its own design
 

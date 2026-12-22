@@ -26,12 +26,14 @@ Four measurements shaped this:
 
 1. **Most contracts cannot be appraised, but most ship contracts can.** Of 200 random Forge item
    exchanges, 5 (2.5%) were fully priceable; the rest were mainly blueprints and abyssal modules.
-   Of 37 ship contracts, 27 (73%) were. Ships are the default view, so that is where this works.
+   Of 37 ship contracts, 27 (73%) were, which is an upper estimate (Appendix A). Ships are the
+   default view, so that is where this works.
 2. **The one-request price source is not accurate enough.** ESI's average price puts a Rokh at
    140.9M ISK. The cheapest one on sale in Jita was 160.4M. A 150M contract would read as 6% over
    market when it is 6% under the cheapest alternative.
 3. **Fitted rigs create false bargains.** Counting rigs, 13 of 28 priced ship contracts asked less
-   than their value. Leaving rigs out, 4 did. One Probe went from 40% under to 9 times over.
+   than their value. Leaving rigs out, 4 did. One Probe went from 40% under its value to 9 times
+   its value.
 4. **Sorting by the gap brings the mistakes to the top.** Every valuation error that overstates
    value looks like a bargain, so the sort ships last, after a manual audit of its first page.
 
@@ -134,6 +136,8 @@ A complete contract is **comparable** only if all of these hold:
   was listed at 1 ISK plus 494 PLEX; ignoring the PLEX makes it look almost free. PLEX itself had no
   orders in The Forge, so it cannot be priced from this source.
 - **It has an asking price.** A missing price is not zero (pitfall ESI-3).
+- **It has not expired.** The detail page still serves expired contracts, and today's prices say
+  nothing about an offer that has ended.
 - **The prices are fresh** (§6).
 
 ### 4.5 Location
@@ -153,6 +157,7 @@ from 2.2B to 4.0B. They stay unpriced in this design.
 | Title promises more than the contract holds | Titles are never read; the value comes from the item rows | None known |
 | Blueprint copy presented as the ship or as an original | Blueprints are never priced | None known |
 | Overpriced sell orders on a thin item, to inflate its value | 5-order minimum, and the 2× band around ESI's average | **An item can still be inflated up to 2×** by posting 5 or more orders. ESI does not identify sellers, so orders from one person cannot be detected |
+| Contract placed somewhere dangerous, or in a structure the buyer cannot enter | None here; the location is on the row | **The figure takes no account of it** |
 | One very cheap order, to make rivals look expensive | 5% of volume rather than the lowest order | Small effect on low-volume items |
 | Expensive rigs on a cheap hull | Rigs left out | None known |
 | Padding with modules or cargo the buyer does not want | Each item's price and line total are on the detail page, most valuable first | **The value is what the contents cost to buy, wanted or not.** The list shows only the total |
@@ -180,15 +185,15 @@ would evict user sessions. The pull streams pages, keeps only Jita sell orders, 
 | Sorted ship list | 3 ms; 18 ms across all contracts |
 
 Database timings are from a synthetic corpus on a development machine. Production is a much smaller
-instance, so treat them as showing the shape of the cost and not the production figure.
+instance, so its times will be longer.
 
 **Refresh rules**
 
 - ESI rebuilds this data every 5 minutes, so a pull spans several versions and orders can move
   between pages. Duplicates are removed by order ID. An occasional missed order does not matter for
   a type with five or more.
-- If any page fails after retries, or the pull yields less than half the previous number of types,
-  the whole pull is discarded and the last good prices stay.
+- ESI's averages are fetched first. If any request fails after retries, or the pull yields less
+  than half the previous number of types, the whole pull is discarded and the last good prices stay.
 - A successful pull replaces the table in one transaction. A type nobody sells any more loses its
   price instead of keeping an old one.
 - A 420 or 429 stops the pull until the next hour. Contract ingestion has priority.
@@ -199,7 +204,8 @@ instance, so treat them as showing the shape of the cost and not the production 
 
 **Contract results** for sorting go in a separate table, `contract_appraisals`, and **not on
 `contracts`**. Ingestion updates `contracts` inside one transaction that has run for over an hour
-(pitfall DEPLOY-4). An hourly update of the same rows would wait on those locks.
+(pitfall DEPLOY-4). An hourly update of the same rows would wait on those locks. The new table has
+no foreign key to `contracts`, for the same reason.
 
 One Python function decides every appraisal. The detail page calls it directly; the background job
 calls it to fill the table. A second version of these rules in SQL would drift from the first.
@@ -221,7 +227,7 @@ A new `appraisal` object on contract responses:
 | Field | Meaning |
 |---|---|
 | `status` | `complete`, `partial` or `none` |
-| `reasons` | Codes from §4.2 and §4.4, for example `blueprint`, `items_requested`, `auction`, `prices_stale`, `prices_missing` |
+| `reasons` | Codes from §4.2 and §4.4, for example `blueprint`, `items_requested`, `auction`, `expired`, `prices_stale`, `prices_missing` |
 | `basis` | `jita_sell`, so a later basis cannot be mistaken for this one |
 | `item_value` | Null unless `complete` |
 | `priced_subtotal` | Null unless `partial`. A separate name, so a partial sum cannot pass as a value |
@@ -230,7 +236,8 @@ A new `appraisal` object on contract responses:
 | `priced_rows`, `unpriced_rows` | Coverage |
 | `prices_as_of` | When the prices were pulled |
 
-Detail items also get `unit_price` and `unpriced_reason`.
+Detail items also get `unit_price` and `unpriced_reason`, which reads `rig_not_counted` for an
+excluded rig.
 
 **Sort:** `ask_to_value`, joining `NULLABLE_SORTS`, so contracts without a figure come last in both
 directions.
@@ -244,8 +251,8 @@ following the existing `unknown_system_excluded`.
 - **Wording:** "8% under Jita sell" and "12% over Jita sell". No badge, no "deal", "good" or
   "cheap", and no red or green. The words carry the meaning.
 - **Detail page:** under Price in Economics, a "Jita sell value" row and a "Difference" row, then
-  coverage and price age. Each offered item shows its unit price or the reason it has none. Rigs
-  read "not counted".
+  coverage and price age. Each offered item shows its unit price and line total, or the reason it
+  has none, with the most valuable first. Rigs read "not counted".
 - **List:** a "vs Jita sell" column showing `−8%` or `+12%`, with the full wording for screen
   readers. Rows without a figure show the reason in short form, such as "Blueprint" or "Wants
   items", not a dash.
@@ -297,8 +304,8 @@ pages of up to 1,000 types.
 **Type prices.** Orders were fetched for 84 types; 60 had sell orders at Jita. 42 were chosen for
 comparison: 10 hulls, 7 capitals, 8 modules, 6 faction items, 8 thinly traded items, and PLEX,
 Tritanium and Large Skill Injector. 35 of them had both an average and a Jita sell price. The other
-42 were chosen because they held most of the value in the
-sampled contracts, so the 60 are not a random sample of the market.
+42 were chosen because they held most of the value in the sampled contracts, so the 60 are not a
+random sample of the market.
 
 | Jita 5% price ÷ ESI average, 60 types | Outside the band |
 |---|---:|
@@ -377,8 +384,8 @@ group 773, "Rig Armor", category 7.
 **Considered and dropped**
 
 - *Launch on the average price and upgrade later.* It is far cheaper, and it was my starting
-  assumption. The Rokh and the reversed ship contracts ended it: the first number users see would often
-  point the wrong way.
+  assumption. The Rokh and the reversed ship contracts ended it: some of the first figures users see
+  would point the wrong way.
 - *Fetch only the types found in contracts.* One request per type, so it costs more than a full pull
   beyond 426 types. The 270 sampled contracts already held more than that.
 - *Count rigs at half price.* There is no evidence for any particular fraction.
@@ -395,3 +402,15 @@ group 773, "Rig Armor", category 7.
 - If contract ingestion ever stores an incomplete item list, a requested item could go missing and a
   contract could wrongly become comparable. Appraising only contracts marked complete helps, but
   does not catch a list that was cut short and still marked complete.
+
+**What the two review passes changed**
+
+*As a trader looking for a figure that would mislead me:* expired contracts no longer show a
+difference; padding and dangerous locations were added to §5 as risks that remain; differences
+within 2% read "at Jita sell", since the price is no more exact than that; and the claim that
+averages reverse 6 of 28 results now says it is 3 under the recommended rig rule.
+
+*As an engineer checking cost and failure:* the refresh is off by default, because the development
+server would restart it on every save; a failed averages request now discards the pull, since
+without averages every type would read as disputed; the stored results lost their foreign key; and
+the freshness check moved into the query, so a stopped job cannot leave old figures in the sort.
