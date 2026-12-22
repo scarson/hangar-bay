@@ -329,14 +329,65 @@ class ESIClient:
         return await self.get_esi_data_with_etag_caching(path, all_pages=True, ignore_404=True)
 
     async def get_contract_items(self, contract_id: int) -> list[dict[str, Any]]:
-        """Fetches all items for a specific public contract.
+        """Fetches every item of a public contract, or raises.
 
-        all_pages=True is load-bearing: contracts can exceed one 1,000-item page, and
-        the default (False) stops after page 1, truncating silently. Once enrichment
-        stops revisiting completed contracts, a truncated result would be permanent.
+        Never returns a prefix of the advertised pages. Ingestion stamps a contract
+        COMPLETED from this result and stops revisiting it, so a truncated list would
+        be permanent, and could clear a ship flag whose ship sits on a missing page.
+
+        Reads no cache and sends no conditional headers: a completed contract is not
+        asked for again, so a stored page would only add a way to lose one (a 304
+        whose cached body was evicted).
+
+        A 204 on page 1 means the contract expired or was just accepted and yields [].
+        After page 1 it means the contract went away mid-walk, which is a failure.
         """
         path = f"/v1/contracts/public/items/{contract_id}/"
-        return await self.get_esi_data_with_etag_caching(path, all_pages=True)
+        items: list[dict[str, Any]] = []
+        total_pages = None
+        page = 1
+        while True:
+            page_path = f"{path}?page={page}"
+            response = await self._get_with_transient_retry(page_path)
+            if response.status_code == 204 and page == 1:
+                return []
+            page_items, response_pages = self._read_contract_item_page(response)
+            if total_pages is not None and response_pages != total_pages:
+                raise ESIRequestFailedError(200, f"Inconsistent X-Pages for {page_path}")
+            total_pages = response_pages
+            if not page_items and (page != 1 or total_pages != 1):
+                raise ESIRequestFailedError(200, f"Empty item page for {page_path}")
+            items.extend(page_items)
+            if page == total_pages:
+                return items
+            page += 1
+
+    def _read_contract_item_page(
+        self, response: httpx.Response
+    ) -> tuple[list[dict[str, Any]], int]:
+        """One item page's rows and the page total it advertises.
+
+        ESI does not document X-Pages as required, so failing without it is this
+        client's own policy: completeness cannot be established any other way.
+        """
+        path = response.request.url.raw_path.decode("ascii")
+        if response.status_code != 200:
+            raise ESIRequestFailedError(
+                response.status_code, f"Unexpected item response for {path}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ESIRequestFailedError(200, f"Invalid item JSON for {path}") from exc
+        if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
+            raise ESIRequestFailedError(200, f"Invalid item array for {path}")
+        try:
+            total_pages = int(response.headers.get("X-Pages"))
+        except (TypeError, ValueError) as exc:
+            raise ESIRequestFailedError(200, f"Invalid X-Pages for {path}") from exc
+        if total_pages < 1:
+            raise ESIRequestFailedError(200, f"Invalid X-Pages for {path}")
+        return payload, total_pages
 
     async def _wait_out_rate_limit_or_give_up(
         self, path: str, response: httpx.Response, attempt: int, max_retries: int, backoff_factor: float

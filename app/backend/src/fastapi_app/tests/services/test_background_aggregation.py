@@ -11,19 +11,24 @@ not a hand-built fixture, writes the row.
 """
 
 import json
+import logging
+import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import Select, Update, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import fastapi_app.services.background_aggregation as bg_agg
+from fastapi_app.core.esi_client_class import ESIClient
+from fastapi_app.core.exceptions import ESIRequestFailedError
 from fastapi_app.models.contracts import Contract, ContractItem, EsiTaxonomyCache
 from fastapi_app.schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
 from fastapi_app.services.background_aggregation import ContractAggregationService
-from fastapi_app.tests.core.test_esi_client import _etag_client, _etag_response
 from fastapi_app.tests.lock_double import FakeLockRedis as _FakeLockRedis
 
 pytestmark = pytest.mark.asyncio
@@ -618,66 +623,276 @@ async def test_contract_returning_no_items_is_not_marked_completed(
     ), f"expected the zero-item warning; got {[r.getMessage() for r in caplog.records]}"
 
 
-async def test_multipage_item_fetch_persists_every_row_and_completes(db_session: AsyncSession):
-    """Drives _process_contracts through a REAL ESIClient over a mocked transport,
-    so the pagination walk and the enrichment bookkeeping are exercised together —
-    a fixture-satisfied seam between them cannot hide truncation."""
-    items_path = "/v1/contracts/public/items/940001/"
-    pages = {
-        f"{items_path}?page=1": [
-            {"record_id": 990001, "type_id": 587, "quantity": 1, "is_included": True}
-        ],
-        f"{items_path}?page=2": [
-            {"record_id": 990002, "type_id": 587, "quantity": 1, "is_included": True}
-        ],
+class _EsiServer:
+    """ESI at the HTTP boundary: a real `httpx` transport handler over static data.
+
+    Everything above it — retries, pagination, the object cache, name resolution — is
+    the production client's own code. `item_pages` maps a contract id to its pages,
+    each either a list of rows or a callable taking the request, which returns an
+    `httpx.Response` or raises a transport error.
+
+    A request nobody serves raises, but the pipeline isolates most fetch failures by
+    logging them, so a test must also assert the log it expects: see `_loud_records`.
+    """
+
+    TYPES = {
+        34: {"name": "Tritanium", "group_id": 18, "market_group_id": 1857},
+        587: {"name": "Rifter", "group_id": 25, "market_group_id": 64},
     }
+    GROUPS = {
+        18: {"name": "Mineral", "category_id": 4},
+        25: {"name": "Frigate", "category_id": 6},
+    }
+    CATEGORIES = {4: {"name": "Material"}, 6: {"name": "Ship"}}
+    STATIONS = {60003760: {"name": "Jita IV - Moon 4", "system_id": 30000142}}
 
-    def serve_page(path, headers=None):
-        # An unexpected path raises KeyError rather than serving a default: a walk
-        # that runs past page 2 must fail loudly, not quietly repeat a page.
-        body = pages[path]
-        return _etag_response(
-            200,
-            json_data=body,
-            content=json.dumps(body).encode(),
-            headers={"X-Pages": "2"},
-        )
+    def __init__(self, item_pages: dict[int, list] | None = None):
+        self.item_pages = item_pages or {}
+        self.requests: list[httpx.Request] = []
 
-    client = _etag_client(AsyncMock(side_effect=serve_page))
-    # Location-name resolution is a POST sitting above this seam; serve it over the
-    # same transport so the real method runs and logs no resolution failure.
-    client.http_client.post = AsyncMock(
-        return_value=_etag_response(
-            200,
-            json_data=[
-                {"id": 60003760, "name": "Jita IV - Moon 4 - Caldari Navy Assembly Plant"}
-            ],
-        )
-    )
-    client.get_universe_type = AsyncMock(
-        return_value={"name": "Rifter", "group_id": 25, "market_group_id": 64}
-    )
-    client.get_universe_group = AsyncMock(return_value={"name": "Frigate", "category_id": 6})
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if (request.method, path) == ("POST", "/v3/universe/names/"):
+            ids = json.loads(request.content)
+            return httpx.Response(200, json=[{"id": i, "name": f"Name {i}"} for i in ids])
+        if match := re.fullmatch(r"/v1/contracts/public/items/(\d+)/", path):
+            return self._item_page(request, int(match[1]))
+        for pattern, objects in (
+            (r"/v3/universe/types/(\d+)/", self.TYPES),
+            (r"/v1/universe/groups/(\d+)/", self.GROUPS),
+            (r"/v1/universe/categories/(\d+)/", self.CATEGORIES),
+            (r"/v2/universe/stations/(\d+)/", self.STATIONS),
+        ):
+            if match := re.fullmatch(pattern, path):
+                return httpx.Response(200, json=objects[int(match[1])])
+        raise AssertionError(f"unserved ESI request: {request.method} {request.url}")
 
-    service = ContractAggregationService(esi_client=client, settings=MagicMock())
+    def _item_page(self, request: httpx.Request, contract_id: int) -> httpx.Response:
+        pages = self.item_pages[contract_id]
+        page = pages[int(request.url.params["page"]) - 1]
+        if callable(page):
+            return page(request)
+        return httpx.Response(200, json=page, headers={"X-Pages": str(len(pages))})
 
-    await service._process_contracts(db_session, [_ship_contract_dict(940001)])
+    def item_pages_requested(self, contract_id: int) -> list[int]:
+        """The page numbers asked of one contract, in order, repeats included."""
+        path = f"/v1/contracts/public/items/{contract_id}/"
+        return [int(r.url.params["page"]) for r in self.requests if r.url.path == path]
 
-    row = (
-        await db_session.execute(select(Contract).where(Contract.contract_id == 940001))
-    ).scalar_one()
-    assert row.item_processing_status == "COMPLETED"
 
-    # Both pages must have landed: a truncated walk yields {990001} while the status
-    # still reads COMPLETED, which is exactly the failure this seam can hide.
-    record_ids = set(
+class _EsiCache:
+    """The ESI client's Redis: plain get/set over a dict of cached entries."""
+
+    def __init__(self, store: dict | None = None):
+        self.store = dict(store or {})
+
+    async def get(self, key):
+        return self.store.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.store[key] = value
+
+
+@asynccontextmanager
+async def _service_over(server: _EsiServer, cache: _EsiCache | None = None):
+    """An aggregation service whose real ESIClient talks to `server` and `cache`."""
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net", transport=httpx.MockTransport(server)
+    ) as http_client:
+        client = ESIClient(MagicMock(), http_client, cache or _EsiCache())
+        yield ContractAggregationService(esi_client=client, settings=MagicMock())
+
+
+def _loud_records(caplog) -> list[tuple[str, str, str]]:
+    """Every WARNING-or-worse record as (logger, level, complete message)."""
+    return [
+        (record.name, record.levelname, record.getMessage())
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+
+
+def _item_row(record_id: int, type_id: int) -> dict:
+    return {"record_id": record_id, "type_id": type_id, "quantity": 1, "is_included": True}
+
+
+async def _enrichment_state(db_session: AsyncSession, contract_id: int) -> tuple:
+    """(ship flag, status, enrichment version) as stored.
+
+    Selecting columns rather than the entity reads the database itself: an ORM object
+    the session already holds would answer from its identity map.
+    """
+    return tuple(
         (
             await db_session.execute(
-                select(ContractItem.record_id).where(ContractItem.contract_id == 940001)
+                select(
+                    Contract.is_ship_contract,
+                    Contract.item_processing_status,
+                    Contract.enrichment_version,
+                ).where(Contract.contract_id == contract_id)
             )
-        ).scalars()
+        ).one()
     )
-    assert record_ids == {990001, 990002}
+
+
+async def _stored_items(db_session: AsyncSession, contract_id: int) -> list[dict]:
+    """Every column of every stored item row of one contract."""
+    rows = await db_session.execute(
+        select(ContractItem.__table__)
+        .where(ContractItem.contract_id == contract_id)
+        .order_by(ContractItem.record_id)
+    )
+    return [dict(row) for row in rows.mappings()]
+
+
+async def test_multipage_item_fetch_persists_every_row_and_completes(
+    db_session: AsyncSession, caplog
+):
+    """Drives _process_contracts through a REAL ESIClient over a mocked transport,
+    so the pagination walk and the enrichment bookkeeping are exercised together —
+    a fixture-satisfied seam between them cannot hide truncation.
+
+    The only ship is on the LAST page: a walk that stops early loses the ship flag as
+    well as the rows, while still stamping the contract complete."""
+    server = _EsiServer(
+        item_pages={
+            940001: [[_item_row(990001, 34)], [_item_row(990002, 34)], [_item_row(990003, 587)]]
+        }
+    )
+    async with _service_over(server) as service:
+        await service._process_contracts(db_session, [_ship_contract_dict(940001)])
+
+    assert server.item_pages_requested(940001) == [1, 2, 3]
+    items = await _stored_items(db_session, 940001)
+    assert {item["record_id"] for item in items} == {990001, 990002, 990003}
+    assert await _enrichment_state(db_session, 940001) == (
+        True, "COMPLETED", bg_agg.ENRICHMENT_VERSION,
+    )
+    assert _loud_records(caplog) == []
+
+
+def _item_transport_failure(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("item transport unavailable", request=request)
+
+
+@pytest.mark.parametrize(
+    "last_page, error_status, error_text",
+    [
+        pytest.param(
+            lambda request: httpx.Response(304, headers={"X-Pages": "3"}),
+            304, "Unexpected item response for {path}", id="not-modified",
+        ),
+        pytest.param(
+            lambda request: httpx.Response(204),
+            204, "Unexpected item response for {path}", id="no-content",
+        ),
+        pytest.param([], 200, "Empty item page for {path}", id="empty-array"),
+        pytest.param(
+            _item_transport_failure,
+            0, "Network error for {path}: item transport unavailable", id="transport-failure",
+        ),
+    ],
+)
+async def test_incomplete_item_fetch_preserves_enrichment_state(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+    last_page,
+    error_status: int,
+    error_text: str,
+):
+    """An item fetch that dies on its last page changes nothing already stored.
+
+    The pages before the failure hold no ship, so treating them as the whole contract
+    would write their rows, clear a correct ship flag and stamp the contract complete —
+    after which no later run would ever ask again.
+    """
+    seeded, fresh, healthy = 940101, 940102, 940103
+    complete_pages = {
+        seeded: [[_item_row(991001, 34)], [_item_row(991002, 34)], [_item_row(991003, 587)]],
+        fresh: [[_item_row(992001, 34)], [_item_row(992002, 34)], [_item_row(992003, 587)]],
+        healthy: [[_item_row(993001, 587)]],
+    }
+    server = _EsiServer(item_pages=dict(complete_pages))
+
+    # Attributes each backoff wait to the item page whose failure caused it.
+    waits: list[tuple[str, float]] = []
+
+    async def record_wait(seconds):
+        waits.append((str(server.requests[-1].url.raw_path, "ascii"), seconds))
+
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", record_wait)
+
+    async with _service_over(server) as service:
+        await service._process_contracts(db_session, [_ship_contract_dict(seeded)])
+        seeded_version = bg_agg.ENRICHMENT_VERSION
+        seeded_items = await _stored_items(db_session, seeded)
+        assert [item["record_id"] for item in seeded_items] == [991001, 991002, 991003]
+        assert await _enrichment_state(db_session, seeded) == (True, "COMPLETED", seeded_version)
+        assert _loud_records(caplog) == []
+
+        # A version bump re-queues the seeded contract. The readable pages carry record
+        # ids stored nowhere yet, so a prefix that reaches the writer adds visible rows.
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", seeded_version + 1)
+        server.item_pages[seeded] = [[_item_row(991004, 34)], [_item_row(991005, 34)], last_page]
+        server.item_pages[fresh] = [*complete_pages[fresh][:2], last_page]
+        server.requests.clear()
+        batch = [_ship_contract_dict(cid) for cid in (seeded, fresh, healthy)]
+        await service._process_contracts(db_session, batch)
+
+        assert await _stored_items(db_session, seeded) == seeded_items
+        assert await _enrichment_state(db_session, seeded) == (True, "COMPLETED", seeded_version)
+        assert await _stored_items(db_session, fresh) == []
+        assert await _enrichment_state(db_session, fresh) == (False, "PENDING_ITEMS", 0)
+        # The failure belongs to its own contract: the one after it still completes.
+        assert await _enrichment_state(db_session, healthy) == (
+            True, "COMPLETED", seeded_version + 1,
+        )
+
+        attempts = 3 if last_page is _item_transport_failure else 1
+        expected_records = []
+        for cid in (seeded, fresh):
+            path = f"/v1/contracts/public/items/{cid}/?page=3"
+            message = error_text.format(path=path)
+            assert server.item_pages_requested(cid) == [1, 2, *[3] * attempts]
+            assert [seconds for url, seconds in waits if url == path] == (
+                [0.5, 1.0] if attempts == 3 else []
+            )
+            if attempts == 3:
+                expected_records += [
+                    (
+                        "fastapi_app.core.esi_client_class", "WARNING",
+                        f"Network error for {path} on attempt {n}/3: item transport unavailable",
+                    )
+                    for n in (1, 2, 3)
+                ]
+            expected_records.append(
+                (
+                    "fastapi_app.services.background_aggregation", "ERROR",
+                    f"Failed to fetch items for contract {cid}: "
+                    f"ESI request failed with status {error_status}: {message}",
+                )
+            )
+        assert _loud_records(caplog) == expected_records
+        errors = [r.exc_info[1] for r in caplog.records if r.levelno == logging.ERROR]
+        assert [(type(e), e.status_code, e.message) for e in errors] == [
+            (
+                ESIRequestFailedError, error_status,
+                error_text.format(path=f"/v1/contracts/public/items/{cid}/?page=3"),
+            )
+            for cid in (seeded, fresh)
+        ]
+
+        # Nothing was stranded: the next run that reads every page completes both.
+        caplog.clear()
+        server.item_pages.update(complete_pages)
+        await service._process_contracts(db_session, batch)
+
+    for cid, record_ids in ((seeded, [991001, 991002, 991003]), (fresh, [992001, 992002, 992003])):
+        assert [i["record_id"] for i in await _stored_items(db_session, cid)] == record_ids
+        assert await _enrichment_state(db_session, cid) == (True, "COMPLETED", seeded_version + 1)
+    assert _loud_records(caplog) == []
 
 
 async def test_successful_enrichment_stamps_the_current_version(db_session: AsyncSession):

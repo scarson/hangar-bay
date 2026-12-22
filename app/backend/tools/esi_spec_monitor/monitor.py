@@ -138,6 +138,11 @@ def _describe_array(spec: dict, node: dict) -> dict:
     return described
 
 
+def _describe_value(spec: dict, node: dict) -> dict:
+    """The comparable description of one resolved schema node, array or not."""
+    return _describe_array(spec, node) if node.get("type") == "array" else _describe(node)
+
+
 def _flatten_fields(spec: dict, node: dict, prefix: str, out: dict, depth: int) -> None:
     """Walk a response schema into flat `name` / `parent.child` / `[].name` keys."""
     if depth > MAX_FIELD_DEPTH:
@@ -152,8 +157,7 @@ def _flatten_fields(spec: dict, node: dict, prefix: str, out: dict, depth: int) 
     for name, raw in sorted(node.get("properties", {}).items()):
         child = _resolve(spec, raw)
         key = f"{prefix}{name}"
-        summary = _describe_array(spec, child) if child.get("type") == "array" else _describe(child)
-        out[key] = {**summary, "required": name in required}
+        out[key] = {**_describe_value(spec, child), "required": name in required}
         if child.get("type") in ("object", "array"):
             separator = "" if child.get("type") == "array" else "."
             _flatten_fields(spec, child, f"{key}{separator}", out, depth + 1)
@@ -172,6 +176,33 @@ def _response_fields(spec: dict, operation: dict) -> dict:
         return {}
     out: dict[str, dict] = {}
     _flatten_fields(spec, schema, "", out, 0)
+    return out
+
+
+def _header_subject(name: str) -> str:
+    """The snapshot key and report subject of one header of the 200 response.
+
+    Qualified so that a body field sharing the header's name cannot stand in for it,
+    and lower-cased because HTTP header names are case-insensitive.
+    """
+    return f"response-header:200:{name.lower()}"
+
+
+def _response_headers(spec: dict, operation: dict, declared: set[str]) -> dict:
+    """Project the 200 response's headers whose subjects are in `declared`.
+
+    `required` is the spec's own word. What the client does when a header is missing
+    is its policy, and inferring one from the other would hide a change in either.
+    """
+    response = _resolve(spec, operation.get("responses", {}).get("200", {}))
+    out: dict[str, dict] = {}
+    for name, raw in response.get("headers", {}).items():
+        subject = _header_subject(name)
+        if subject not in declared:
+            continue
+        header = _resolve(spec, raw)
+        described = _describe_value(spec, _resolve(spec, header.get("schema", {})))
+        out[subject] = {**described, "required": bool(header.get("required", False))}
     return out
 
 
@@ -251,8 +282,13 @@ def _project_endpoint(spec: dict, endpoint: Endpoint) -> dict:
     fields = _response_fields(spec, operation)
     available = _normalize(fields)
     known_absent = {a.name: a for a in endpoint.known_absent_fields}
+    header_consumers = {
+        _header_subject(name): consumer
+        for name, consumer in endpoint.consumed_response_headers.items()
+    }
+    headers = _response_headers(spec, operation, set(header_consumers)) if header_consumers else {}
 
-    return {
+    projection = {
         "present": True,
         "call_path": endpoint.call_path,
         "caller": endpoint.caller,
@@ -264,18 +300,22 @@ def _project_endpoint(spec: dict, endpoint: Endpoint) -> dict:
         "request_body": _request_body(spec, operation),
         "response_statuses": sorted(operation.get("responses", {})),
         "response_fields": fields,
-        "consumers": dict(sorted(endpoint.consumed_fields.items())),
+        "consumers": dict(sorted({**endpoint.consumed_fields, **header_consumers}.items())),
         "known_absent_fields": {
             name: {"consumer": a.consumer, "consequence": a.consequence}
             for name, a in sorted(known_absent.items())
         },
         "consumed_fields_absent_from_spec": sorted(
-            name for name in endpoint.consumed_fields if name not in available
+            [name for name in endpoint.consumed_fields if name not in available]
+            + [subject for subject in header_consumers if subject not in headers]
         ),
         "known_absent_fields_now_present": sorted(
             name for name in known_absent if name in available
         ),
     }
+    if header_consumers:
+        projection["response_headers"] = headers
+    return projection
 
 
 def project(spec: dict, manifest: Sequence[Endpoint] = MANIFEST) -> dict:
@@ -381,11 +421,11 @@ def _diff_keyed(
     added_severity: str = INFORMATIONAL,
     removed_severity: str | None = BREAKING,
 ) -> None:
-    """Diff a name -> descriptor mapping (response fields, or parameters).
+    """Diff a name -> descriptor mapping (response fields, response headers, or parameters).
 
     `removed_severity=None` means "breaking only if we consume this name" — right
-    for response fields, where ESI dropping something we never read is news rather
-    than a break. Parameters pass a fixed BREAKING instead: they are not in the
+    for response fields and headers, where ESI dropping something we never read is
+    news rather than a break. Parameters pass a fixed BREAKING instead: they are not in the
     consumer map at all, and losing one (If-None-Match, say) breaks the client
     regardless of which response fields it happens to read.
     """
@@ -545,6 +585,8 @@ def _diff_endpoint(view: str, key: str, old: dict, new: dict) -> list[Finding]:
 
     _diff_scalars(ctx)
     _diff_keyed(ctx, "response_fields", ("FIELD_ADDED", "FIELD_REMOVED"), _diff_field_shape,
+                removed_severity=None)
+    _diff_keyed(ctx, "response_headers", ("FIELD_ADDED", "FIELD_REMOVED"), _diff_field_shape,
                 removed_severity=None)
     _diff_keyed(ctx, "parameters", ("PARAMETER_ADDED", "PARAMETER_REMOVED"),
                 _diff_parameter_shape)
