@@ -98,7 +98,7 @@ Implementers proceed with the default. Decision 1 blocks only the deletion it na
 
 ## Rules for every slice
 
-- Read [implementation pitfalls](../../pitfalls/implementation-pitfalls.md) ESI-1 to ESI-5, SQLA-5 and DEPLOY-2 to DEPLOY-4 (ESI-5 arrives with the sibling spec-drift branch), and [testing pitfalls](../../pitfalls/testing-pitfalls.md) TEST-2, 4, 11, 12, 21 and 26.
+- Read [implementation pitfalls](../../pitfalls/implementation-pitfalls.md) ESI-1 to ESI-5, SQLA-5, DEPLOY-2 to DEPLOY-4 and DEPLOY-7, and [testing pitfalls](../../pitfalls/testing-pitfalls.md) TEST-2, 4, 11, 12, 21 and 26.
 - Failing test first. Break the behaviour each test names and confirm it goes red (TEST-12). Never sleep for real: patch `fastapi_app.core.esi_client_class.asyncio.sleep` or inject a clock.
 - `flake8` caps complexity at 10 and `_get_with_transient_retry` is already at 10. Put new logic in helpers.
 - `int(MagicMock())` is `1`, and a bare `MagicMock` answers every `headers.get(...)`. Header parsers must accept only `str`. Services built by `_make_service()` have `MagicMock` settings, so set real integers there before using `min()`.
