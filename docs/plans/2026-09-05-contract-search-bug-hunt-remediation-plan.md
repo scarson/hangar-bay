@@ -108,8 +108,8 @@ notes and commit messages.
 | --- | --- | --- | --- |
 | 1 — Restore trustworthy fixtures | 🚧 IN PROGRESS | `5e5c764` (on branch) | O1 |
 | 2 — Keep results attached to their requests | 🚧 IN PROGRESS | `5369350` (on branch) | B1, B3 |
-| 3 — Validate saved-search boundaries | 🚧 IN PROGRESS | — | B2, B6; approved stored-text policy |
-| 4 — Explain saved-row operations and criteria | ⬜ NOT STARTED | — | B4, B5 |
+| 3 — Validate saved-search boundaries | 🚧 IN PROGRESS | `fc34d4c`, `3ef2d19` (on branch) | B2, B6; approved stored-text policy |
+| 4 — Explain saved-row operations and criteria | 🚧 IN PROGRESS | — | B4, B5 |
 | 5 — Order displayed headlines | ⬜ NOT STARTED | — | Approved Name-sort semantics |
 | 6 — Verify and integrate | ⬜ NOT STARTED | — | All findings |
 
@@ -224,7 +224,9 @@ navigate({
 
 ## Phase 3 — Validate saved-search boundaries
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:28:31Z on `claude/contract-search-remediation`
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:28:31Z on `claude/contract-search-remediation`. Tasks complete in `fc34d4c`, `3ef2d19`; becomes SHIPPED when reachable on `origin/dev`.
+
+**Evidence:** Task 3.1 red: creation returned 201 for 101 ASCII, 101 astral and 101-with-padding text, and the OpenAPI creation reference still pointed at the stored model (7 failures). Green: 113 tests over the three API files, and the generated diff contains only the creation/read split. The stored-row test (GET, rename and delete of a 101-character row) passed before and after, since it guards the approved compatibility decision. Task 3.2 red: 33 failures on missing guidance, missing guards and UTF-16 counting. The pure helper table could only fail as an absent export. Green: 439 tests over the contracts and saved-search features, lint and build. Six mutations (query-function guard, `enabled` gate, effective-text check, stale-data suppression, submit guard, UTF-16 length) are each caught. The `enabled` mutation survived at first, so the hook test now also asserts that invalid text never becomes a failed request.
 
 ### Task 3.1 — Bound creation while preserving stored reads
 
@@ -232,10 +234,10 @@ navigate({
 
 **Modify:** `app/backend/src/fastapi_app/schemas/account.py`, `tests/api/test_account_schemas.py`, `tests/api/test_saved_searches.py`, `tests/api/test_contracts.py` (tests are under `app/backend/src/fastapi_app/`). **Regenerate:** `app/frontend/web/openapi.json`, `app/frontend/web/src/lib/api/schema.d.ts`.
 
-- [ ] Invoke TDD. Read FASTAPI-3, TEST-1/10/18/23/27 and boundary/error-output guidance. Add schema and HTTP tests for 100 accepted/101 rejected search code points, two/three astral-character minimum, 100/101 astral-character maximum, absent text, extra-key rejection and existing `1e15` price limits. Pin raw backend validation without server trimming. Add browse Unicode HTTP checks alongside existing ASCII tests.
-- [ ] Through real POST, assert the nested `search_parameters.search` 422 location for rejected input. Assert that rejected input causes no saved-row write. Directly seed one 101-character saved ORM row and an ordinary sibling to represent already-stored data. GET returns both. Rename returns unchanged long parameters. Delete succeeds. Do not use the narrowed create model to arrange that preservation fixture.
-- [ ] Test `app.openapi()` creation and response schema references. Assert that the request nested string has `maxLength: 100`. Assert that the response nested string has no maximum. Assert that both forbid extras. Inspect the string member of `anyOf`.
-- [ ] Run `python -m pdm run pytest src/fastapi_app/tests/api/test_account_schemas.py src/fastapi_app/tests/api/test_saved_searches.py src/fastapi_app/tests/api/test_contracts.py -q`. Record actual validation/HTTP failures. Then implement only:
+- [x] Invoke TDD. Read FASTAPI-3, TEST-1/10/18/23/27 and boundary/error-output guidance. Add schema and HTTP tests for 100 accepted/101 rejected search code points, two/three astral-character minimum, 100/101 astral-character maximum, absent text, extra-key rejection and existing `1e15` price limits. Pin raw backend validation without server trimming. Add browse Unicode HTTP checks alongside existing ASCII tests.
+- [x] Through real POST, assert the nested `search_parameters.search` 422 location for rejected input. Assert that rejected input causes no saved-row write. Directly seed one 101-character saved ORM row and an ordinary sibling to represent already-stored data. GET returns both. Rename returns unchanged long parameters. Delete succeeds. Do not use the narrowed create model to arrange that preservation fixture.
+- [x] Test `app.openapi()` creation and response schema references. Assert that the request nested string has `maxLength: 100`. Assert that the response nested string has no maximum. Assert that both forbid extras. Inspect the string member of `anyOf`.
+- [x] Run `python -m pdm run pytest src/fastapi_app/tests/api/test_account_schemas.py src/fastapi_app/tests/api/test_saved_searches.py src/fastapi_app/tests/api/test_contracts.py -q`. Record actual validation/HTTP failures. Then implement only:
 
 ```python
 class SavedSearchCreateParameters(SavedSearchParameters):
@@ -246,8 +248,8 @@ class SavedSearchCreateParameters(SavedSearchParameters):
 search_parameters: SavedSearchCreateParameters
 ```
 
-- [ ] Keep GET/POST/PUT response models on `SavedSearchParameters`. No database migration or service rewrite is needed. Rerun the targeted backend tests. Regenerate using `python -m pdm run export-openapi` from backend, then `npm.cmd run generate:api` from frontend. Inspect the generated diff for creation/read separation. Never patch generated files manually.
-- [ ] Review tests against pitfalls. Commit `fix(api): bound saved creation and preserve stored search reads`.
+- [x] Keep GET/POST/PUT response models on `SavedSearchParameters`. No database migration or service rewrite is needed. Rerun the targeted backend tests. Regenerate using `python -m pdm run export-openapi` from backend, then `npm.cmd run generate:api` from frontend. Inspect the generated diff for creation/read separation. Never patch generated files manually.
+- [x] Review tests against pitfalls. Commit `fix(api): bound saved creation and preserve stored search reads`.
 
 ### Task 3.2 — Explain invalid text and save restrictions before dispatch
 
@@ -255,11 +257,11 @@ search_parameters: SavedSearchCreateParameters
 
 **Modify:** frontend `src/features/contracts/filters.ts`, `filters.test.ts`, `hooks/useContracts.ts`, `hooks/hooks.test.tsx`, `components/FilterRail.tsx`, `components/filter-controls.test.tsx`, `components/ContractsPage.tsx`, `components/pages.test.tsx`; `src/features/saved-searches/components/SaveSearchControl.tsx`, its `.test.tsx`, `components/SavedSearchesPage.test.tsx`, `hooks/useSavedSearches.ts`, its `.test.tsx`. **Read:** API `extractDetail`/`raiseApiError` and Input prop forwarding. Do not change the global API error contract.
 
-- [ ] Invoke TDD. Read WEB-1, FASTAPI-3, TEST-1/2/5/25/30 and Unicode/boundary/error-path guidance. Add pure tests for raw URL preservation, trimming, absent/blank/two/three code points, 100/101 ASCII and astral code points, combining characters and padded 100-character text. Count code points, not UTF-16 units/graphemes. Preserve existing ECMAScript trim. Do not normalize Unicode. Do not impose an HTML `maxLength`.
-- [ ] Add real router tests: cold overlong URL; warm valid rows -> overlong paste -> correction; correction while the debounced effective text is still invalid; non-text changes and manual hook refetch while invalid; Apply of a stored overlong row with other criteria preserved. Explicitly finish debounce/readiness work before asserting absence of a list request. On invalid state, assert no list request. Assert no stale rows/counts/pagination/status. Assert no generic Retry. Assert no permanent skeleton. Assert a visible correction message even when mobile filters are collapsed. Correction restores normal rows and payload.
-- [ ] Add save tests for each price bound at `1e15` and `1000000000000001`, invalid text, disabled Save plus direct form submission, retained name and recovery. Browsing above the saved ceiling remains allowed. Add hook/form tests for count-limit 400 with detail, duplicate 409, 422 validation arrays for both a 101-character saved-search name and unsupported criteria, malformed error body, 500, network failure, 401 auth invalidation and success-only saved-list invalidation. Unknown 422 guidance must cover the name and criteria. It must not falsely diagnose a price limit. Retain the name so it can be corrected.
-- [ ] Run `npm.cmd test -- src/features/contracts/filters.test.ts src/features/contracts/hooks/hooks.test.tsx src/features/contracts/components/filter-controls.test.tsx src/features/contracts/components/pages.test.tsx src/features/saved-searches --reporter=dot`. Capture the relevant failing assertions before implementing.
-- [ ] Export this helper from `filters.ts` beside the bounds. Both serializers consume its `text`. Overlong text remains identifiable. It is never silently omitted. Keep the serializer safe during render:
+- [x] Invoke TDD. Read WEB-1, FASTAPI-3, TEST-1/2/5/25/30 and Unicode/boundary/error-path guidance. Add pure tests for raw URL preservation, trimming, absent/blank/two/three code points, 100/101 ASCII and astral code points, combining characters and padded 100-character text. Count code points, not UTF-16 units/graphemes. Preserve existing ECMAScript trim. Do not normalize Unicode. Do not impose an HTML `maxLength`.
+- [x] Add real router tests: cold overlong URL; warm valid rows -> overlong paste -> correction; correction while the debounced effective text is still invalid; non-text changes and manual hook refetch while invalid; Apply of a stored overlong row with other criteria preserved. Explicitly finish debounce/readiness work before asserting absence of a list request. On invalid state, assert no list request. Assert no stale rows/counts/pagination/status. Assert no generic Retry. Assert no permanent skeleton. Assert a visible correction message even when mobile filters are collapsed. Correction restores normal rows and payload.
+- [x] Add save tests for each price bound at `1e15` and `1000000000000001`, invalid text, disabled Save plus direct form submission, retained name and recovery. Browsing above the saved ceiling remains allowed. Add hook/form tests for count-limit 400 with detail, duplicate 409, 422 validation arrays for both a 101-character saved-search name and unsupported criteria, malformed error body, 500, network failure, 401 auth invalidation and success-only saved-list invalidation. Unknown 422 guidance must cover the name and criteria. It must not falsely diagnose a price limit. Retain the name so it can be corrected.
+- [x] Run `npm.cmd test -- src/features/contracts/filters.test.ts src/features/contracts/hooks/hooks.test.tsx src/features/contracts/components/filter-controls.test.tsx src/features/contracts/components/pages.test.tsx src/features/saved-searches --reporter=dot`. Capture the relevant failing assertions before implementing.
+- [x] Export this helper from `filters.ts` beside the bounds. Both serializers consume its `text`. Overlong text remains identifiable. It is never silently omitted. Keep the serializer safe during render:
 
 ```ts
 export const MAX_SEARCH_LENGTH = 100
@@ -275,15 +277,15 @@ export function searchText(value: string | undefined): {
 }
 ```
 
-- [ ] In `useContracts`, validate live and effective text. Require both to be valid in `enabled`. Repeat the validation guard immediately before `api.GET` in `queryFn` because manual `refetch` bypasses `enabled`. Return the query fields. Also return `searchError` from live validation and `isSearchBlocked` from either validation. Preserve Task 2.1's captured metadata and query key. Throw a normal validation Error before transport if manually invoked while invalid. UI validation has priority over the query error.
-- [ ] `ContractsPage` renders `searchError` first. Next, it renders a loading state when `isSearchBlocked` remains true after correction. Ordinary query pending/error/data branches follow. Throughout `isSearchBlocked`, hide stale response-derived rows, counts, segments, stamps, warnings and live-region text. Disable page correction throughout `isSearchBlocked`. Associate the input using `aria-invalid`/`aria-describedby`. Provide a results-area message outside the collapsed FilterRail. Provide a way to reveal the field. Keep raw text and other criteria in the URL. Existing Saved Searches Apply navigation requires no persistence rewrite.
-- [ ] `SaveSearchControl` uses `SavedSearchCreate['search_parameters']` for the outgoing serializer type. It uses `searchText` for text. Compute local save error from invalid text or either non-finite/negative/above-`1e15` price. Render which bound needs correction. Disable submit. Repeat the guard in `submit` before serialization/mutation. Preserve the entered name while criteria are corrected. Reset stale server feedback on a fresh attempt or cancellation.
-- [ ] In the create hook, destructure parsed `error`. Pass `extractDetail(error)` into existing `raiseApiError`. Keep shared `extractDetail` intentionally string-only. In the form, map server 400 count detail to “Remove a saved search before saving another”. Preserve 409 conflict wording. Map 422 to “The search name or criteria are invalid. Use a name of 100 characters or fewer, review the criteria, and save again”. Other failures keep retry guidance. Do not dump validation arrays. Do not dump user input. Local validation supplies specific text/min/max-price guidance. The fallback also covers server rejection of an overlong saved-search name.
-- [ ] Rerun targeted tests. Run `npm.cmd run lint` and `npm.cmd run build`. Inspect generated code for only intended output. Use deterministic timer/response fences rather than weaker assertions. Review pitfalls. Commit `fix(web): validate search boundaries and explain save restrictions`.
+- [x] In `useContracts`, validate live and effective text. Require both to be valid in `enabled`. Repeat the validation guard immediately before `api.GET` in `queryFn` because manual `refetch` bypasses `enabled`. Return the query fields. Also return `searchError` from live validation and `isSearchBlocked` from either validation. Preserve Task 2.1's captured metadata and query key. Throw a normal validation Error before transport if manually invoked while invalid. UI validation has priority over the query error.
+- [x] `ContractsPage` renders `searchError` first. Next, it renders a loading state when `isSearchBlocked` remains true after correction. Ordinary query pending/error/data branches follow. Throughout `isSearchBlocked`, hide stale response-derived rows, counts, segments, stamps, warnings and live-region text. Disable page correction throughout `isSearchBlocked`. Associate the input using `aria-invalid`/`aria-describedby`. Provide a results-area message outside the collapsed FilterRail. Provide a way to reveal the field. Keep raw text and other criteria in the URL. Existing Saved Searches Apply navigation requires no persistence rewrite.
+- [x] `SaveSearchControl` uses `SavedSearchCreate['search_parameters']` for the outgoing serializer type. It uses `searchText` for text. Compute local save error from invalid text or either non-finite/negative/above-`1e15` price. Render which bound needs correction. Disable submit. Repeat the guard in `submit` before serialization/mutation. Preserve the entered name while criteria are corrected. Reset stale server feedback on a fresh attempt or cancellation.
+- [x] In the create hook, destructure parsed `error`. Pass `extractDetail(error)` into existing `raiseApiError`. Keep shared `extractDetail` intentionally string-only. In the form, map server 400 count detail to “Remove a saved search before saving another”. Preserve 409 conflict wording. Map 422 to “The search name or criteria are invalid. Use a name of 100 characters or fewer, review the criteria, and save again”. Other failures keep retry guidance. Do not dump validation arrays. Do not dump user input. Local validation supplies specific text/min/max-price guidance. The fallback also covers server rejection of an overlong saved-search name.
+- [x] Rerun targeted tests. Run `npm.cmd run lint` and `npm.cmd run build`. Inspect generated code for only intended output. Use deterministic timer/response fences rather than weaker assertions. Review pitfalls. Commit `fix(web): validate search boundaries and explain save restrictions`.
 
 ## Phase 4 — Explain saved-row operations and criteria
 
-**Execution Status:** ⬜ NOT STARTED
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:39:07Z on `claude/contract-search-remediation`
 
 ### Task 4.1 — Render row failures and active summary restrictions
 
