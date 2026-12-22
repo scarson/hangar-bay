@@ -104,6 +104,7 @@
     *   `user_id`: INTEGER (Foreign Key to `users.id`)
     *   `character_id`: BIGINT
     *   `character_name`: VARCHAR
+    *   `owner_hash`: VARCHAR (the character's owner at sign-in; a session ends once it no longer matches `users.owner_hash`)
     *   `expires_at`: TIMESTAMP (Managed by session middleware)
 
 ## 6. API Endpoints Involved (Optional)

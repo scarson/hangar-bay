@@ -56,14 +56,14 @@ def pytest_collection_modifyitems(items):
 @pytest_asyncio.fixture(scope="function")
 async def db_session() -> AsyncGenerator[AsyncSession, None]:
     """
-    Provides a clean, transactional database session for each test function.
+    Provides a clean database session for each test function.
 
     This fixture implements the recommended pattern for testing with SQLAlchemy 2.0
     and pytest-asyncio in strict mode. It ensures complete test isolation by:
     1.  Creating a new engine and tables for each test function, bound to the
         test's specific event loop.
-    2.  Wrapping the entire test in a single transaction that is rolled back
-        at the end.
+    2.  Dropping those tables afterwards. The session is not wrapped in a
+        transaction, so code under test may commit and keep using it.
     """
     # Create a new engine for each test function, ensuring it's bound to the
     # correct event loop.
@@ -78,10 +78,9 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-    # Use the "begin once" pattern for the session. A single transaction is
-    # started and rolled back for the entire test.
+    # Closing the session rolls back whatever the test left uncommitted.
     session_maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with session_maker.begin() as session:
+    async with session_maker() as session:
         yield session
 
     # Drop all tables after the test is done.

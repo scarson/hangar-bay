@@ -10,6 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app.core import session as sess
 from fastapi_app.core.config import settings
@@ -430,6 +432,32 @@ async def test_seller_session_ends_when_the_buyer_signs_in(auth_client, configur
     buyer = await sign_in("s2", "OWN2")
     assert await saved_searches_status(seller) == 401
     assert await saved_searches_status(buyer) == 200
+
+
+@pytest.mark.asyncio
+async def test_login_is_committed_before_its_session_exists(auth_client, configured_sso, httpx_mock, rsa_keypair, monkeypatch, db_session):
+    """Account requests read users on their own connection. A session that exists before the
+    login commits meets the previous owner's row there, and the ownership check destroys it."""
+    from fastapi_app.api import auth as auth_api
+    from fastapi_app.models import User
+    priv, pub = rsa_keypair
+    _inject_jwks(monkeypatch, pub)
+    owners_seen = []
+
+    async def create_session_observing_the_stored_owner(*args, **kwargs):
+        async with AsyncSession(db_session.bind) as other_connection:
+            owners_seen.append(await other_connection.scalar(
+                select(User.owner_hash).where(User.character_id == 91000001)))
+        return await sess.create_session(*args, **kwargs)
+
+    monkeypatch.setattr(auth_api, "create_session", create_session_observing_the_stored_owner)
+    for state, owner in (("s1", "OWN1"), ("s2", "OWN2")):
+        httpx_mock.add_response(url=TOKEN_URL, json={"access_token": _sign_access_token(priv, owner=owner), "expires_in": 1200, "token_type": "Bearer"})
+        await _seed_state(auth_client, state=state)
+        auth_client.cookies.set("hb_sso_state", state)
+        await auth_client.get("/auth/sso/callback", params={"state": state, "code": "C"}, follow_redirects=False)
+
+    assert owners_seen == ["OWN1", "OWN2"]
 
 
 @pytest.mark.asyncio

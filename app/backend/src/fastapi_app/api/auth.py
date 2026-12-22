@@ -173,6 +173,10 @@ async def _finalize_login(db: AsyncSession, redis: Redis, identity, tokens: dict
     that race — it degrades to sso=error and the user simply retries."""
     try:
         user = await auth_service.upsert_user(db, identity, tokens)
+        # Commit before the session exists: get_db commits only after the redirect is sent,
+        # and an account request that beats that commit would read the previous owner's hash
+        # (or no row) and destroy the session it was just given.
+        await db.commit()
         return await create_session(
             redis, user_id=user.id, character_id=identity.character_id,
             character_name=identity.character_name, owner_hash=identity.owner_hash,
