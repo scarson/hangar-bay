@@ -4799,3 +4799,62 @@ async def test_a_run_whose_only_region_is_never_read_whole_is_a_failure(
 
     record = json.loads(store[INGEST_KEY])
     assert (record["outcome"], record["last_success_at"]) == ("failure", prior)
+
+
+async def test_a_contract_listed_in_two_regions_is_stored_under_the_first(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """One upsert statement cannot write a row twice, so passing both copies on would
+    abort the run for every region. Both regions were read whole and both count as ok."""
+    regions = [10000043, 10000002]
+    server = _EsiServer(
+        regions={
+            10000043: [_courier_contract_dict(950001), _courier_contract_dict(950002)],
+            10000002: [_courier_contract_dict(950002), _courier_contract_dict(950003)],
+        }
+    )
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service(regions).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+
+    stored = await db_session.execute(
+        select(Contract.contract_id, Contract.start_location_region_id)
+    )
+    assert dict(stored.tuples().all()) == {
+        950001: 10000043, 950002: 10000043, 950003: 10000002,
+    }
+    assert await _visible_contracts(db_session) == {950001, 950002, 950003}
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["regions_ok"], record["regions_failed"]) == ("success", 2, 0)
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Region 10000002 lists 1 contracts already read from another region; each is kept "
+        "under the region read first."
+    ]
+
+
+async def test_a_region_configured_twice_is_read_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    server = _EsiServer(
+        regions={
+            10000002: [_courier_contract_dict(950001)],
+            10000043: [_courier_contract_dict(950002)],
+        }
+    )
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002, 10000043, 10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+
+    assert server.regions_requested() == [10000002, 10000043]
+    assert await _visible_contracts(db_session) == {950001, 950002}
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["regions_ok"]) == ("success", 2)
+    assert _loud_records(caplog) == []

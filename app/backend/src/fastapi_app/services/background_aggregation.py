@@ -524,15 +524,32 @@ class ContractAggregationService:
         was read, which may be an empty one. Anything less is a fetch error, which
         isolates that one region without aborting the others: it contributes no
         contracts, so none of its stored ones is restamped and all of them stay listed.
+
+        A region configured twice is read once. A contract that two regions list is kept
+        under the one read first, because one upsert cannot write the same row twice.
         """
         all_contracts_data: List[dict] = []
+        read_contract_ids: set[int] = set()
         regions_ok = 0
         regions_failed = 0
 
-        for region_id in region_ids:
+        for region_id in dict.fromkeys(region_ids):
             try:
                 contracts_page = await self.esi_client.get_public_contracts(region_id)
                 logger.info(f"Fetched {len(contracts_page)} contracts for region {region_id}.")
+                listed = len(contracts_page)
+                contracts_page = [
+                    contract
+                    for contract in contracts_page
+                    if contract["contract_id"] not in read_contract_ids
+                ]
+                if len(contracts_page) != listed:
+                    logger.warning(
+                        "Region %s lists %s contracts already read from another region; "
+                        "each is kept under the region read first.",
+                        region_id, listed - len(contracts_page),
+                    )
+                read_contract_ids.update(c["contract_id"] for c in contracts_page)
                 # ESI contract payloads carry no region; stamp the
                 # fetch region so it survives into the DB (the
                 # region_ids filter reads start_location_region_id).
