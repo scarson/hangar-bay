@@ -193,6 +193,15 @@ export async function stubPortraits(page: Page): Promise<void> {
   )
 }
 
+/** A promise plus its resolver, so a route handler can block until released. */
+export function gate() {
+  let release!: () => void
+  const opened = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { opened, release }
+}
+
 export interface AccountCall {
   url: URL
   method: string
