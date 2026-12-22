@@ -7,13 +7,13 @@ The Name sort orders by the headline each row displays, computed by `_primary_la
 
 ## Result
 
-- **Name sort with no item filter is faster.** The count query no longer joins the items table, which was most of the request. Median service time fell to between 0.28 and 0.85 of the previous time at 10,000 and 60,000 contracts.
-- **Name sort under a filter that matches much of the corpus is slower in the page query.** A type filter matching 5,333 of 10,000 contracts added 35 to 143 ms to the page query in all eight comparisons. Service medians were 1.00 to 1.51 times the previous time. Under a broad text search the page query gained 44 to 87 ms in three of four comparisons and lost 35 ms in the fourth.
-- **A selective type filter costs little.** With 178 matching contracts the page query gained 1.4 to 5.5 ms.
+- **Name sort with no item filter is faster.** The count query no longer joins the items table, which was most of the request. Median service time fell to between 0.28 and 0.85 of the previous time at 10,000 and 60,000 contracts. An independent run at 60,000 contracts agrees: unrestricted medians of 427–521 ms against 822–1,095.
+- **Name sort under a filter that matches much of the corpus is slower in the page query.** A type filter matching 5,333 of 10,000 contracts added 35 to 143 ms to the page query in all eight comparisons. Service medians were 1.00 to 1.51 times the previous time. Under a broad text search the page query gained 44 to 87 ms in three of four comparisons and lost 35 ms in the fourth. At 60,000 contracts, with 32,000 matching, the whole request is slower: 2.1 to 2.6 seconds against 1.7 to 2.2 for the search, and 0.9 to 1.1 against 0.6 to 0.8 for the type filter.
+- **A selective type filter costs little.** With 178 matching contracts the page query gained 1.4 to 5.5 ms. With 1,076 matching out of 60,000, service medians stayed within 48 to 59 ms on both sides.
 - **The plan has the intended shape.** In every Name-sort case the headline lookup ran exactly once per matching contract, through `ix_contract_items_contract_id`. It never scanned the items table per contract and never multiplied with the joined item rows.
 - No statement reached the 30-second timeout. No index, migration or schema change was made.
 
-The cost to watch is linear growth in lookups. Each reads about three to eight buffers, so an unfiltered Name sort touches about 30,000 buffers at 10,000 contracts where the previous plan touched 1,821. The corpora here fit in memory. On a server whose items table does not fit in memory, those lookups become scattered reads.
+The cost to watch is linear growth in lookups. Each reads about three to eight buffers, so an unfiltered Name sort touches about 30,000 buffers at 10,000 contracts where the previous plan touched 1,821, and 237,937 at 60,000 where it touched 10,851. Every measurement here ran with a warm cache. On a server whose items table does not fit in memory, those lookups become scattered reads, and what that costs on the production server is unknown.
 
 ## Method
 
@@ -83,6 +83,21 @@ The broad type case again, in a separate run:
 
 The later pages spilled 1,059 temporary blocks while sorting; the previous plan did not spill.
 
+## 60,000 contracts, every filter: independent run
+
+The reviewer of this work measured the Name sort again on a corpus of 60,000 contracts and 656,000 items. Each range is a range of medians. The cache was warm and the machine shared. Per-sample data was not recorded here, so these are the reviewer's figures as reported.
+
+| Filter | Matching | Service ms before | Service ms after |
+|---|---|---|---|
+| unrestricted | 60,000 | 822–1,095 | 427–521 |
+| ships-only | not reported | 721–857 | 244–305 |
+| region | not reported | 227–285 | 105–137 |
+| narrow type | 1,076 | 48–59 | 54–56 |
+| broad search | 32,000 | 1,739–2,184 | 2,124–2,592 |
+| broad type | 32,000 | 647–836 | 857–1,093 |
+
+The unrestricted page query read 10,851 buffers before and 237,937 after.
+
 ## 1,000 contracts
 
 | Filter, order, page | Matching | Service ms before | Service ms after | Page query ms before / after | Count query ms before / after | Page buffers before / after | Headline lookups | Joined rows after |
@@ -118,5 +133,5 @@ From `app/backend`, copy the diagnostic to `src/fastapi_app/tests/services/test_
 
 - The corpus is synthetic. It says how cost scales, not what production's latency will be.
 - No production or representative snapshot was measured. The production server runs PostgreSQL 18 on a small plan, and neither was reproduced.
-- Cold-cache behavior was not measured.
-- Unrestricted, region, search and type filters were not measured above 10,000 contracts.
+- Cold-cache behavior was not measured at any size. The rise in buffers makes it the main open question for the production server.
+- Above 10,000 contracts, this note's own samples cover the ships-only filter alone. The other filters at 60,000 rest on the reviewer's ranges, without plans or per-sample timings here.
