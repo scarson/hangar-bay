@@ -28,10 +28,12 @@ request_id_contextvar: ContextVar[str] = ContextVar("request_id", default="")
 
 
 # A Discord webhook token is a credential. It appears in the request path, and in the
-# "{id}/{token}" form that is encrypted for storage.
+# "{id}/{token}" form that is encrypted for storage. Either can also arrive percent-encoded,
+# any number of times: a URL pasted into a search box is logged as part of a query string.
+_SLASH = r"(?:/|%(?:25)*2[Ff])"
 _WEBHOOK_TOKEN_PATTERNS = (
-    re.compile(r"(/webhooks/\d+/)[\w%.~-]+"),
-    re.compile(r"(?<!\d)(\d{17,20}/)[A-Za-z0-9_-]{32,}"),
+    re.compile(rf"(webhooks{_SLASH}\d+{_SLASH})[\w%.~-]+"),
+    re.compile(rf"(?<!\d)(\d{{17,20}}{_SLASH})[A-Za-z0-9_%-]{{32,}}"),
 )
 
 # uvicorn attaches its own handlers to these and stops propagation, so records logged

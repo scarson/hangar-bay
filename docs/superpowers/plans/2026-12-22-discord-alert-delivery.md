@@ -82,6 +82,7 @@ def parse_stored_credential(raw: str) -> WebhookCredential: ...    # same id and
 - A logged exception whose message holds a webhook URL is redacted in the traceback, on stdout and in the `LOG_FILE` sink.
 - **(M)** The same exception logged through `uvicorn.error`, with uvicorn's `LOGGING_CONFIG` applied first, is redacted too.
 - Calling `setup_logging` twice does not wrap a formatter twice.
+- **(M)** A percent-encoded webhook URL in an access line's query string is redacted, encoded once, twice or three times, and the rest of the line survives.
 - ESI request lines still appear unchanged.
 
 **Commit:** `feat(api): redact webhook tokens from every log line`
