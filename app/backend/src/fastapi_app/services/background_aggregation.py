@@ -1082,7 +1082,7 @@ class ContractAggregationService:
     async def _keep_stored_lookups(
         self, db_session: AsyncSession, items: list[dict]
     ) -> None:
-        """Give each item whose type or group lookup failed the values already stored for it.
+        """Give each item whose type or group lookup failed the values stored for it and its type.
 
         Without this the upsert would write "could not tell" over an answer. Filled in per
         failed lookup rather than by keeping every NULL, because a lookup that succeeded may
@@ -1099,6 +1099,8 @@ class ContractAggregationService:
             )
             for stored in rows.mappings():
                 item = unresolved[stored["record_id"]]
+                if item["type_id"] != stored["type_id"]:
+                    continue
                 if item["type_name"] is None:
                     item["type_name"] = stored["type_name"]
                 # Every type has a group, so one without came from no usable answer.

@@ -5542,6 +5542,31 @@ async def test_a_failed_lookup_keeps_what_is_already_stored(
         assert await _enrichment_state(db_session, ship) == (True, "COMPLETED", old_version + 1)
 
 
+async def test_a_record_of_another_type_keeps_nothing_of_the_stored_one(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """What is stored describes the type it was looked up for, not whatever has its record id."""
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        assert [i["type_name"] for i in await _stored_items(db_session, 960001)] == ["Rifter"]
+
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        server.item_pages[960001] = [[_item_row(1, 34)]]
+        server.failing["/v3/universe/types/34/"] = 404
+        await service.run_aggregation()
+
+    [item] = await _stored_items(db_session, 960001)
+    assert item["type_id"] == 34
+    looked_up = ("type_name", "group_id", "market_group_id", "category_id", "category")
+    assert [item[column] for column in looked_up] == [None] * 5
+    assert (await _enrichment_state(db_session, 960001))[1] == "ENRICHMENT_INCOMPLETE"
+
+
 async def test_a_type_that_never_resolves_does_not_refetch_its_contract(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ):
