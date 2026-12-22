@@ -11,7 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.config import Settings
 from ..core.esi_client_class import ESIClient
 from ..core.exceptions import ESIRequestFailedError, ESIWorkStoppedError
-from ..core.metrics import ingest_contract_item_fetches_total, ingest_items_fetched_total
+from ..core.metrics import (
+    ingest_contract_item_fetches_total,
+    ingest_items_fetched_total,
+)
 from ..models.contracts import Contract, ContractItem, EsiTaxonomyCache
 from ..schemas.contracts import ITEM_BEARING_CONTRACT_TYPES
 from .db_upsert import bulk_upsert, chunk_ids
@@ -132,7 +135,9 @@ class ContractEnrichmentService:
         items: list[dict] = []
         for chunk in chunk_ids(awaiting):
             rows = await db_session.execute(
-                select(ContractItem.__table__).where(ContractItem.contract_id.in_(chunk))
+                select(ContractItem.__table__).where(
+                    ContractItem.contract_id.in_(chunk)
+                )
             )
             items.extend(dict(row) for row in rows.mappings())
         return items
@@ -166,7 +171,10 @@ class ContractEnrichmentService:
                     item["group_id"] = stored["group_id"]
                     item["market_group_id"] = stored["market_group_id"]
                 # A category belongs to a group, so it is kept only while the group is the same.
-                if item["category_id"] is None and item["group_id"] == stored["group_id"]:
+                if (
+                    item["category_id"] is None
+                    and item["group_id"] == stored["group_id"]
+                ):
                     item["category_id"] = stored["category_id"]
                     item["category"] = stored["category"]
 
@@ -203,9 +211,13 @@ class ContractEnrichmentService:
         ]
         for position, contract in enumerate(to_fetch):
             try:
-                items = await self.esi_client.get_contract_items(contract["contract_id"])
+                items = await self.esi_client.get_contract_items(
+                    contract["contract_id"]
+                )
                 processed_contract_ids.add(contract["contract_id"])
-                logger.debug(f"Fetched {len(items)} items for contract {contract['contract_id']}.")
+                logger.debug(
+                    f"Fetched {len(items)} items for contract {contract['contract_id']}."
+                )
 
                 item_values = [
                     {
@@ -238,11 +250,15 @@ class ContractEnrichmentService:
             except ESIWorkStoppedError as e:
                 logger.warning(
                     "Item fetching stopped with %s contracts left for the next run: %s",
-                    len(to_fetch) - position, e,
+                    len(to_fetch) - position,
+                    e,
                 )
                 break
             except Exception as e:
-                logger.error(f"Failed to fetch items for contract {contract['contract_id']}: {e}", exc_info=True)
+                logger.error(
+                    f"Failed to fetch items for contract {contract['contract_id']}: {e}",
+                    exc_info=True,
+                )
                 result = _failed_item_fetch_result(e)
             item_fetch_results[result] += 1
             ingest_contract_item_fetches_total.labels(result).inc()
@@ -341,8 +357,13 @@ class ContractEnrichmentService:
         """
         now = datetime.now(timezone.utc)
         group_rows = [
-            {"kind": "group", "esi_id": group_id, "name": info["name"],
-             "parent_category_id": info.get("category_id"), "fetched_at": now}
+            {
+                "kind": "group",
+                "esi_id": group_id,
+                "name": info["name"],
+                "parent_category_id": info.get("category_id"),
+                "fetched_at": now,
+            }
             for group_id, info in group_info.items()
             if info.get("name") is not None
         ]
@@ -354,21 +375,29 @@ class ContractEnrichmentService:
         # COMPLETED and skipped forever) while writing no cache row above.
         observed_groups = await _observed_group_ids(db_session)
         if observed_groups:
-            cached_groups = set((await db_session.execute(
-                select(EsiTaxonomyCache.esi_id).where(
-                    EsiTaxonomyCache.kind == "group",
-                    EsiTaxonomyCache.esi_id.in_(sorted(observed_groups)),
-                )
-            )).scalars())
+            cached_groups = set(
+                (
+                    await db_session.execute(
+                        select(EsiTaxonomyCache.esi_id).where(
+                            EsiTaxonomyCache.kind == "group",
+                            EsiTaxonomyCache.esi_id.in_(sorted(observed_groups)),
+                        )
+                    )
+                ).scalars()
+            )
             missing_groups = observed_groups - cached_groups
             if missing_groups:
                 group_payloads = await resolve_esi_objects(
                     self.esi_client.get_universe_group, missing_groups, "Group"
                 )
                 repair_rows = [
-                    {"kind": "group", "esi_id": group_id, "name": payload["name"],
-                     "parent_category_id": payload.get("category_id"),
-                     "fetched_at": now}
+                    {
+                        "kind": "group",
+                        "esi_id": group_id,
+                        "name": payload["name"],
+                        "parent_category_id": payload.get("category_id"),
+                        "fetched_at": now,
+                    }
                     for group_id, payload in group_payloads.items()
                     if payload.get("name") is not None
                 ]
@@ -380,18 +409,23 @@ class ContractEnrichmentService:
                 group_info.update(group_payloads)
 
         category_ids = {
-            info["category_id"] for info in group_info.values()
+            info["category_id"]
+            for info in group_info.values()
             if info.get("category_id") is not None
         }
         category_ids |= await _observed_category_ids(db_session)
         if not category_ids:
             return
-        cached = set((await db_session.execute(
-            select(EsiTaxonomyCache.esi_id).where(
-                EsiTaxonomyCache.kind == "category",
-                EsiTaxonomyCache.esi_id.in_(sorted(category_ids)),
-            )
-        )).scalars())
+        cached = set(
+            (
+                await db_session.execute(
+                    select(EsiTaxonomyCache.esi_id).where(
+                        EsiTaxonomyCache.kind == "category",
+                        EsiTaxonomyCache.esi_id.in_(sorted(category_ids)),
+                    )
+                )
+            ).scalars()
+        )
         missing = category_ids - cached
         if not missing:
             return
@@ -399,8 +433,13 @@ class ContractEnrichmentService:
             self.esi_client.get_universe_category, missing, "Category"
         )
         category_rows = [
-            {"kind": "category", "esi_id": category_id, "name": payload["name"],
-             "parent_category_id": None, "fetched_at": now}
+            {
+                "kind": "category",
+                "esi_id": category_id,
+                "name": payload["name"],
+                "parent_category_id": None,
+                "fetched_at": now,
+            }
             for category_id, payload in payloads.items()
             if payload.get("name") is not None
         ]
@@ -444,7 +483,9 @@ class ContractEnrichmentService:
         )
 
         group_ids = {
-            info.get("group_id") for info in type_info.values() if info.get("group_id") is not None
+            info.get("group_id")
+            for info in type_info.values()
+            if info.get("group_id") is not None
         }
         group_info = await resolve_esi_objects(
             self.esi_client.get_universe_group, group_ids, "Group", stopped_group_ids
@@ -454,7 +495,8 @@ class ContractEnrichmentService:
                 item["contract_id"]
                 for item in item_values
                 if item["type_id"] in stopped_type_ids
-                or type_info.get(item["type_id"], {}).get("group_id") in stopped_group_ids
+                or type_info.get(item["type_id"], {}).get("group_id")
+                in stopped_group_ids
             )
 
         ship_contract_ids: set[int] = set()

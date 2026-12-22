@@ -15,7 +15,10 @@ ENRICHMENT_CONCURRENCY = 8
 
 
 async def resolve_esi_objects(
-    fetch: Callable, obj_ids: Iterable[int], kind: str, stopped_ids: set[int] | None = None
+    fetch: Callable,
+    obj_ids: Iterable[int],
+    kind: str,
+    stopped_ids: set[int] | None = None,
 ) -> dict[int, dict]:
     """Fan single-object ESI lookups out under bounded concurrency, dropping failures.
 
@@ -42,7 +45,9 @@ async def resolve_esi_objects(
                 stopped_ids.add(obj_id)
                 return obj_id, None
             except Exception as e:
-                logger.warning(f"{kind} resolution failed for {kind.lower()} {obj_id}: {e}")
+                logger.warning(
+                    f"{kind} resolution failed for {kind.lower()} {obj_id}: {e}"
+                )
                 return obj_id, None
         # Shape guard (outside the semaphore): a surprise payload must degrade this
         # one id, never kill the run (this happened live when the list-shaped ETag
@@ -58,6 +63,8 @@ async def resolve_esi_objects(
     if stopped_ids:
         logger.warning(
             "%s resolution stopped with %s of %s ids left.",
-            kind, len(stopped_ids), len(results),
+            kind,
+            len(stopped_ids),
+            len(results),
         )
     return {obj_id: payload for obj_id, payload in results if payload is not None}
