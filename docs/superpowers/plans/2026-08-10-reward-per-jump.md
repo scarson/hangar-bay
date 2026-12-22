@@ -1,5 +1,5 @@
 <!-- ABOUTME: Implementation plan for courier reward-per-jump, built on a solar-system map from CCP's Static Data Export. -->
-<!-- ABOUTME: Not user-complete until the generated map is committed; see the notice at the top. -->
+<!-- ABOUTME: Every phase is built, and the generated map is committed; the notice at the top covers the map. -->
 
 # Reward per Jump Implementation Plan
 
@@ -21,16 +21,13 @@ Router/Query · pytest · vitest + Playwright
 
 ---
 
-## Not user-complete until the map is committed
+## The map is a committed file
 
-**The code can ship without its data, and without its data it shows nothing.** The jump counts come
-from `app/backend/src/fastapi_app/data/solar_systems.tsv`. Until that file exists every jump count is
-unknown, both courier columns read "—", and ingestion logs one line saying why.
-
-**What remains is Sam's word on the licence.** He decided to commit the map; CCP's agreement turned out to
-attach conditions to distributing it, quoted in the spec's
-[Committing the map](../specs/2026-08-10-reward-per-jump-spec.md#committing-the-map-decided-and-held-on-the-licence-wording).
-The generator has run for real and its output passed every check. If Sam accepts the wording:
+The jump counts come from `app/backend/src/fastapi_app/data/solar_systems.tsv`. If that file is missing or
+damaged, every jump count is unknown, both courier columns read "—", and ingestion logs one line saying why.
+Sam agreed on 2026-12-22 to commit it under CCP's licence conditions; the spec's
+[Committing the map](../specs/2026-08-10-reward-per-jump-spec.md#committing-the-map-decided-and-done) quotes
+them. To regenerate it when CCP changes stargates or security status:
 
 ```bash
 cd app/backend
@@ -39,9 +36,9 @@ pdm run pytest src/fastapi_app/tests/services/test_solar_system_map_acceptance.p
 git add src/fastapi_app/data/solar_systems.tsv src/fastapi_app/data/solar_systems.provenance.json
 ```
 
-The tests are **skipped, not passed,** while the file is absent: Jita to Amarr is 11 jumps by the shortest
-route and 34 staying in high-sec, Jita to G-0Q86 is 31, there are 8,490 systems, 5,268 of them have
-stargates, and those form components of 5,228, 27, 7 and 6. Commit both generated files only if it passes.
+The tests expect Jita to Amarr to be 11 jumps by the shortest route and 34 staying in high-sec, Jita to
+G-0Q86 to be 31, and 8,490 systems, 5,268 of them with stargates, in components of 5,228, 27, 7 and 6.
+Commit both generated files only if they pass.
 Live couriers pick up counts on the next ingestion run after the deploy; no resweep or version bump is
 needed.
 
@@ -123,8 +120,8 @@ notes and commit messages.
 | 1 — Solar-system map and jump counts | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `532290a`, `4284ede`, `c4303f1` | Search, loader, file format and generator. The generator reads the SDE since `c4303f1` |
 | 2 — Storage and ingestion | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `eb8c8a5` | Migration `e48b5d2096c1`, on `a7c44d19e582` |
 | 3 — API surface | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `a0ae5b3` | |
-| 4 — Courier tab | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `06e6dc7`, `e281f77`, `af6b930` | Shows "—" in both columns until Phase 5 |
-| 5 — The real map and acceptance | ⛔ Needs Sam | — | Generated and accepted; not committed until Sam confirms the licence conditions |
+| 4 — Courier tab | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `06e6dc7`, `e281f77`, `af6b930` | |
+| 5 — The real map and acceptance | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `d5705cf` | Map of SDE release 20261217T111834Z |
 
 ### Deviations
 - 2026-12-22: Phases 1 and 2 reworked for [Decision 1's outcome](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22): a map crawled from ESI replaces the vendored Fuzzwork CSVs.
@@ -587,15 +584,14 @@ it. Same for `package-lock.json` unless a dependency change is deliberate.
 
 ## Phase 5 — The real map and acceptance
 
-**Execution Status:** ⛔ NEEDS SAM — the map is generated and accepted, and is held back until he confirms
-that CCP's licence conditions are acceptable for a public repository. The commands are in
-[the notice at the top](#not-user-complete-until-the-map-is-committed).
+**Execution Status:** ✅ Done 2026-12-22: the map is committed and passes. The commands for regenerating it
+are in [the notice at the top](#the-map-is-a-committed-file).
 
 **Files:**
 - Create (by the script): `app/backend/src/fastapi_app/data/solar_systems.tsv` and
   `solar_systems.provenance.json`
 - Test: `app/backend/src/fastapi_app/tests/services/test_solar_system_map_acceptance.py`, written in
-  Phase 1; it skips with an explicit reason while the file is absent
+  Phase 1; it fails if the file is absent
 
 Most of the expected figures were measured on 2026-08-10 from a different source (see
 [the spec's edge-list findings](../specs/2026-08-10-reward-per-jump-spec.md#phase-0-task-01--the-edge-list-actually-fetched-2026-08-10)),

@@ -50,10 +50,10 @@ anything else:
    concept ([format reference](../../../app/backend/src/fastapi_app/data/README.md)).
 3. **Loader and search** — `fastapi_app/services/route_graph.py`, which reads the file and nothing else.
 
-### Committing the map: decided, and held on the licence wording
+### Committing the map: decided and done
 
-Sam decided on 2026-12-22 to commit the generated map to this public repository. The map has been
-generated and passes every acceptance test, but it is **not committed yet**, because CCP's
+Sam decided on 2026-12-22 to commit the generated map to this public repository, and confirmed it the
+same day with the licence position in front of them. CCP's
 [developer licence agreement](https://developers.eveonline.com/license-agreement) attaches conditions to
 distributing its data. Read on 2026-12-22, it grants a right to
 
@@ -67,8 +67,14 @@ beside an application's code is "within" it. This repository's own licence is MI
 grant recipients rights to the map that CCP did not give us to pass on.
 
 Nothing in the agreement forbids the commit in terms, and `regions.ts` already rests on the same reading.
-Whether the wording is acceptable is Sam's to say. Until the map is committed every jump count is unknown,
-and the courier tab shows "—" in both columns. That is a supported state, not an error.
+So the map is committed with CCP's notice and a statement that the MIT licence does not cover it.
+
+Fetching it at run time was the alternative. It would settle the question about the public repository and
+pick up map changes by itself, but it needs download, storage and retry code, and it puts unreviewed data
+live. Stargates rarely change, so that is not worth building for the map alone. If the application later
+syncs CCP's static data into Postgres, as proposed in the
+[static data migration plan](../plans/2026-12-22-sde-static-data-migration.md), the map could come from
+there and the committed file could go.
 
 **Two refinements to the recommendations, made while implementing them:**
 
@@ -474,7 +480,8 @@ and the chokepoint story both check out.
 page for the dump. The site carries CCP's standard third-party notice — *"CCP hf. has granted
 permission to fuzzwork.co.uk to use EVE Online and all associated logos and designs"* — which
 speaks to Fuzzwork's own use and not to onward redistribution by us. **This is now the only
-unresolved input to Decision 1**, and it is Sam's call, not a technical question.
+unresolved input to Decision 1**, and it is Sam's call, not a technical question. (Settled 2026-12-22 with
+CCP's own export as the source: see [Committing the map](#committing-the-map-decided-and-done).)
 
 **What this changes about the recommendation.** Everything technical that could have falsified it
 came back clean, so the residual risk is no longer "does the graph work" but "may we ship the
