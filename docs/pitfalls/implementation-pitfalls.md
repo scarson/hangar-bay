@@ -418,7 +418,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for stationâ†
 **The Fix:**
 *   Keep `ESI_COMPATIBILITY_DATE` below `2026-11-19` until the lookups listed in `tools/esi_spec_monitor/manifest.py` read from the SDE instead.
 *   Build no new feature on a static `/universe/*` route. `/universe/ids` and `/universe/names` were kept and remain fine.
-*   Expect differences when migrating: the SDE carries no ready-made NPC station names, and its security status is unrounded.
+*   Expect differences when migrating: the SDE carries no ready-made NPC station names, and its security status has six decimals where ESI's has single-precision noise. `tools/route_graph/sde_source.py`, which builds the courier map, already reads the SDE and shows what to check: a cut-off download, two releases mixed, and stargates that do not pair up.
 
 **Where It Stands:** **Open, not urgent.** We send `2026-07-21`, where every route is still served. CCP has published no end date for older compatibility dates; its [versioning post](https://developers.eveonline.com/blog/changing-versions-v42-was-getting-out-of-hand) of 2025-07-10 says only that "we will aim to maintain at least one year's backwards compatibility", with exceptions announced separately. The monitor's snapshot records the six affected endpoints as absent in its newest view only, and `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a date bump ever carries that absence into the view we depend on.
 
@@ -433,7 +433,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for stationâ†
 *   Do not use ESI's `/route/` as the expected value for a pair that Zarzakh would shorten.
 *   When CCP adds a special gate, ask who may use it and whether they can leave by another. The [reward-per-jump spec](../superpowers/specs/2026-08-10-reward-per-jump-spec.md#zarzakh-is-not-a-through-route) records which ones were checked.
 
-**Where It Stands:** **Resolved** 2026-12-22, found by an independent review before release. The hand-built maps in `test_route_graph.py` cover it now; the 31-jump pair in `test_solar_system_map_acceptance.py` covers it on the real map once that is generated.
+**Where It Stands:** **Resolved** 2026-12-22, found by an independent review before release. The hand-built maps in `test_route_graph.py` cover it now; the 31-jump pair in `test_solar_system_map_acceptance.py` covers it on the generated map, and skips in a checkout without one.
 
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 

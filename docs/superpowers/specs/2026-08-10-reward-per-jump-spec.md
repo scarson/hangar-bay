@@ -24,38 +24,51 @@ including the options that were not taken.
 
 | Decision | Outcome |
 |---|---|
-| 1 — where jump counts come from | **Our own graph search, over a map built from ESI's universe endpoints** by a codegen script, the way `app/frontend/web/scripts/generate-regions.mjs` builds the region list. Not Fuzzwork's dump, and not ESI's `/route/` at runtime. |
+| 1 — where jump counts come from | **Our own graph search, over a map built from CCP's Static Data Export (SDE)** and committed to this repository. Not Fuzzwork's dump, and not ESI's `/route/` at runtime. |
 | 2 — the ESI compatibility interaction | Moot for `/route/`, which nothing calls. It returns in a different form: see the removal note below. |
 | 3 — which counts to store | The recommendation: two, `shortest` and `high_sec_only`. |
 | 4 — display rules | The recommendation: unknown sorts last in both directions; unknown reads "—" and zero reads "0"; disclosure is two-tier. |
 
 **What Decision 1 changes in the argument below.** §2's Option B assumed a vendored third-party CSV,
-and its open licensing question was about redistributing Fuzzwork's file. Taking the map from CCP's
-own API removes the third party. The rest of the case for Option B stands unchanged: our
+and its open licensing question was about redistributing Fuzzwork's file. Taking the map from CCP
+itself removes the third party. The rest of the case for Option B stands unchanged: our
 `high_sec_only` count is a true shortest path where ESI's `secure` is an upper bound.
 
-One licensing question is narrower but not closed: CCP's developer agreement grants use and
-distribution of game data "within an Application" and says nothing about source repositories. The
-committed `regions.ts` already rests on the same reading.
+**Why the SDE and not ESI.** Sam first chose a crawl of ESI's universe endpoints, then changed it to the
+SDE the same day. CCP removed the static `/universe/systems` and `/universe/stargates` routes from ESI's
+compatibility date `2026-11-19` and named the SDE as their replacement, so a crawl would have been built
+on routes with no future. It was also about 22,500 requests, each carrying a contact for CCP, where the
+SDE is one index and two downloads that need no contact. The crawler was built, was never run in full, and
+has been removed.
 
-**CCP has already removed the source routes from its newest compatibility date.** From `2026-11-19`
-the static `/universe/systems`, `/universe/systems/{id}`, `/universe/stargates/{id}` and
-`/universe/constellations/{id}` routes are gone; CCP's replacement is the Static Data Export (SDE)
-over HTTP. They still answer at `2026-07-21`, the date this project sends, and CCP has published no
-end date for that. So the data path is three parts that meet only at a file:
+The data path is three parts that meet only at a file, so the source could change without touching
+anything else:
 
-1. **Fetch** — source-specific, and the only part that knows ESI exists
-   (`app/backend/tools/route_graph/esi_source.py`).
+1. **Fetch** — source-specific, and the only part that knows the SDE exists
+   (`app/backend/tools/route_graph/sde_source.py`).
 2. **Data file** — `solar_systems.tsv` plus a provenance sidecar, in a format that names no source
    concept ([format reference](../../../app/backend/src/fastapi_app/data/README.md)).
 3. **Loader and search** — `fastapi_app/services/route_graph.py`, which reads the file and nothing else.
 
-Moving to the SDE later replaces the first part alone.
+### Committing the map: decided, and held on the licence wording
 
-**The full crawl has not been run.** It is roughly 8,500 systems and 14,000 stargates, and CCP asks
-clients to identify themselves with a contact, which is Sam's to supply. Until it is run and its
-output committed there is no map, every jump count is unknown, and the courier tab shows "—" in both
-columns. That is a supported state, not an error.
+Sam decided on 2026-12-22 to commit the generated map to this public repository. The map has been
+generated and passes every acceptance test, but it is **not committed yet**, because CCP's
+[developer licence agreement](https://developers.eveonline.com/license-agreement) attaches conditions to
+distributing its data. Read on 2026-12-22, it grants a right to
+
+> "(a) use, display, and distribute the Game Data within an Application used for the Purpose"
+
+where an Application is "any application software designed, deployed or administered by Developer to provide
+functionality for or in conjunction with EVE", and the Purpose requires that it be "offered for
+non-commercial and non-profit use". Rights not granted are reserved. It also requires a notice, which the
+data directory's README carries. It does not mention source repositories, or say whether a file committed
+beside an application's code is "within" it. This repository's own licence is MIT, which on its face would
+grant recipients rights to the map that CCP did not give us to pass on.
+
+Nothing in the agreement forbids the commit in terms, and `regions.ts` already rests on the same reading.
+Whether the wording is acceptable is Sam's to say. Until the map is committed every jump count is unknown,
+and the courier tab shows "—" in both columns. That is a supported state, not an error.
 
 **Two refinements to the recommendations, made while implementing them:**
 

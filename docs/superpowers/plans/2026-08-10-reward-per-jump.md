@@ -1,5 +1,5 @@
-<!-- ABOUTME: Implementation plan for courier reward-per-jump, built on a solar-system map crawled from ESI. -->
-<!-- ABOUTME: Not user-complete until the full crawl is run and its data file committed; see the notice at the top. -->
+<!-- ABOUTME: Implementation plan for courier reward-per-jump, built on a solar-system map from CCP's Static Data Export. -->
+<!-- ABOUTME: Not user-complete until the generated map is committed; see the notice at the top. -->
 
 # Reward per Jump Implementation Plan
 
@@ -21,32 +21,29 @@ Router/Query · pytest · vitest + Playwright
 
 ---
 
-## Not user-complete until the full crawl is run
+## Not user-complete until the map is committed
 
 **The code can ship without its data, and without its data it shows nothing.** The jump counts come
-from `app/backend/src/fastapi_app/data/solar_systems.tsv`, which this plan does not produce. Until
-that file exists every jump count is unknown, both courier columns read "—", and ingestion logs one
-line saying why.
+from `app/backend/src/fastapi_app/data/solar_systems.tsv`. Until that file exists every jump count is
+unknown, both courier columns read "—", and ingestion logs one line saying why.
 
-**What remains is one human step.** The full crawl is about 8,500 systems and 14,000 stargates. CCP
-asks API clients to identify themselves with a contact, and that contact is Sam's to supply:
+**What remains is Sam's word on the licence.** He decided to commit the map; CCP's agreement turned out to
+attach conditions to distributing it, quoted in the spec's
+[Committing the map](../specs/2026-08-10-reward-per-jump-spec.md#committing-the-map-decided-and-held-on-the-licence-wording).
+The generator has run for real and its output passed every check. If Sam accepts the wording:
 
 ```bash
 cd app/backend
-export ESI_USER_AGENT="<app name and a contact Sam chooses>"   # the script refuses to run without it
-pdm run generate-solar-system-map --all                        # resumable: rerun after any stop
+pdm run generate-solar-system-map       # three small requests; about a second
 pdm run pytest src/fastapi_app/tests/services/test_solar_system_map_acceptance.py
+git add src/fastapi_app/data/solar_systems.tsv src/fastapi_app/data/solar_systems.provenance.json
 ```
 
-The last command runs the checks that are **skipped, not passed,** until then: Jita to Amarr is 11
-jumps by the shortest route and 34 staying in high-sec, Jita to G-0Q86 is 31, 5,268 systems have stargates, and they form
-components of 5,228, 27, 7 and 6. Commit both generated files only if it passes. Live couriers pick
-up counts on the next ingestion run after the deploy; no resweep or version bump is needed.
-
-**There is a clock on this.** CCP removed these ESI routes at compatibility date `2026-11-19`. They
-still answer at `2026-07-21`, with no published end date. If they stop answering first, replace
-`esi_source.py` with a reader for CCP's Static Data Export; the file format and everything after it
-stay as they are.
+The tests are **skipped, not passed,** while the file is absent: Jita to Amarr is 11 jumps by the shortest
+route and 34 staying in high-sec, Jita to G-0Q86 is 31, there are 8,490 systems, 5,268 of them have
+stargates, and those form components of 5,228, 27, 7 and 6. Commit both generated files only if it passes.
+Live couriers pick up counts on the next ingestion run after the deploy; no resweep or version bump is
+needed.
 
 Decision 1 was settled on 2026-12-22: see the spec's
 [decision record](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22). The
@@ -123,32 +120,32 @@ notes and commit messages.
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
 | 0 — Falsify or confirm the data source | ✅ Closed | `733e7b1` | Task 0.1 done in [edge-list findings PR #185](https://github.com/scarson/hangar-bay/pull/185), merge `793b16f`. Task 0.2 superseded: Sam decided the question it was to inform |
-| 1 — Solar-system map and jump counts | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `532290a`, `4284ede` | Search, loader, file format and crawl. The crawl has run on one constellation only |
+| 1 — Solar-system map and jump counts | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `532290a`, `4284ede`, `c4303f1` | Search, loader, file format and generator. The generator reads the SDE since `c4303f1` |
 | 2 — Storage and ingestion | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `eb8c8a5` | Migration `e48b5d2096c1`, on `a7c44d19e582` |
 | 3 — API surface | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `a0ae5b3` | |
-| 4 — Courier tab | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `06e6dc7`, `e281f77` | Shows "—" in both columns until Phase 5 |
-| 5 — Full crawl and acceptance | ⛔ Needs Sam | — | Needs a User-Agent contact that is Sam's to choose |
+| 4 — Courier tab | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `06e6dc7`, `e281f77`, `af6b930` | Shows "—" in both columns until Phase 5 |
+| 5 — The real map and acceptance | ⛔ Needs Sam | — | Generated and accepted; not committed until Sam confirms the licence conditions |
 
 ### Deviations
 - 2026-12-22: Phases 1 and 2 reworked for [Decision 1's outcome](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22): a map crawled from ESI replaces the vendored Fuzzwork CSVs.
 - 2026-12-22: [Task 2.1](#task-21-schema) stores the two counts Decision 3 names; the ratio and the tier are derived on read instead of stored.
 - 2026-12-22: Task 1.4's comparison against ESI's `/route/` is dropped. It existed to validate a third party's edge list; the edges now come from CCP, and [Phase 5](#phase-5--full-crawl-and-acceptance) checks known distances instead.
-- 2026-12-22: [Task 1.3](#task-13-the-esi-crawl)'s tests are all in `test_generate.py`, run through the command line against the in-memory ESI in `fake_esi.py`; there is no separate `test_esi_source.py`.
+- 2026-12-22: [Task 1.3](#task-13-the-sde-source) was rebuilt on CCP's Static Data Export after the ESI crawl had been built. Sam changed the source and approved deleting the crawler; the spec's [decision record](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22) says why. The file format, loader and search did not change.
+- 2026-12-22: Collateral and Volume are hidden in the courier list, by Sam's decision, which overrides [Task 4.2](#task-42-per-row-security-tier-disclosure)'s rule against touching the existing columns. They stay on the contract page.
+- 2026-12-22: [Task 1.3](#task-13-the-sde-source)'s tests are all in `test_generate.py`, run through the command line against the in-memory SDE in `fake_sde.py`; there is no separate `test_sde_source.py`.
 - 2026-12-22: Tasks 4.1 and 4.2 landed as one commit, `06e6dc7`, so that no commit shows a distance without its tier.
 
 ### Discoveries
 - 2026-09-05: [Task 0.1's edge-list findings](#task-01-obtain-and-check-the-adjacency-edge-list) were already merged; the plan's unstarted status did not reflect that evidence.
 - 2026-09-05: [Task 0.2's live-population access prerequisite](#task-02-measure-whether-the-denominator-choice-actually-reorders-anything) remains unmet; the public list response does not establish the required frozen courier population.
-- 2026-12-22: **Open.** The crawl's ESI routes are not in the drift monitor (`app/backend/tools/esi_spec_monitor/manifest.py`). Adding them means regenerating its snapshot over the network. The crawl fails with a clear message if the routes are gone, so this affects early warning, not correctness.
-- 2026-12-22: **Open, a design choice for Sam.** The two columns make the courier table 1,258px wide in a container of at most 1,082px, so Deadline and Time left need a horizontal scroll at every desktop width (measured with the e2e fixtures at 1280 to 1920; it was 989px and fitted from 1440 up). [Task 4.2](#task-42-per-row-security-tier-disclosure) forbids restyling the existing columns. Narrowing Route, or hiding Collateral and Volume (the detail page has both), would recover the space.
+- 2026-12-22: **Open.** The two SDE tables are not in the drift monitor, which covers ESI only. The [SDE migration plan](2026-12-22-sde-static-data-migration.md) adds SDE coverage in its PR 2. The generator refuses a changed shape, and nothing reads the SDE at runtime, so this affects early warning, not correctness.
+- 2026-12-22: **Mostly fixed.** The two columns made the courier table 1,258px wide in a container of at most 1,082px. With Collateral and Volume hidden it needs 1,057px with the e2e fixtures and 1,074px with rewards in the tens of billions, so it fits from 1440px up, and an e2e test holds it there.
+- 2026-12-22: **Open, a design choice for Sam.** At 1280px the container is 962px, so the courier table still scrolls by 95 to 112px and Time left is out of view. It did before this work too, at 989px. Narrowing Route from 288px to 160px makes it fit (measured), and Route already cuts off the destination, which is what a hauler most needs from it. A title with a very long unbroken word widens the table at any screen size.
 - 2026-12-22: **Fixed after review.** Routes passed through Zarzakh, which haulers cannot cross. From Jita that gave 1,006 systems the wrong distance. See [Task 1.2](#task-12-the-two-jump-counts) and pitfall ESI-8 (a stargate link is not always a route).
 - 2026-12-22: **Fixed after review.** A map with an edited value loaded without complaint; the sidecar now records a hash of it. See [Task 1.1](#task-11-the-data-file-format-its-writer-and-its-loader).
 - 2026-12-22: **Fixed after review.** The second tier's label claimed that a route left high-sec when it may never have been in it. See [Task 4.2](#task-42-per-row-security-tier-disclosure).
 - 2026-12-22: **Fixed.** Visually hidden text in the Jumps cell made a 50-row page about 4,600px too long. See pitfall WEB-4 (visually hidden text escapes a scroll box).
-- 2026-12-22: **Open, a question for touch users.** Where the high-sec route is the long way round, the shorter count reaches a mouse (title) and a screen reader (hidden text), but not a touch screen or a sighted keyboard user. Printing it in the tier line, "High-sec (11 shortest)", would serve everyone; it costs width, so it belongs with the table-width choice above.
-- 2026-12-22: **Known issues, to fix only if the ESI crawl is kept** rather than replaced by CCP's Static Data Export:
-  - `esi_source.py` calls version-prefixed paths (`/v4/universe/systems/...`), and those ignore the compatibility date: on 2026-12-22 the prefixed spelling still answered at `2026-11-19`, where the documented one is gone (pitfall ESI-5, the removal of ESI's static lookups). The date the script pins and records as its source version therefore selects nothing.
-  - A checkpoint has no age limit. A crawl resumed weeks later would join systems and stargates read on either side of a map change, and record only the finishing time.
+- 2026-12-22: **Open, a question for touch users.** Where the high-sec route is the long way round, the shorter count reaches a mouse (title) and a screen reader (hidden text), but not a touch screen or a sighted keyboard user. Printing it in the tier line, "High-sec (11 shortest)", would serve everyone; it costs width, so it belongs with the choice about the table's width at 1280px.
 - 2026-12-22: Existing flake, not from this work: the first test to render a route in `pages.test.tsx` and `a11y.test.tsx` can exceed Testing Library's one-second wait on a heavily loaded machine; `AccountNav.test.tsx` did so once too. It fails the same way on `a0ae5b3`, before any frontend change.
 
 ---
@@ -297,7 +294,7 @@ Three parts that meet only at a file, so the source can change without touching 
 
 | Part | Lives in | Knows about |
 |---|---|---|
-| Fetch | `app/backend/tools/route_graph/esi_source.py` | ESI |
+| Fetch | `app/backend/tools/route_graph/sde_source.py` | the Static Data Export |
 | Data file | `app/backend/src/fastapi_app/data/` | nothing but its own format |
 | Loader and search | `app/backend/src/fastapi_app/services/route_graph.py` | the file |
 
@@ -319,7 +316,7 @@ loader detects a truncated file, and whether the map is complete.
 The loader **never raises into ingestion**. Absent, empty, or unusable data gives an empty map whose
 every answer is "unknown", with one log line per process. It refuses, as unusable:
 
-- a partial map (a one-constellation proof run) — it would report real routes as non-existent;
+- a partial map — it would report real routes as non-existent;
 - content whose hash, or counts, disagree with the sidecar;
 - a neighbour with no row of its own, which has no security status and would silently fail the
   high-sec test;
@@ -341,35 +338,28 @@ the map is static; the test counts searches, since equal answers cannot reveal a
 [Zarzakh is not a through-route](../specs/2026-08-10-reward-per-jump-spec.md#zarzakh-is-not-a-through-route).
 Mutation-verify the search, the cutoff and the memo separately.
 
-### Task 1.3: The ESI crawl
+### Task 1.3: The SDE source
 
 **Files:**
-- Create: `app/backend/tools/route_graph/esi_source.py`, `app/backend/tools/route_graph/generate.py`
-- Test: `app/backend/tools/route_graph/tests/test_esi_source.py`, `tests/test_generate.py` beside it
-- Modify: `app/backend/pyproject.toml` (a `generate-solar-system-map` script), `app/backend/.gitignore`
+- Create: `app/backend/tools/route_graph/sde_source.py`, `app/backend/tools/route_graph/generate.py`
+- Test: `app/backend/tools/route_graph/tests/test_generate.py`, with the in-memory SDE in `tests/fake_sde.py`
+- Modify: `app/backend/pyproject.toml` (a `generate-solar-system-map` script)
 
 Requirements, each with a test against a mock transport:
 
-- **Identity.** The User-Agent comes from the `ESI_USER_AGENT` environment variable and nowhere
-  else, `src/.env` included. Unset or blank, the script exits before any request.
-- **Scope is explicit.** `--all` or `--constellation ID`; no default. A constellation run is marked
-  incomplete and cannot be written over the committed file.
-- **Polite.** Bounded concurrency. On 420 or 429 it stops: no further request is sent, the resume
-  time (`Retry-After`, else `X-Esi-Error-Limit-Reset`) is recorded, and a rerun before then is
-  refused.
-- **Resumable.** Each answer is appended to a checkpoint as it arrives, and a rerun requests only
-  what is missing. A half-written last line is discarded.
-- **All or nothing.** The data file is written only from a finished crawl.
-- **Deterministic.** Output does not depend on response order.
-- **Its own compatibility date**, pinned at `2026-07-21` and deliberately not read from `Settings`:
-  the app will move past `2026-11-19`, where these routes no longer exist, and the crawl must not
-  follow it.
+- **Identity.** The User-Agent names the tool and no person or project. CCP asks for no contact here.
+- **One release.** Both table addresses come from one release index and must belong to that release. The
+  provenance records the release as well as the build, because several releases can share a build number.
+- **Whole downloads.** The gzip stream is unpacked in our code, because httpx accepts one that stops early.
+- **It adds up.** Every stargate is described twice, in its own record and in its system's list, and has a
+  partner. All three must agree, which is what catches a table that lost records or a one-way link.
+- **Changed shapes are refused.** A missing or retyped field, or a security status outside -1 to 1.
+- **All or nothing.** A refusal writes no file and leaves the previous map alone.
+- **Deterministic.** Output does not depend on record order.
 
-**Prove it on one constellation only**, under 100 requests, output to a scratch directory. Do NOT run
-`--all`.
-
-**Done 2026-12-22** on constellation 20000020 (Kimotoro): 40 requests, 7 systems, 9 links. The loader
-refused the result as a partial map, as it should.
+**Done 2026-12-22** against release `20261217T111834Z` (build 3857798): 8,490 systems, 6,991 links,
+275,043 bytes. A map assembled by separate code from an earlier download of the same release was
+byte-identical.
 
 ---
 
@@ -596,10 +586,11 @@ it. Same for `package-lock.json` unless a dependency change is deliberate.
 
 ---
 
-## Phase 5 — Full crawl and acceptance
+## Phase 5 — The real map and acceptance
 
-**Execution Status:** ⛔ NEEDS SAM — blocked on a User-Agent contact, which is Sam's to supply. The
-commands are in [the notice at the top](#not-user-complete-until-the-full-crawl-is-run).
+**Execution Status:** ⛔ NEEDS SAM — the map is generated and accepted, and is held back until he confirms
+that CCP's licence conditions are acceptable for a public repository. The commands are in
+[the notice at the top](#not-user-complete-until-the-map-is-committed).
 
 **Files:**
 - Create (by the script): `app/backend/src/fastapi_app/data/solar_systems.tsv` and
@@ -607,9 +598,9 @@ commands are in [the notice at the top](#not-user-complete-until-the-full-crawl-
 - Test: `app/backend/src/fastapi_app/tests/services/test_solar_system_map_acceptance.py`, written in
   Phase 1; it skips with an explicit reason while the file is absent
 
-The expected figures were measured on 2026-08-10 from a different source (see
+Most of the expected figures were measured on 2026-08-10 from a different source (see
 [the spec's edge-list findings](../specs/2026-08-10-reward-per-jump-spec.md#phase-0-task-01--the-edge-list-actually-fetched-2026-08-10)),
-so they are an independent check on the crawl. **If one fails, stop and find out why** before changing
+so they are an independent check on the map. **If one fails, stop and find out why** before changing
 an expectation: CCP does occasionally add stargates, and that is a legitimate reason, but it has to be
 the actual one.
 
