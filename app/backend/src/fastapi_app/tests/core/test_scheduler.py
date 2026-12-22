@@ -33,7 +33,8 @@ def test_aggregation_job_runs_single_instance():
     """max_instances=1 is what actually serializes aggregation runs — a run's database
     time is unlimited, so it can outlast the Valkey lock's TTL (interval + margin), and a
     second in-process instance would race its tail and reset the deadline on the ESI
-    client they share. The value must be pinned, not inherited from a library default."""
+    client they share. The value must be pinned, not inherited from a library default.
+    """
     app = FastAPI()
     scheduler = create_scheduler(app, settings)
     add_aggregation_job(scheduler, MagicMock(), settings)
