@@ -1,0 +1,98 @@
+// ABOUTME: Courier distance on the contract list — jumps, the kind of route, and reward per jump.
+// ABOUTME: Covers what each row discloses and that both columns sort on the wire and on screen.
+import { expect, test, type Page } from '@playwright/test'
+import { COURIER_CONTRACTS, pageOf, type WireContract } from './fixtures/contracts'
+import { interceptContractList, interceptCurrentUser, interceptTaxonomy, type ListResponder } from './helpers/api'
+import { rowLinks } from './helpers/ui'
+
+const [LONG_WAY_ROUND, THROUGH_LOW_SEC, UNKNOWN_DISTANCE] = COURIER_CONTRACTS
+const COURIERS_URL = '/contracts?contract_type=courier&ships_only=false'
+
+const labels = (rows: WireContract[]) => rows.map((row) => row.primary_label)
+
+/** Orders the couriers as the backend does: unknown last, whichever way the sort runs. */
+const respond: ListResponder = (params) => {
+  const field = params.get('sort_by')
+  if (field !== 'jumps' && field !== 'reward_per_jump') return pageOf(COURIER_CONTRACTS)
+  const factor = params.get('sort_direction') === 'asc' ? 1 : -1
+  const known = COURIER_CONTRACTS.filter((row) => row[field] !== null)
+  const unknown = COURIER_CONTRACTS.filter((row) => row[field] === null)
+  return pageOf([
+    ...known.sort((a, b) => (Number(a[field]) - Number(b[field])) * factor),
+    ...unknown,
+  ])
+}
+
+/** The cell a courier's row holds under the named column header. */
+async function cellUnder(page: Page, courier: WireContract, header: string) {
+  const headers = await page.getByRole('columnheader').allTextContents()
+  const index = headers.findIndex((text) => text.replace(/[▲▼]/g, '').trim() === header)
+  expect(index, `no ${header} column among ${headers.join(', ')}`).toBeGreaterThanOrEqual(0)
+  const row = page
+    .getByRole('row')
+    .filter({ has: page.getByRole('link', { name: courier.primary_label, exact: true }) })
+  return row.getByRole('cell').nth(index)
+}
+
+test.beforeEach(async ({ page }) => {
+  await interceptTaxonomy(page)
+  await interceptCurrentUser(page, { status: 401 })
+})
+
+test('each courier row says how far, and along which kind of route', async ({ page }) => {
+  await interceptContractList(page, respond)
+  await page.goto(COURIERS_URL)
+  await expect(rowLinks(page)).toHaveCount(COURIER_CONTRACTS.length)
+
+  await expect(await cellUnder(page, LONG_WAY_ROUND, 'Jumps')).toHaveText('34High-sec')
+  await expect(await cellUnder(page, LONG_WAY_ROUND, 'Reward/jump')).toHaveText('3,529,412')
+
+  await expect(await cellUnder(page, THROUGH_LOW_SEC, 'Jumps')).toHaveText('9Leaves high-sec')
+  await expect(await cellUnder(page, THROUGH_LOW_SEC, 'Reward/jump')).toHaveText('5,000,000')
+
+  await expect(await cellUnder(page, UNKNOWN_DISTANCE, 'Jumps')).toHaveText('—Jump count unknown')
+  await expect(await cellUnder(page, UNKNOWN_DISTANCE, 'Reward/jump')).toHaveText('—')
+
+  // High-sec is not a promise of safety, so the page may never make one.
+  await expect(page.getByRole('region', { name: 'Contract results' }).getByText(/safe/i)).toHaveCount(0)
+})
+
+for (const { header, field, first, firstOrder, thenOrder } of [
+  {
+    header: 'Reward/jump',
+    field: 'reward_per_jump',
+    first: 'desc',
+    firstOrder: [THROUGH_LOW_SEC, LONG_WAY_ROUND, UNKNOWN_DISTANCE],
+    thenOrder: [LONG_WAY_ROUND, THROUGH_LOW_SEC, UNKNOWN_DISTANCE],
+  },
+  {
+    header: 'Jumps',
+    field: 'jumps',
+    first: 'asc',
+    firstOrder: [THROUGH_LOW_SEC, LONG_WAY_ROUND, UNKNOWN_DISTANCE],
+    thenOrder: [LONG_WAY_ROUND, THROUGH_LOW_SEC, UNKNOWN_DISTANCE],
+  },
+]) {
+  test(`${header} sorts best first, then flips`, async ({ page }) => {
+    const second = first === 'asc' ? 'desc' : 'asc'
+    const spoken = { asc: 'ascending', desc: 'descending' } as Record<string, string>
+    const calls = await interceptContractList(page, respond)
+    await page.goto(COURIERS_URL)
+    await expect(rowLinks(page)).toHaveText(labels(COURIER_CONTRACTS))
+
+    const button = page.getByRole('button', { name: header, exact: true })
+    const column = page.getByRole('columnheader', { name: header, exact: true })
+
+    await button.click()
+    await expect(rowLinks(page)).toHaveText(labels(firstOrder))
+    await expect(column).toHaveAttribute('aria-sort', spoken[first])
+    await expect(page).toHaveURL(new RegExp(`sort_by=${field}`))
+    expect(calls.at(-1)!.params.get('sort_by')).toBe(field)
+    expect(calls.at(-1)!.params.get('sort_direction')).toBe(first)
+
+    await button.click()
+    await expect(rowLinks(page)).toHaveText(labels(thenOrder))
+    await expect(column).toHaveAttribute('aria-sort', spoken[second])
+    expect(calls.at(-1)!.params.get('sort_direction')).toBe(second)
+  })
+}
