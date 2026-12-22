@@ -1,5 +1,6 @@
 # ABOUTME: HTTP tests for /me/discord-webhook, with real commits and with Discord replaced by httpx_mock.
 # ABOUTME: Covers secrecy of the URL, limits, error statuses, and changes made while a test message is in flight.
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -18,6 +19,7 @@ from fastapi_app.main import app
 from fastapi_app.models import DiscordWebhook, Notification, User
 from fastapi_app.schemas.account import DiscordWebhookUpdate
 from fastapi_app.services.discord_pause import DiscordPause
+from fastapi_app.tests.db_locks import wait_until_blocked
 from fastapi_app.tests.discord_fakes import (
     FAKE_TOKEN,
     FAKE_WEBHOOK_ID,
@@ -566,6 +568,57 @@ async def test_a_late_answer_about_a_replaced_webhook_changes_nothing(api, httpx
     webhook = await api.webhook(user)
     assert (webhook.status, webhook.consecutive_failures) == ("active", 2)
     assert await api.queue_states(user) == ["pending"]
+
+
+async def test_a_404_waits_for_a_replacement_that_is_being_saved(api, httpx_mock):
+    """Without the row lock it would read the old webhook, then disable the new one."""
+    user = await api.login()
+    await api.store_webhook(user)
+    replacement = token_cipher.encrypt_token(f"{OTHER_WEBHOOK_ID}/{OTHER_TOKEN}")
+    async with api.sessions() as saving:
+
+        async def replace_then_answer(_request):
+            await saving.execute(update(DiscordWebhook).values(credential_ciphertext=replacement))
+            return httpx.Response(404)
+
+        httpx_mock.add_callback(replace_then_answer)
+        testing = asyncio.create_task(api.http.post(PATH + "/test"))
+        await wait_until_blocked(api.sessions)
+        await saving.commit()
+    response = await asyncio.wait_for(testing, 10)
+    assert (response.status_code, response.json()["state"]) == (200, "active")
+    assert (await api.webhook(user)).status == "active"
+
+
+async def test_disabling_ends_the_lease_of_a_delivery_in_progress(api, httpx_mock):
+    """The delivery's own late answer must then change nothing about the webhook."""
+    httpx_mock.add_response(status_code=404)
+    user = await api.login()
+    await api.store_webhook(
+        user, lease_token="00000000-0000-0000-0000-000000000001",
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+    )
+    assert (await api.http.post(PATH + "/test")).status_code == 400
+    webhook = await api.webhook(user)
+    assert webhook.status == "disabled"
+    assert (webhook.lease_token, webhook.lease_expires_at) == (None, None)
+
+
+@pytest.mark.parametrize("method, path", [("PUT", ""), ("POST", "/test")])
+async def test_an_exhausted_allowance_after_a_test_post_delays_the_first_delivery(
+    api, httpx_mock, method, path
+):
+    httpx_mock.add_response(
+        status_code=200,
+        headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "300"},
+    )
+    user = await api.login()
+    await api.store_webhook(user)
+    body = {"json": {"url": OTHER_URL}} if method == "PUT" else {}
+    started = datetime.now(timezone.utc)
+    assert (await api.http.request(method, PATH + path, **body)).status_code == 200
+    wait = (await api.webhook(user)).next_attempt_at - started
+    assert timedelta(seconds=300) <= wait < timedelta(seconds=330)
 
 
 async def test_a_character_sold_during_the_save_gets_no_webhook(api, httpx_mock):

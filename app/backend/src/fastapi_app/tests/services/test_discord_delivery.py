@@ -19,6 +19,7 @@ from fastapi_app.core import token_cipher
 from fastapi_app.core.config import settings
 from fastapi_app.models import Notification, User
 from fastapi_app.services import discord_webhook_service
+from fastapi_app.tests.db_locks import wait_until_blocked
 from fastapi_app.tests.services.discord_delivery_world import DeliveryWorld
 
 pytestmark = pytest.mark.asyncio
@@ -183,6 +184,26 @@ async def test_a_longer_reset_after_delays_the_next_send(world):
     await world.alert(user, 1)
     await world.tick()
     assert _seconds(world, (await world.webhook(user)).next_attempt_at) == 300
+
+
+@pytest.mark.parametrize(
+    "status, headers",
+    [
+        (429, {"Retry-After": "700", "X-RateLimit-Scope": "user"}),
+        (200, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "700"}),
+    ],
+)
+async def test_discords_wait_starts_when_it_answers(world, status, headers):
+    user = await world.user()
+    await world.alert(user)
+
+    def answer_slowly(_request):
+        world.now += timedelta(seconds=4)
+        return httpx.Response(status, headers=headers)
+
+    world.answer = answer_slowly
+    await world.tick()
+    assert _seconds(world, (await world.webhook(user)).next_attempt_at) == 700
 
 
 async def test_the_longest_waiting_webhook_goes_first(world):
@@ -538,6 +559,33 @@ async def test_a_late_answer_for_a_replaced_webhook(world, status, state):
         assert await world.states(user) == ["delivered"]
 
 
+async def test_a_404_waits_for_a_replacement_that_is_being_saved(world):
+    """Without the row lock it would read the old webhook, then disable the new one."""
+    user = await world.user()
+    await world.alert(user)
+    async with world.sessions.begin() as db:
+        claim = await world.service._claim_next(db, world.now)
+    replacement = token_cipher.encrypt_token("300000000000000003/NEW-fake-token-" + "z" * 40)
+
+    async def record():
+        async with world.sessions.begin() as db:
+            gone = delivery.SendResult(delivery.SendOutcome.GONE)
+            await world.service._record(db, claim, gone)
+
+    async with world.sessions() as saving:
+        await discord_webhook_service._store_webhook(
+            saving, user.id, user.owner_hash, replacement, "0003",
+            delivery.SendResult(delivery.SendOutcome.DELIVERED),
+        )
+        recording = asyncio.create_task(record())
+        await wait_until_blocked(world.sessions)
+        await saving.commit()
+    await asyncio.wait_for(recording, 10)
+    webhook = await world.webhook(user)
+    assert (webhook.id_hint, webhook.status, webhook.last_failure) == ("0003", "active", None)
+    assert await world.states(user) == ["pending"]
+
+
 async def test_a_webhook_removed_while_sending_stays_removed(world):
     user = await world.user()
     await world.alert(user)
@@ -731,6 +779,35 @@ async def test_three_different_failing_webhooks_pause_delivery(world):
     await world.tick(60)
     assert len(world.posts) == 7
     assert [await world.states(user) for user in users] == [["delivered"]] * 4
+
+
+async def _fail_around(world, third: dict, third_status: int = 500, **headers):
+    """Four webhooks in one tick: two fail, the third is special, the fourth fails."""
+    start = world.now - timedelta(hours=1)
+    for number in range(1, 5):
+        fields = third if number == 3 else {}
+        due = start + timedelta(minutes=number)
+        await world.alert(await world.user(number, next_attempt_at=due, **fields), number)
+    world.answer = lambda request: httpx.Response(
+        third_status if "-3-" in request.url.path else 500, headers=headers
+    )
+    await world.tick()
+
+
+@pytest.mark.parametrize(
+    "status, headers", [(204, {}), (404, {}), (400, {}), (429, {"X-RateLimit-Scope": "user"})]
+)
+async def test_an_answer_from_discord_breaks_a_run_of_failures(world, status, headers):
+    await _fail_around(world, {}, status, **headers)
+    assert len(world.posts) == 4
+    assert not world.pause.is_active()
+
+
+async def test_an_unreadable_webhook_does_not_break_a_run_of_failures(world):
+    """Nothing was sent, so it says nothing about whether Discord answers."""
+    await _fail_around(world, {"credential_ciphertext": "unreadable"})
+    assert len(world.posts) == 3
+    assert world.pause.is_active()
 
 
 async def test_one_broken_webhook_does_not_pause_the_rest(world):
