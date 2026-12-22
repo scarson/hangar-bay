@@ -36,8 +36,26 @@
 - **Slice 2, cases the plan left open:** an empty page 1 that advertises more pages restarts the sweep. Any other unusable page (5xx after retries, 403, invalid JSON, missing `X-Pages`) fails the region at once, since reading 31 good pages again would only add load.
 - **Slice 2, decision 1:** unanswered, so the ETag cache methods and their tests stay, with no caller in production code.
 - **Slice 2, project guides not edited:** the "Aggregation pipeline" bullet in `CLAUDE.md` and `AGENTS.md` still says ETag and Valkey caching avoid refetching unchanged pages, which this slice makes untrue. Those files are Sam's to change.
+- **Slice 3, the item reserve is enforced by the client:** the slice says to check between contracts whether the reserve is reached. One contract may take 300 s, the whole reserve, so a fetch begun just before the limit could leave no time for type lookups. During item fetching the client's own deadline is therefore moved earlier by the reserve. The loop stops on any `ESIWorkStoppedError`, so Slice 4's governor error stops it without a further change.
+- **Slice 3, addition for a stop during type lookups:** a contract whose item types could not be looked up in time is left out of the write and fetched again next run. Before, its items would have been written with empty names and categories over good ones, and a `COMPLETED` row marked incomplete. This is the per-contract form of what Slice 5b plans per batch.
+- **Slice 3, addition for cancelled runs:** a deploy stops the scheduler, which cancels a run in progress. That run left no outcome, no duration and no closing log line. It is now recorded as a failure, or as what it was if its commit had already finished. A commit that was interrupted counts as a failure, because its result is not known. A cancellation that arrives while the lock is being taken now releases the lock, which could otherwise have blocked ingestion for 65 minutes.
+- **Slice 3, name resolution:** `resolve_ids_to_names` stops with one warning when time runs out, instead of logging an error for each remaining chunk. Names already stored are kept.
 
 ### Discoveries
+
+- **Worst-case times after Slice 3, at the hourly interval.** "Without the run's deadline" means with the 60 s attempt limit alone.
+
+  | Work | Without the run's deadline | With it |
+  |---|---|---|
+  | One request: 3 attempts of 60 s and 2 waits of up to 60 s | 300 s | 300 s |
+  | One contract's items, per page | 300 s | Cut off 2400 s into the run |
+  | The Forge (32 pages): 3 sweeps, each up to 33 requests and a 32 s expiry wait | 29,796 s | Cut off 2700 s into the run |
+  | The same with healthy responses of about 35 s a sweep, torn each time | 201 s | 201 s |
+  | All ESI work in a run | No limit | 2700 s |
+
+  A run's last ESI call therefore ends 900 s before the next run is due and 1200 s before the 3900 s lock TTL. Database time and Valkey reads are not limited until Slice 5b. A run whose database work outlasts the 1200 s loses its lock, and only `max_instances=1` then prevents overlap.
+- **A version-bump resweep now takes about three hourly runs.** Some 80 minutes of fetching at 2400 s less the sweep per run. Item filters report partial coverage for that long. Contracts are fetched in ESI's order, oldest first, so a contract listed during a resweep can wait two or three hours to be recognised as a ship. Slice 5b's never-enriched-first order fixes that; until then, avoid a bump.
+- **Existing defect, not fixed here:** when ESI itself fails a type or group lookup, the item is still written with an empty name and category over stored ones, until a later run repairs it. It happens only to contracts being fetched again.
 
 - **Existing defect, not fixed by any slice:** the HTTP client that user requests share (`core/http_client.py`) sends no `X-Compatibility-Date`, so watchlist adds are answered at ESI's oldest published date (pitfall ESI-4, the compatibility-date floor). Only ingestion's own client sends the header. Fix it separately.
 - **The Slice 1 stages do not add up to the run.** No stage covers name and station resolution, the already-enriched lookup, taxonomy names, the status updates or the commit. Slice 5b's gate reads `sweep + persist_contracts`, but discovery also resolves names and stations, so compare the stage lines with the run's duration before sizing its budget.
