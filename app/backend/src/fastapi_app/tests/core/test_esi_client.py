@@ -19,8 +19,10 @@ item reader decides completeness from the status, headers and body of each one.
 The request-counting section uses the same controlled transport and reads the counter
 back from the Prometheus registry. The region-sweep section scripts the exact pages ESI
 serves, in order, because what matters there is which generation each one came from.
+The deadline section moves a clock by hand, so its waits and time limits cost nothing.
 """
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -32,6 +34,7 @@ import httpx
 import pytest
 
 from fastapi_app.core.config import Settings
+from fastapi_app.core.deadline import Deadline
 from fastapi_app.core.esi_client_class import (
     RATE_LIMIT_SLEEP_CEILING,
     ESIClient,
@@ -39,7 +42,12 @@ from fastapi_app.core.esi_client_class import (
     esi_outcome_label,
     esi_route_label,
 )
-from fastapi_app.core.exceptions import ESIRequestFailedError, ESISweepInconsistentError
+from fastapi_app.core.exceptions import (
+    ESIDeadlineExceededError,
+    ESIRequestFailedError,
+    ESISweepInconsistentError,
+)
+from fastapi_app.tests.clock_double import Clock
 from fastapi_app.tests.metric_samples import label_values, metric_value
 
 pytestmark = pytest.mark.asyncio
@@ -1792,3 +1800,207 @@ async def test_without_last_modified_or_a_usable_lifetime_the_sweep_still_comple
     outcome, _ = await _sweep(script)
 
     assert outcome == [11, 12]
+
+
+# --- deadlines: no call outlasts the time its owner gave it ------------------
+# httpx limits each read, not the whole response, so a server that keeps trickling bytes
+# holds an attempt open for as long as it likes. And a wait ESI asks for can be longer
+# than the caller has left. Only `Deadline` reads the hand-moved clock in these tests.
+
+ESI_SLEEP = "fastapi_app.core.esi_client_class.asyncio.sleep"
+
+
+async def _never_answers(request: httpx.Request) -> httpx.Response:
+    await asyncio.Event().wait()
+
+
+def _refuse_connection(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("refused", request=request)
+
+
+@pytest.mark.parametrize(
+    "respond, wait, attempts_counted",
+    [
+        (lambda request: httpx.Response(429, headers={"Retry-After": "50"}), 50, "rate_limited"),
+        (lambda request: httpx.Response(420), 0.5, "rate_limited"),
+        (lambda request: httpx.Response(503), 0.5, "server_error"),
+        (_refuse_connection, 0.5, "network_error"),
+    ],
+    ids=["retry-after", "rate-limit-backoff", "server-error-backoff", "network-error-backoff"],
+)
+@pytest.mark.parametrize("seconds_short", [0, 0.1, 30])
+async def test_a_wait_that_cannot_end_before_the_deadline_is_not_started(
+    monkeypatch, respond, wait, attempts_counted, seconds_short
+):
+    """Sleeping first and failing afterwards would spend the caller's time for nothing."""
+    Clock(monkeypatch)
+    before = _request_counts()
+    sleep = AsyncMock()
+    deadline = Deadline.after(max(wait - seconds_short, 0.01))
+
+    async with _client_over(respond, deadline=deadline) as client:
+        with patch(ESI_SLEEP, new=sleep), pytest.raises(ESIDeadlineExceededError):
+            await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    sleep.assert_not_awaited()
+    assert _counted_since(before) == {("contract_items", attempts_counted): 1}
+
+
+async def test_a_wait_the_deadline_has_room_for_is_slept_in_full(monkeypatch):
+    clock = Clock(monkeypatch)
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        clock.advance(seconds)
+
+    responses = [
+        httpx.Response(429, headers={"Retry-After": "50"}),
+        httpx.Response(200, json=[ITEM_ROWS[0]], headers={"X-Pages": "1"}),
+    ]
+    async with _client_over(
+        lambda request: responses.pop(0), deadline=Deadline.after(51)
+    ) as client:
+        with patch(ESI_SLEEP, new=sleep):
+            assert await client.get_contract_items(ITEM_CONTRACT_ID) == [ITEM_ROWS[0]]
+
+    assert slept == [50]
+
+
+async def test_a_sweep_does_not_wait_for_an_expiry_past_its_deadline(monkeypatch):
+    """Holding a sweep until its list is replaced is a wait like any other, and running
+    out of time is not an inconsistency: starting again would meet the same deadline."""
+    Clock(monkeypatch)
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.params["page"])
+        return _contract_page([1], 2, fresh_for=10)
+
+    sleep = AsyncMock()
+    async with _client_over(respond, deadline=Deadline.after(12)) as client:
+        with patch(ESI_SLEEP, new=sleep), pytest.raises(ESIDeadlineExceededError):
+            await client.get_public_contracts(SWEEP_REGION)
+
+    sleep.assert_not_awaited()
+    assert requests == ["1"]
+
+
+async def test_a_response_that_never_finishes_is_cut_off_and_retried(monkeypatch, caplog):
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.ESI_ATTEMPT_TIMEOUT_SECONDS", 0.01)
+    before = _request_counts()
+    attempts = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        if len(attempts) == 1:
+            return await _never_answers(request)
+        return httpx.Response(200, json=[ITEM_ROWS[0]], headers={"X-Pages": "1"})
+
+    async with _client_over(respond) as client:
+        with patch(ESI_SLEEP, new=AsyncMock()):
+            assert await client.get_contract_items(ITEM_CONTRACT_ID) == [ITEM_ROWS[0]]
+
+    assert _counted_since(before) == {
+        ("contract_items", "network_error"): 1,
+        ("contract_items", "ok"): 1,
+    }
+    assert _loud_messages(caplog) == [
+        f"Network error for /v1/contracts/public/items/{ITEM_CONTRACT_ID}/?page=1 on attempt "
+        "1/3: No complete response within 0.01s"
+    ]
+
+
+async def test_an_attempt_is_cut_off_at_the_deadline_and_not_retried():
+    before = _request_counts()
+
+    async with _client_over(_never_answers, deadline=Deadline.after(0.02)) as client:
+        with patch(ESI_SLEEP, new=AsyncMock()), pytest.raises(ESIDeadlineExceededError):
+            await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    assert _counted_since(before) == {("contract_items", "network_error"): 1}
+
+
+async def test_the_attempt_limit_is_a_minute_or_the_time_left_if_that_is_less(monkeypatch):
+    Clock(monkeypatch)
+    limits = []
+    real_timeout = asyncio.timeout
+
+    def recording_timeout(seconds):
+        limits.append(seconds)
+        return real_timeout(seconds)
+
+    monkeypatch.setattr(
+        "fastapi_app.core.esi_client_class.asyncio.timeout", recording_timeout
+    )
+    async with _client_over(lambda request: httpx.Response(204)) as client:
+        for deadline in (None, Deadline.after(61), Deadline.after(59)):
+            client.deadline = deadline
+            await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    assert limits == [60, 60, 59]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda client: client.get_public_contracts(SWEEP_REGION),
+        lambda client: client.get_contract_items(ITEM_CONTRACT_ID),
+        lambda client: client.get_universe_type(587),
+        lambda client: client.resolve_names(["Rifter"]),
+    ],
+    ids=["region", "items", "type", "names-to-ids"],
+)
+async def test_no_attempt_starts_after_the_deadline(monkeypatch, call):
+    clock = Clock(monkeypatch)
+    before = _request_counts()
+    requests = []
+
+    async with _client_over(requests.append, deadline=Deadline.after(5)) as client:
+        clock.advance(5)
+        with pytest.raises(ESIDeadlineExceededError):
+            await call(client)
+
+    assert requests == []
+    assert _counted_since(before) == {}
+
+
+async def test_name_resolution_stops_at_the_deadline_with_the_names_it_has(monkeypatch, caplog):
+    """Names are kept from earlier runs, so a missing one costs little. The chunks left
+    over must not each log an error for a request nobody made."""
+    clock = Clock(monkeypatch)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        clock.advance(6)
+        return httpx.Response(
+            200, json=[{"id": i, "name": f"Name {i}"} for i in json.loads(request.content)]
+        )
+
+    async with _client_over(respond, deadline=Deadline.after(10)) as client:
+        names = await client.resolve_ids_to_names(list(range(1, 4501)))
+
+    assert names == {i: f"Name {i}" for i in range(1, 2001)}
+    assert _loud_messages(caplog) == [
+        "Name resolution stopped with 2500 of 4500 ids left: ESI request failed with "
+        "status 0: No time left to request /v3/universe/names/"
+    ]
+
+
+async def test_cancelling_an_attempt_is_not_mistaken_for_a_timeout():
+    """A shutdown cancels the run mid-request. Reading that as a slow response would
+    retry it, and the run would outlive the shutdown."""
+    before = _request_counts()
+    started = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        started.set()
+        return await _never_answers(request)
+
+    async with _client_over(respond, deadline=Deadline.after(30)) as client:
+        call = asyncio.create_task(client.get_contract_items(ITEM_CONTRACT_ID))
+        await started.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    assert _counted_since(before) == {}

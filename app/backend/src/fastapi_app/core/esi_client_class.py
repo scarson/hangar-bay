@@ -12,7 +12,13 @@ from email.utils import parsedate_to_datetime
 import httpx
 import redis.asyncio as aioredis
 
-from .exceptions import ESIRequestFailedError, ESISweepInconsistentError
+from .deadline import Deadline
+from .exceptions import (
+    ESIDeadlineExceededError,
+    ESIRequestFailedError,
+    ESISweepInconsistentError,
+    ESIWorkStoppedError,
+)
 from .config import Settings
 from .metrics import esi_requests_total
 
@@ -24,6 +30,10 @@ RATE_LIMIT_STATUSES = frozenset({420, 429})
 
 # ESI's error-limit window is 60s; nothing legitimate asks a caller to wait longer.
 RATE_LIMIT_SLEEP_CEILING = 60.0
+
+# The most one attempt may take from sending the request to reading the last byte. httpx's
+# own limits apply to each read, so a response arriving in a trickle never meets them.
+ESI_ATTEMPT_TIMEOUT_SECONDS = 60.0
 
 # TTL for a page whose response describes no freshness lifetime we can read.
 DEFAULT_CACHE_TTL_SECONDS = 600
@@ -247,6 +257,7 @@ class ESIClient:
         redis_client: Optional[aioredis.Redis] = None,
         rate_limit_wait_budget: float = RATE_LIMIT_SLEEP_CEILING,
         caller: str = "ingestion",
+        deadline: Optional[Deadline] = None,
     ):
         self.settings = settings
         self._http_client = http_client
@@ -264,6 +275,11 @@ class ESIClient:
         self.rate_limit_wait_budget = rate_limit_wait_budget
         # Who this client's requests are counted for: "ingestion" or "request".
         self.caller = caller
+        # When every call this client makes must be over, retries and waits included. One
+        # allowance shared by them all, not one each. None sets no limit beyond the
+        # attempt's own. A client that outlives one piece of work has it reassigned by the
+        # job that owns it, which is safe only because no other work uses that client.
+        self.deadline = deadline
 
     @property
     def http_client(self) -> httpx.AsyncClient:
@@ -486,7 +502,7 @@ class ESIClient:
         wait = _expiry_wait_seconds(response.headers)
         if total_pages > 1 and wait is not None:
             # Once only: a lifetime that never moves on must not stall ingestion.
-            await asyncio.sleep(wait)
+            await self._sleep(wait)
             response = await self._get_with_transient_retry(first_page)
             contracts, total_pages = self._read_page(response, "region")
         if not contracts and total_pages > 1:
@@ -611,19 +627,46 @@ class ESIClient:
         if wait > self.rate_limit_wait_budget:
             return exc, True
         if attempt < max_retries - 1:
-            await asyncio.sleep(wait)
+            await self._sleep(wait)
         return exc, False
+
+    async def _sleep(self, seconds: float) -> None:
+        """Wait, or raise at once when the deadline would arrive first."""
+        if self.deadline is not None and seconds >= self.deadline.remaining():
+            raise ESIDeadlineExceededError(
+                message=f"A wait of {seconds:g}s would outlast the deadline"
+            )
+        await asyncio.sleep(seconds)
 
     async def _send(
         self, path: str, send: Callable[[], Awaitable[httpx.Response]]
     ) -> httpx.Response:
-        """Issue one HTTP attempt and count it, leaving its response or error untouched."""
+        """Issue one HTTP attempt within the time allowed for it, and count it.
+
+        Its response or error is passed on untouched. An attempt cut off by its own limit
+        raises httpx.ReadTimeout, like any other slow response. One cut off by the
+        deadline, or not begun because none of it was left, raises
+        ESIDeadlineExceededError, which no caller here retries.
+        """
         route = esi_route_label(path)
+        time_left = math.inf if self.deadline is None else self.deadline.remaining()
+        if time_left <= 0:
+            raise ESIDeadlineExceededError(message=f"No time left to request {path}")
         try:
-            response = await send()
+            async with asyncio.timeout(min(ESI_ATTEMPT_TIMEOUT_SECONDS, time_left)):
+                response = await send()
         except httpx.RequestError:
             esi_requests_total.labels(route, self.caller, "network_error").inc()
             raise
+        except TimeoutError as error:
+            esi_requests_total.labels(route, self.caller, "network_error").inc()
+            if time_left <= ESI_ATTEMPT_TIMEOUT_SECONDS:
+                raise ESIDeadlineExceededError(
+                    message=f"Request to {path} was cut off at the deadline"
+                ) from error
+            raise httpx.ReadTimeout(
+                f"No complete response within {ESI_ATTEMPT_TIMEOUT_SECONDS:g}s"
+            ) from error
         esi_requests_total.labels(
             route, self.caller, esi_outcome_label(response.status_code)
         ).inc()
@@ -673,7 +716,7 @@ class ESIClient:
                 last_exception = e
                 logger.warning(f"Network error for {path} on attempt {attempt + 1}/{max_retries}: {e}")
             if attempt < max_retries - 1:
-                await asyncio.sleep(backoff_factor * (2 ** attempt))
+                await self._sleep(backoff_factor * (2 ** attempt))
 
         if last_exception is not None:
             if isinstance(last_exception, httpx.HTTPStatusError):
@@ -765,6 +808,12 @@ class ESIClient:
                 response.raise_for_status()
                 for item in response.json():
                     resolved_names[item['id']] = item['name']
+            except ESIWorkStoppedError as e:
+                logger.warning(
+                    "Name resolution stopped with %s of %s ids left: %s",
+                    len(unique_ids) - i, len(unique_ids), e,
+                )
+                break
             except httpx.HTTPStatusError as e:
                 logger.error(f"ESI ID resolution failed for chunk starting with {chunk[0]}: {e}")
                 continue
