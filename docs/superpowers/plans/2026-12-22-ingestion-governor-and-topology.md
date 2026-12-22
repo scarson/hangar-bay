@@ -42,6 +42,13 @@
 - **Slice 3, addition for a stop during type lookups:** a contract whose item types could not be looked up in time is left out of the write and fetched again next run. Before, its items would have been written with empty names and categories over good ones, and a `COMPLETED` row marked incomplete. This is the per-contract form of what Slice 5b plans per batch.
 - **Slice 3, addition for cancelled runs:** a deploy stops the scheduler, which cancels a run in progress. That run left no outcome, no duration and no closing log line. It is now recorded as a failure, or as what it was if its commit had already finished. A commit that was interrupted counts as a failure, because its result is not known. A cancellation that arrives while the lock is being taken now releases the lock, which could otherwise have blocked ingestion for 65 minutes.
 - **Slice 3, name resolution:** `resolve_ids_to_names` stops with one warning when time runs out, instead of logging an error for each remaining chunk. Names already stored are kept.
+- **Slice 4, a failed lookup no longer erases stored names (fix ahead of the slice):** when ESI failed a type or group lookup, the item was written with an empty name and category over stored ones, and its contract's items were fetched again on every run. Now a failed lookup keeps the stored values, and the contract stays `ENRICHMENT_INCOMPLETE` so that only the lookup is retried, once per type per run. Lookups that succeed still overwrite, empty answers included: a type that stops being a ship loses the label.
+
+  *Design choice.* Which contracts already have their items stored is remembered in the aggregation service, not in the database. After a restart, each such contract is fetched once more. That was chosen because it changes no stored meaning, so any earlier release can take over. Three alternatives were rejected:
+
+  - Stamping `enrichment_version` on incomplete rows survives restarts, but existing tests deliberately pin that column as "enriched at this version".
+  - Marking the contract `COMPLETED` after a 404 stops the retries, but the item stays nameless if CCP later serves the type.
+  - A retry limit needs the columns of Slice 5b-schema. Slice 5b should replace the in-memory set with them.
 
 ### Discoveries
 
@@ -57,7 +64,6 @@
 
   The deadline covers every attempt of a sweep and its waits; a restart does not renew it. A run's last ESI call therefore ends 900 s before the next run is due and 1200 s before the 3900 s lock TTL. Database time and Valkey reads are not limited until Slice 5b. A run whose database work outlasts the 1200 s loses its lock, and only `max_instances=1` then prevents overlap.
 - **A version-bump resweep now takes about three hourly runs.** Some 80 minutes of fetching at 2400 s less the sweep per run. Item filters report partial coverage for that long. Contracts are fetched in ESI's order, oldest first, so a contract listed during a resweep can wait two or three hours to be recognised as a ship. Slice 5b's never-enriched-first order fixes that; until then, avoid a bump.
-- **Existing defect, not fixed here:** when ESI itself fails a type or group lookup, the item is still written with an empty name and category over stored ones, until a later run repairs it. It happens only to contracts being fetched again.
 - **Existing defect, not fixed by any slice:** the HTTP client that user requests share (`core/http_client.py`) sends no `X-Compatibility-Date`, so watchlist adds are answered at ESI's oldest published date (pitfall ESI-4, the compatibility-date floor). Only ingestion's own client sends the header. Fix it separately.
 - **The Slice 1 stages do not add up to the run.** No stage covers name and station resolution, the already-enriched lookup, taxonomy names, the status updates or the commit. Slice 5b's gate reads `sweep + persist_contracts`, but discovery also resolves names and stations, so compare the stage lines with the run's duration before sizing its budget.
 - **A route-wide 403 or 404 on item reads counts as `gone`, not `failed`.** The sign of either wholesale fault is `item_fetches_complete=0` beside a large `gone` or `failed`.
