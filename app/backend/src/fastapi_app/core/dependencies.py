@@ -41,6 +41,7 @@ async def get_http_client(request: Request) -> httpx.AsyncClient:
 
 
 async def get_esi_client(
+    request: Request,
     settings: Settings = Depends(get_settings),
     http_client: httpx.AsyncClient = Depends(get_http_client),
     redis_client: Redis = Depends(get_cache),
@@ -59,4 +60,6 @@ async def get_esi_client(
         rate_limit_wait_budget=1.0,
         caller="request",
         deadline=Deadline.after(REQUEST_DEADLINE_SECONDS),
+        # Shared with ingestion. Absent where the lifespan has not run, as in tests.
+        governor=getattr(request.app.state, "esi_governor", None),
     )

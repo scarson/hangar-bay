@@ -11,6 +11,7 @@ from sqlalchemy import select
 from fastapi_app.main import app as real_app
 from fastapi_app.models import WatchlistItem
 from fastapi_app.core.config import settings
+from fastapi_app.core.esi_governor import EsiGovernor
 from fastapi_app.tests.clock_double import Clock
 
 
@@ -192,6 +193,25 @@ async def test_add_esi_type_429_is_502_rate_limit(authed_user, httpx_mock, db_se
         resp = await client.post("/me/watchlist-items/", json={"type_id": 587})
     assert resp.status_code == 502
     assert resp.json()["detail"] == "ESI is rate-limiting requests; try again shortly"
+    assert (await db_session.execute(select(WatchlistItem))).first() is None
+
+
+@pytest.mark.parametrize("identifier", [{"type_id": 587}, {"type_name": "Rifter"}])
+@pytest.mark.asyncio
+async def test_add_while_the_error_budget_is_spent_is_502_without_asking_esi(
+    authed_user, httpx_mock, db_session, monkeypatch, identifier
+):
+    """One more request would only be refused, and count against everyone's budget."""
+    user, client = authed_user
+    governor = EsiGovernor()
+    governor.observe("contract_items", 420, {})
+    monkeypatch.setattr(real_app.state, "esi_governor", governor, raising=False)
+
+    resp = await client.post("/me/watchlist-items/", json=identifier)
+
+    assert resp.status_code == 502
+    assert resp.json()["detail"] == "ESI is rate-limiting requests; try again shortly"
+    assert httpx_mock.get_requests() == []
     assert (await db_session.execute(select(WatchlistItem))).first() is None
 
 
