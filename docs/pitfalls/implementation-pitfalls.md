@@ -455,7 +455,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for stationâ†
 
 **The Flaw:** `X-Esi-Error-Limit-Remain` looks like one number for our address, but ESI's servers count separately. Code that keeps the latest value lets a server that saw no errors hide another that is about to refuse.
 
-**Why It Matters:** Past 100 errors in a minute ESI answers 420, by its documentation on every route, and persistent offenders can be banned. The error budget is shared by ingestion and user requests, so ingestion can make a watchlist add fail.
+**Why It Matters:** Past 100 errors in a minute ESI answers 420 on every route, according to its documentation. The error budget is shared by ingestion and user requests, so ingestion can make a watchlist add fail.
 
 **The Fix:**
 *   Keep the **lowest** figure reported within one window. `EsiGovernor` (`core/esi_governor.py`) does this; do not read the headers anywhere else.
@@ -464,7 +464,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for stationâ†
 *   A 420 has no `Retry-After`. Wait for `X-Esi-Error-Limit-Reset`; retrying sooner is refused again.
 *   Treat `ESIBudgetExhaustedError` as "not asked", like a deadline: it says nothing about the contract or type.
 
-**Where It Bit Us:** Found while building the governor on 2026-12-22, before release. Within 10 seconds of one window, live responses reported 98, 99 and 100 left, in no order. The plan had said to store the latest figure.
+**Where It Bit Us:** Found while building the governor on 2026-12-22, before release. Within 10 seconds of one window, live responses reported 98, 99 and 100 left, in no order. That each server keeps its own count is our reading of those figures; CCP does not document it. The plan had said to store the latest figure.
 
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
