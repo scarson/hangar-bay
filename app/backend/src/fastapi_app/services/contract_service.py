@@ -407,9 +407,10 @@ async def _count_distinct_contracts(db: AsyncSession, query) -> int:
 
 # The share of the live item-bearing corpus that must be enriched at the current
 # version before the item-level filters are offered. Short of 1.0 because a resweep
-# finishes contract by contract and a handful of contracts whose ESI item fetch keeps
-# failing would otherwise hold the whole surface shut indefinitely.
-_ENRICHMENT_READINESS_RATIO = 0.99
+# finishes contract by contract, contracts are listed before their items are fetched, and
+# those whose ESI item fetch keeps failing would otherwise hold the whole surface shut
+# indefinitely.
+_ENRICHMENT_READINESS_RATIO = 0.95
 
 
 def _count_under_ships_filter(
