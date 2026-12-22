@@ -123,20 +123,26 @@ notes and commit messages.
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
 | 0 — Falsify or confirm the data source | ✅ Closed | `733e7b1` | Task 0.1 done in [edge-list findings PR #185](https://github.com/scarson/hangar-bay/pull/185), merge `793b16f`. Task 0.2 superseded: Sam decided the question it was to inform |
-| 1 — Solar-system map and jump counts | ⬜ Not started | — | |
-| 2 — Storage and ingestion | ⬜ Not started | — | |
-| 3 — API surface | ⬜ Not started | — | |
-| 4 — Courier tab | ⬜ Not started | — | |
+| 1 — Solar-system map and jump counts | ✅ Built 2026-12-22, unmerged | `fbe5b0a`, `c9bf072` | Search, loader, file format and crawl. The crawl has run on one constellation only |
+| 2 — Storage and ingestion | ✅ Built 2026-12-22, unmerged | `b3d3897` | Migration `e48b5d2096c1`, on `a7c44d19e582` |
+| 3 — API surface | ✅ Built 2026-12-22, unmerged | `faf525a` | |
+| 4 — Courier tab | ✅ Built 2026-12-22, unmerged | `0019306`, `558b1e8` | Shows "—" in both columns until Phase 5 |
 | 5 — Full crawl and acceptance | ⛔ Needs Sam | — | Needs a User-Agent contact that is Sam's to choose |
 
 ### Deviations
 - 2026-12-22: Phases 1 and 2 reworked for [Decision 1's outcome](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22): a map crawled from ESI replaces the vendored Fuzzwork CSVs.
 - 2026-12-22: [Task 2.1](#task-21-schema) stores the two counts Decision 3 names; the ratio and the tier are derived on read instead of stored.
 - 2026-12-22: Task 1.4's comparison against ESI's `/route/` is dropped. It existed to validate a third party's edge list; the edges now come from CCP, and [Phase 5](#phase-5--full-crawl-and-acceptance) checks known distances instead.
+- 2026-12-22: [Task 1.3](#task-13-the-esi-crawl)'s tests are all in `test_generate.py`, run through the command line against the in-memory ESI in `fake_esi.py`; there is no separate `test_esi_source.py`.
+- 2026-12-22: Tasks 4.1 and 4.2 landed as one commit, `0019306`, so that no commit shows a distance without its tier.
 
 ### Discoveries
 - 2026-09-05: [Task 0.1's edge-list findings](#task-01-obtain-and-check-the-adjacency-edge-list) were already merged; the plan's unstarted status did not reflect that evidence.
 - 2026-09-05: [Task 0.2's live-population access prerequisite](#task-02-measure-whether-the-denominator-choice-actually-reorders-anything) remains unmet; the public list response does not establish the required frozen courier population.
+- 2026-12-22: **Open.** The crawl's ESI routes are not in the drift monitor (`app/backend/tools/esi_spec_monitor/manifest.py`). Adding them means regenerating its snapshot over the network. The crawl fails with a clear message if the routes are gone, so this affects early warning, not correctness.
+- 2026-12-22: **Open, a design choice for Sam.** The two columns make the courier table 1,250px wide in a container of at most 1,082px, so Deadline and Time left need a horizontal scroll at every desktop width (measured with the e2e fixtures at 1280 to 1920; it was 989px and fitted from 1440 up). [Task 4.2](#task-42-per-row-security-tier-disclosure) forbids restyling the existing columns. Narrowing Route, or hiding Collateral and Volume (the detail page has both), would recover the space.
+- 2026-12-22: "Leaves high-sec" also labels routes that begin and end outside high-sec, where it reads oddly. The distance and the tier are still right.
+- 2026-12-22: Existing flake, not from this work: the first test to render a route in `pages.test.tsx` and `a11y.test.tsx` can exceed Testing Library's one-second wait on a heavily loaded machine. It fails the same way on `faf525a`, before any frontend change.
 
 ---
 
@@ -277,7 +283,8 @@ the same defect as a suppressed one.
 
 ## Phase 1 — Solar-system map and jump counts
 
-**Execution Status:** ⬜ Not started.
+**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`fbe5b0a`, `c9bf072`); not yet
+merged, no pull request opened.
 
 Three parts that meet only at a file, so the source can change without touching the rest:
 
@@ -352,11 +359,15 @@ Requirements, each with a test against a mock transport:
 **Prove it on one constellation only**, under 100 requests, output to a scratch directory. Do NOT run
 `--all`.
 
+**Done 2026-12-22** on constellation 20000020 (Kimotoro): 40 requests, 7 systems, 9 links. The loader
+refused the result as a partial map, as it should.
+
 ---
 
 ## Phase 2 — Storage and ingestion
 
-**Execution Status:** ⬜ Not started.
+**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`b3d3897`); not yet
+merged, no pull request opened.
 
 ### Task 2.1: Schema
 
@@ -408,7 +419,8 @@ existed; and ingestion with no map at all.
 
 ## Phase 3 — API surface
 
-**Execution Status:** ⬜ Not started.
+**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`faf525a`); not yet
+merged, no pull request opened.
 
 ### Task 3.1: Expose the fields and the sorts
 
@@ -474,7 +486,8 @@ change, the service change, the tests, and both regenerated files:
 
 ## Phase 4 — Courier tab
 
-**Execution Status:** ⬜ Not started.
+**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`0019306`, `558b1e8`); not yet
+merged, no pull request opened.
 
 ### Task 4.1: The jumps and ISK/jump cells
 
