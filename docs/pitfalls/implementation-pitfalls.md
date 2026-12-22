@@ -26,12 +26,12 @@ This document serves three audiences. Start here, then go directly to the sectio
 
 | § | Section | You're working on... | Entries | Checklist |
 |---|---------|---------------------|---------|-----------|
-| 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
+| 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, FASTAPI-4, PROXY-1 | §1.C |
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5 | §4.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift — or any outbound request whose URL holds a secret | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, HTTPX-1 | §4.C |
 | 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6 | §5.C |
-| 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
+| 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, what the screen claims while they disagree, and where a submitted secret stays behind | WEB-1, WEB-2, WEB-3 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
 | A | [Historical Changelog](#appendix-a-historical-changelog) | Provenance, validation dates, review process meta-observations | — | — |
 | B | [Unified Summary Table](#appendix-b-unified-summary-table) | All pitfalls at a glance, with severity and status | — | — |
@@ -89,12 +89,25 @@ This document serves three audiences. Start here, then go directly to the sectio
 
 ---
 
+### FASTAPI-4: Our 422 responses echo the request body
+
+**The Flaw:** `validation_exception_handler` in `main.py` returns `exc.errors()`, as FastAPI does by default, and every Pydantic error entry carries the rejected `input`. For a missing or misnamed field, that input is the **whole body**.
+
+**Why It Matters:** An endpoint that accepts a credential sends it straight back when the client gets a field name wrong. From there it reaches browser consoles, error trackers and proxy logs. `SecretStr` does not help: validation failed before the value was wrapped.
+
+**The Fix:** A router that accepts a credential uses a `route_class` that re-raises `RequestValidationError` with only `type`, `loc` and `msg` of each error. `SecretBodyRoute` in `api/discord_webhook.py` does this. Test with a wrong field name, a wrong type and malformed JSON, and assert on the whole response text.
+
+**Where It Bit Us:** Found and confirmed locally while designing Discord alert delivery (2026-12-22), before any endpoint accepted a secret. Pinned by `tests/api/test_discord_webhook.py`.
+
+---
+
 ### §1.C — Review Checklist
 
 - [ ] **Query-param models use `Annotated[Model, Query()]`, not `Depends(Model)`** — confirm non-scalar fields (e.g. `List[int]`) bind to query params, not the GET body (FASTAPI-1)
 - [ ] **Every filter param the schema accepts is actually applied by the service layer** — known-inert params are explicitly marked in the schema description (FASTAPI-2)
 - [ ] **Clients call schema paths verbatim, including trailing slashes** — the openapi-fetch `baseUrl` owns the `/api/v1` prefix; no bare-path request 307-escapes the proxy (PROXY-1)
 - [ ] **Response-schema optionality is at least as permissive as the column, which is at least as permissive as the upstream `required` array** — a stricter response field 500s the entire page a NULL lands on, not just its row (FASTAPI-3)
+- [ ] **A router that accepts a credential strips `input` from its validation errors** — the app's 422 handler echoes the request body (FASTAPI-4)
 
 ---
 
@@ -432,6 +445,18 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Stands:** **Resolved** in `app/frontend/web/src/features/contracts/filters.ts` (`toNumber`), 2026-08-10. Found while closing a coverage row that listed `'abc'`, `''` and `Infinity` — all three already passed; whitespace was the fourth shape and the only one that failed. Pinned by a parametrized case per shape, since each fails the coercion by a different route.
 
+### HTTPX-1: httpx logs the full URL of every request at INFO
+
+**The Flaw:** httpx logs `HTTP Request: POST <full URL> "HTTP/1.1 200 OK"` at INFO, which is our production level. Where the URL itself is the credential, as with a Discord webhook, every successful request writes the secret to the logs.
+
+**Why It Matters:** No code of ours logs the value, so review finds nothing. Wherever logs are shipped (Alloy sends ours to Grafana Cloud), the secret goes too. The same URL is in the text of `httpx.HTTPStatusError` and in the repr of `httpx.Request`, so a traceback leaks it as well.
+
+**The Fix:** Two layers, both in `core/logging.py`: `DiscordRequestFilter` drops httpx's lines for that host, and `RedactingFormatter` removes tokens from every rendered line, tracebacks included. uvicorn's own handlers must be wrapped too, because they bypass the root logger. The caller avoids `raise_for_status` and never attaches the exception to its result. For a new service with a secret in its URL, extend both layers. Do not raise httpx's log level: operators use the ESI request lines.
+
+**Where It Bit Us:** Confirmed locally while designing Discord alert delivery (2026-12-22), before anything was sent. Pinned by `tests/core/test_logging.py` and `tests/services/test_discord_sender.py`. Pairs with SQLA-4 (a SQLAlchemy error carries bind values into `str()`) and testing-pitfalls TEST-12 (mutation-verify each layer).
+
+---
+
 ### §4.C — Review Checklist
 
 - [ ] **Every ESI request names an explicit version prefix** (`/v1`, `/v3`, …), not `/latest` (ESI-1)
@@ -447,6 +472,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A conclusion about what ESI does or does not offer is drawn from a spec fetched with an explicit `X-Compatibility-Date`** — a header-less fetch answers for the oldest published date, currently 2020-01-01 (ESI-4)
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
+- [ ] **A request whose URL contains a secret goes through both log-redaction layers** — httpx logs full URLs at INFO by itself (HTTPX-1)
 
 ---
 
@@ -601,12 +627,25 @@ Two habits that make the class visible before production does: when adding a for
 
 ---
 
+### WEB-3: React and TanStack Query keep a submitted secret after the form is done with it
+
+**The Flaw:** Two defaults keep a copy of whatever a form submits. TanStack Query stores a mutation's `variables` in the mutation cache, and `gcTime: 0` does not prevent it: collection starts only once no component observes the mutation, and the form that called `useMutation` is observing it. React mirrors a controlled input's value into the DOM's `value` attribute, `type="password"` included, so it is in `innerHTML`.
+
+**Why It Matters:** Clearing the input looks like it removes the secret, and the screen agrees. The copies are still there for anything that serialises the cache or the DOM: error trackers, session replay, a cache persister added later.
+
+**The Fix:** Pass the mutation a way to read the value, not the value (`mutate(() => field.current?.value ?? '')`), and use an uncontrolled input that unmounts on success. Leave off its `name`, so a native form submission cannot put it in the URL. `useSaveDiscordWebhook` and `DiscordWebhookCard` show both.
+
+**Where It Bit Us:** The Discord settings card (2026-12-22). The plan prescribed `gcTime: 0`; reading the library's behaviour showed it would not have worked. The tests check both caches during the request, after success and after failure, and fail when the URL is passed as the variable or the input is controlled.
+
+---
+
 ### §6.C — Review Checklist
 
 - [ ] **Anything that describes the rows is derived from the response, not from live URL state** — column sets, units, labels, and empty-state copy come off the query result; only the user's own selection state reads the URL (WEB-1)
 - [ ] **Every formatter is checked against both ends of its value's real range, and a rounded-down zero is distinguishable from a measured one** — a formatter borrowed from another quantity renders a specific wrong number, not a blank (WEB-2)
 - [ ] **A newly-varying derived value was audited at its existing read sites** — a value that used to be constant has read sites nobody checked, because until now they could not be wrong (WEB-1)
 - [ ] **The in-flight window has a test** — one lane holds a response open across the transition rather than asserting only the settled states on either side (WEB-1)
+- [ ] **A submitted credential is never a mutation variable or a controlled input's value** — both keep a copy after the form clears (WEB-3)
 
 ---
 
@@ -633,6 +672,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 ---
 
 # Appendix A: Historical Changelog
+
+## 2026-12-22 — FASTAPI-4, HTTPX-1 and WEB-3 added: places a pasted secret survives
+
+- All three come from Discord alert delivery, the first feature where a user pastes a credential. The first two were live behaviour with nothing secret to expose yet. WEB-3 was found while building the settings card.
 
 ## 2026-12-22 — DEPLOY-7 added: a rollback cannot go back past an applied migration
 
@@ -770,6 +813,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | FASTAPI-1 | `Depends(Model)` sends list fields to the GET body | HIGH | VALIDATED | API & Request Binding |
 | FASTAPI-2 | Declared-but-unimplemented filter params ship dead controls | MEDIUM | UNIMPLEMENTED | API & Request Binding |
 | FASTAPI-3 | Response schema stricter than its column 500s the whole page | HIGH | VALIDATED | API & Request Binding |
+| FASTAPI-4 | 422 responses echo the request body, credentials included | HIGH | VALIDATED | API & Request Binding |
 | PROXY-1 | Trailing-slash 307 escapes a prefix-rewriting proxy | MEDIUM | VALIDATED | API & Request Binding |
 | SQLA-1 | Paginating a joined query paginates joined rows | HIGH | VALIDATED | Data & Persistence |
 | SQLA-2 | ON CONFLICT vs a partial unique index needs index_where | HIGH | VALIDATED | Data & Persistence |
@@ -791,6 +835,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-3 | ESI omits fields rather than sending falsy values; `== False` matches nothing | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-4 | No `X-Compatibility-Date` pins the client to the oldest published date | MEDIUM | VALIDATED | External Integrations (ESI) |
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
+| HTTPX-1 | httpx logs full request URLs at INFO, so a secret in a URL leaks by default | HIGH | VALIDATED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |
@@ -799,6 +844,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-6 | Dependabot does not index pdm.lock; backend deps need a direct OSV/pip-audit pass | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-7 | Rolling back to a SHA that lacks an applied migration aborts the deploy with the faulty code live | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
+| WEB-3 | React and TanStack Query keep a submitted secret after the form clears | MEDIUM | VALIDATED | Frontend State & Rendering |
 | ORCH-1 | Analysis Dispatches Must Persist Findings | HIGH | VALIDATED | Orchestration |
 
 Severity levels: `CRITICAL` (production data loss / security), `HIGH` (correctness bug under predictable conditions), `MEDIUM` (correctness bug under edge cases), `LOW` (cleanliness / clarity / dev-loop hazard).
