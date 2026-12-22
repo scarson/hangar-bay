@@ -436,6 +436,8 @@ export interface components {
             price?: number | null;
             /** Primary Label */
             primary_label: string;
+            /** Requested Item Row Count */
+            requested_item_row_count?: number | null;
             /** Reward */
             reward?: number | null;
             /** Reward Per Volume */
@@ -553,6 +555,8 @@ export interface components {
             price?: number | null;
             /** Primary Label */
             primary_label: string;
+            /** Requested Item Row Count */
+            requested_item_row_count?: number | null;
             /** Reward */
             reward?: number | null;
             /** Reward Per Volume */
