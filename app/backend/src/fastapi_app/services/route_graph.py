@@ -22,7 +22,7 @@ HIGH_SEC_MINIMUM = 0.45
 # Zarzakh. A pilot who enters by stargate can leave only by that same gate for six hours,
 # and only sub-capital ships and the Orca may enter at all, so no hauler crosses it on the
 # way to somewhere else. A courier can still begin or end there. The game's own autopilot
-# avoids it, but ESI's /route/ does not (pitfall ESI-7, which cites CCP's pages).
+# avoids it, but ESI's /route/ does not (pitfall ESI-8, which cites CCP's pages).
 NOT_THROUGH_ROUTES = frozenset({30100000})
 
 # Distinct system pairs remembered per map. Couriers repeat a small set of routes (115 in

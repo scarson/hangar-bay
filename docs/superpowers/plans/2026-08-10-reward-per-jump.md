@@ -141,10 +141,10 @@ notes and commit messages.
 - 2026-09-05: [Task 0.2's live-population access prerequisite](#task-02-measure-whether-the-denominator-choice-actually-reorders-anything) remains unmet; the public list response does not establish the required frozen courier population.
 - 2026-12-22: **Open.** The crawl's ESI routes are not in the drift monitor (`app/backend/tools/esi_spec_monitor/manifest.py`). Adding them means regenerating its snapshot over the network. The crawl fails with a clear message if the routes are gone, so this affects early warning, not correctness.
 - 2026-12-22: **Open, a design choice for Sam.** The two columns make the courier table 1,258px wide in a container of at most 1,082px, so Deadline and Time left need a horizontal scroll at every desktop width (measured with the e2e fixtures at 1280 to 1920; it was 989px and fitted from 1440 up). [Task 4.2](#task-42-per-row-security-tier-disclosure) forbids restyling the existing columns. Narrowing Route, or hiding Collateral and Volume (the detail page has both), would recover the space.
-- 2026-12-22: **Fixed after review.** Routes passed through Zarzakh, which haulers cannot cross. From Jita that gave 1,006 systems the wrong distance. See [Task 1.2](#task-12-the-two-jump-counts) and pitfall ESI-7 (a stargate link is not always a route).
+- 2026-12-22: **Fixed after review.** Routes passed through Zarzakh, which haulers cannot cross. From Jita that gave 1,006 systems the wrong distance. See [Task 1.2](#task-12-the-two-jump-counts) and pitfall ESI-8 (a stargate link is not always a route).
 - 2026-12-22: **Fixed after review.** A map with an edited value loaded without complaint; the sidecar now records a hash of it. See [Task 1.1](#task-11-the-data-file-format-its-writer-and-its-loader).
 - 2026-12-22: **Fixed after review.** The second tier's label claimed that a route left high-sec when it may never have been in it. See [Task 4.2](#task-42-per-row-security-tier-disclosure).
-- 2026-12-22: **Fixed.** Visually hidden text in the Jumps cell made a 50-row page about 4,600px too long. See pitfall WEB-3 (visually hidden text escapes a scroll box).
+- 2026-12-22: **Fixed.** Visually hidden text in the Jumps cell made a 50-row page about 4,600px too long. See pitfall WEB-4 (visually hidden text escapes a scroll box).
 - 2026-12-22: **Open, a question for touch users.** Where the high-sec route is the long way round, the shorter count reaches a mouse (title) and a screen reader (hidden text), but not a touch screen or a sighted keyboard user. Printing it in the tier line, "High-sec (11 shortest)", would serve everyone; it costs width, so it belongs with the table-width choice above.
 - 2026-12-22: **Known issues, to fix only if the ESI crawl is kept** rather than replaced by CCP's Static Data Export:
   - `esi_source.py` calls version-prefixed paths (`/v4/universe/systems/...`), and those ignore the compatibility date: on 2026-12-22 the prefixed spelling still answered at `2026-11-19`, where the documented one is gone (pitfall ESI-5, the removal of ESI's static lookups). The date the script pins and records as its source version therefore selects nothing.
@@ -644,7 +644,7 @@ before executing it. Phase 1 is replaced entirely:
   high-sec route exist?" to be answered from the returned system list rather than from the flag.
   Task 0.1's Step 3 covers this either way.
 
-- **A.7** — ESI's router goes through Zarzakh, which haulers cannot cross (pitfall ESI-7). Its answer
+- **A.7** — ESI's router goes through Zarzakh, which haulers cannot cross (pitfall ESI-8). Its answer
   would have to be checked for system `30100000` and asked again with that system avoided.
 
 Under this option, the stored high-sec count is an **upper bound**, and that must be stated in the
