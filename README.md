@@ -133,3 +133,6 @@ The `plans/implementation/` directory contains implementation plans for the proj
 *   **[`plans/implementation/00-mvp-implementation-plan-overview.md`](plans/implementation/00-mvp-implementation-plan-overview.md)** provides a high-level overview of the MVP implementation plan.
 *   **[`plans/implementation/phase-XX-phase-name/YY.Z-task-name.md`](plans/implementation/phase-XX-phase-name/YY.Z-task-name.md)** provides a detailed task file for a specific phase and task.
 
+## Licence
+
+Hangar Bay's code is under the [MIT licence](LICENSE). EVE Online game data in this repository belongs to CCP hf. and is not covered by it. That includes the [solar-system map](app/backend/src/fastapi_app/data/README.md) and the region list in `app/frontend/web/src/features/contracts/regions.ts`. CCP's [developer licence agreement](https://developers.eveonline.com/license-agreement) sets the terms, which allow non-commercial use only.

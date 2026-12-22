@@ -1,5 +1,5 @@
 # ABOUTME: Checks the committed solar-system map against known New Eden distances and totals.
-# ABOUTME: Skips while the generated map is absent, which the application treats as "jumps unknown".
+# ABOUTME: Fails if the map is missing, which the application itself tolerates as "jumps unknown".
 """The expected figures were not taken from the map being checked, except the link count, which
 says so. The other totals and the Jita to Amarr pair come from a third-party export of the map
 (docs/superpowers/specs/2026-08-10-reward-per-jump-spec.md, "the edge list, actually
@@ -22,14 +22,6 @@ from fastapi_app.services.route_graph import (
     UNKNOWN_ROUTE,
     JumpCounts,
     load_solar_system_map,
-)
-
-pytestmark = pytest.mark.skipif(
-    not SOLAR_SYSTEMS_FILE.exists(),
-    reason=(
-        "the solar-system map is not in this checkout: run "
-        "`pdm run generate-solar-system-map` (see fastapi_app/data/README.md)"
-    ),
 )
 
 JITA = 30000142

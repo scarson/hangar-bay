@@ -66,5 +66,9 @@ through-route, because haulers cannot cross it; that rule lives in the loader's 
 
 ---
 
+**Licence.** The two generated files are EVE Online game data from CCP. The repository's MIT licence
+does not cover them: CCP's [developer licence agreement](https://developers.eveonline.com/license-agreement)
+does, and it allows non-commercial use only.
+
 EVE Online data © CCP hf. All rights reserved. "EVE", "EVE Online", "CCP", and all related logos and
 images are trademarks or registered trademarks of CCP hf.
