@@ -26,6 +26,7 @@ from ..models.contracts import Contract, ContractItem
 from ..models.user import User
 from ..schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
 from .contract_service import outstanding_contract
+from .notification_locks import locked_notification_ids
 
 logger = logging.getLogger(__name__)
 slog = get_logger(__name__)
@@ -251,9 +252,9 @@ class WatchlistMatcherService:
             outstanding_contract(),
         )
         # Delete only aged rows whose target contract is no longer outstanding (no-resurrection guard).
-        stmt = delete(Notification).where(
-            Notification.created_at < cutoff,
-            ~outstanding.exists(),
+        aged = locked_notification_ids(
+            Notification.created_at < cutoff, ~outstanding.exists(), for_delete=True
         )
+        stmt = delete(Notification).where(Notification.id.in_(aged))
         result = await db_session.execute(stmt)
         return result.rowcount

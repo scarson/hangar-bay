@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional, Sequence
 
 from sqlalchemy import Row, func, literal_column, or_, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import metrics
@@ -28,6 +29,7 @@ from .discord_message import MAX_EMBEDS, ContractAlert, build_alert_message
 from .discord_pause import DiscordPause
 from .discord_sender import DiscordSender, SendOutcome, SendResult
 from .discord_webhook_service import disable_webhook, read_credential
+from .notification_locks import locked_notification_ids
 
 logger = get_logger(__name__)
 
@@ -44,6 +46,7 @@ _BACKOFF_MINUTES = (1, 2, 4, 8, 16, 30)
 # Our own waits are measured from the start of the tick and shortened by this much. A 60 s wait
 # that ended a moment after the next tick began would double to 120 s.
 _SCHEDULING_SLACK_SECONDS = 5
+_DEADLOCK_DETECTED = "40P01"
 
 # A literal, not a bind value: PostgreSQL uses the partial index on pending rows only when it
 # can see the predicate in the statement (SQLA-2).
@@ -168,9 +171,7 @@ class DiscordDeliveryService:
                     kind="alert", outcome=result.outcome.value
                 ).inc()
             self._update_pause(claim, result)
-            async with AsyncSessionLocal() as db:
-                await self._record(db, claim, result)
-                await db.commit()
+            await self._store_result(claim, result)
             return result.outcome.value
         except Exception:  # noqa: BLE001 — see the docstring
             logger.error(
@@ -179,6 +180,25 @@ class DiscordDeliveryService:
                 exc_info=True,
             )
             return "error"
+
+    async def _store_result(self, claim: Claim, result: SendResult) -> None:
+        """Losing the record of an accepted message would send it again, so a deadlock gets one
+        more try. Only the database work is repeated, and it was rolled back; nothing is sent.
+        """
+        try:
+            await self._store_result_once(claim, result)
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) != _DEADLOCK_DETECTED:
+                raise
+            logger.warning(
+                "discord_delivery_record_retried", webhook_row_id=claim.webhook_id
+            )
+            await self._store_result_once(claim, result)
+
+    async def _store_result_once(self, claim: Claim, result: SendResult) -> None:
+        async with AsyncSessionLocal() as db:
+            await self._record(db, claim, result)
+            await db.commit()
 
     # ---------- queue ----------
 
@@ -196,18 +216,19 @@ class DiscordDeliveryService:
             Contract.contract_id == Notification.contract_id,
             Contract.date_expired <= now,
         )
+        undeliverable = locked_notification_ids(
+            _IS_PENDING,
+            or_(
+                Notification.discord_attempts >= MAX_ATTEMPTS,
+                Notification.created_at <= now - MAX_ALERT_AGE,
+                ~active_webhook.exists(),
+                alerts_off.exists(),
+                expired_contract.exists(),
+            ),
+        )
         result = await db.execute(
             update(Notification)
-            .where(
-                _IS_PENDING,
-                or_(
-                    Notification.discord_attempts >= MAX_ATTEMPTS,
-                    Notification.created_at <= now - MAX_ALERT_AGE,
-                    ~active_webhook.exists(),
-                    alerts_off.exists(),
-                    expired_contract.exists(),
-                ),
-            )
+            .where(Notification.id.in_(undeliverable))
             .values(discord_state=DiscordAlertState.DROPPED)
             .execution_options(synchronize_session=False)
         )
@@ -273,7 +294,7 @@ class DiscordDeliveryService:
         await db.flush()
         await db.execute(
             update(Notification)
-            .where(Notification.id.in_([row.id for row in rows]))
+            .where(Notification.id.in_(_locked([row.id for row in rows])))
             .values(discord_attempts=Notification.discord_attempts + 1)
             .execution_options(synchronize_session=False)
         )
@@ -361,12 +382,14 @@ class DiscordDeliveryService:
         ]
         webhook.next_attempt_at = _next_attempt(claim, result, backoff * 60, now)
         if refused:
+            if webhook.consecutive_failures >= REFUSALS_BEFORE_DISABLING:
+                # Drops the refused alerts too, with all the others in one statement.
+                await disable_webhook(db, webhook, result.outcome, now)
+                return
             # Sending the same content again would be refused again.
             await _set_state(
                 db, [row.id for row in claim.rows], DiscordAlertState.DROPPED
             )
-            if webhook.consecutive_failures >= REFUSALS_BEFORE_DISABLING:
-                await disable_webhook(db, webhook, result.outcome, now)
 
     async def _mark_sent(self, db: AsyncSession, claim: Claim, now: datetime) -> None:
         shown_contracts = {
@@ -376,6 +399,8 @@ class DiscordDeliveryService:
         others = [
             row.id for row in claim.rows if row.contract_id not in shown_contracts
         ]
+        # Two statements follow, so take every lock first, in one order.
+        await db.execute(_locked(shown + others))
         await _set_state(
             db, shown, DiscordAlertState.DELIVERED, discord_delivered_at=now
         )
@@ -472,6 +497,10 @@ def _next_attempt(
     return max(ours, now + timedelta(seconds=result.retry_after))
 
 
+def _locked(notification_ids: list[int]):
+    return locked_notification_ids(Notification.id.in_(notification_ids))
+
+
 async def _set_state(
     db: AsyncSession,
     notification_ids: list[int],
@@ -480,7 +509,7 @@ async def _set_state(
 ) -> None:
     result = await db.execute(
         update(Notification)
-        .where(Notification.id.in_(notification_ids))
+        .where(Notification.id.in_(_locked(notification_ids)))
         .values(discord_state=state, **values)
         .execution_options(synchronize_session=False)
     )

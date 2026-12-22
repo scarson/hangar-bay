@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
-from sqlalchemy import false, true, update
+from sqlalchemy import false, text, true, update
 from structlog.testing import capture_logs
 
 import fastapi_app.services.discord_delivery as delivery
@@ -367,6 +367,30 @@ async def test_a_failure_while_recording_one_webhook_does_not_stop_the_others(
     assert [entry["log_level"] for entry in failures] == ["error"]
     assert await world.states(first) == ["pending"]
     assert await world.states(second) == ["delivered"]
+
+
+@pytest.mark.parametrize(
+    "deadlocks, attempts, state", [(1, 2, "delivered"), (5, 2, "pending")],
+    ids=["one deadlock", "deadlocks every time"],
+)
+async def test_recording_is_retried_once_after_a_deadlock_without_sending_again(
+    world, monkeypatch, deadlocks, attempts, state
+):
+    user = await world.user()
+    await world.alert(user)
+    record = delivery.DiscordDeliveryService._record
+    calls = []
+
+    async def record_or_deadlock(self, db, claim, result):
+        calls.append(claim)
+        await record(self, db, claim, result)
+        if len(calls) <= deadlocks:
+            await db.execute(text("DO $$ BEGIN RAISE deadlock_detected; END $$"))
+
+    monkeypatch.setattr(delivery.DiscordDeliveryService, "_record", record_or_deadlock)
+    await world.tick()
+    assert (len(calls), len(world.posts)) == (attempts, 1)
+    assert await world.states(user) == [state]
 
 
 # ---------- changes while a send is in progress ----------

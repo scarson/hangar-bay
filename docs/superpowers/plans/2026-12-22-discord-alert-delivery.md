@@ -229,6 +229,7 @@ Behaviour is in §7. Check for any pending row first, so an idle tick costs one 
 - **(M)** Each crash point in §7, by raising at that point and running a second tick. Exactly the two marked cases send twice, and none loses an alert.
 - **(M)** The webhook is replaced while a send is in progress and the old URL returns 404: the new webhook stays active and the rows stay pending. If the old URL succeeds instead, the rows are `delivered`.
 - Two concurrent claims take different webhooks. Use two real connections, because the savepoint fixture cannot show this.
+- **(M)** Every path that changes several notifications locks them from the lowest id up, and recording a success while the user marks all as read does not deadlock. A deadlock while recording is retried once without another POST.
 - 27 contracts: one POST, 10 embeds, 10 `delivered`, 17 `summarized`, nothing next tick.
 - Two watched hulls in one contract: one embed naming both, and both rows `delivered`.
 - **(M)** A contract with an item where `is_included` is false is posted with "plus requested items"; one with only included items is not.

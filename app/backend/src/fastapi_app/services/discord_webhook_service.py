@@ -24,6 +24,7 @@ from ..schemas.account import DiscordWebhookStatusSchema
 from .discord_message import build_test_message
 from .discord_pause import DiscordPause
 from .discord_sender import DiscordSender, SendOutcome, SendResult
+from .notification_locks import locked_notification_ids
 
 logger = get_logger(__name__)
 
@@ -152,10 +153,15 @@ async def drop_pending_alerts(db: AsyncSession, user_id: int) -> int:
     result = await db.execute(
         update(Notification)
         .where(
-            Notification.user_id == user_id,
-            Notification.discord_state == DiscordAlertState.PENDING,
+            Notification.id.in_(
+                locked_notification_ids(
+                    Notification.user_id == user_id,
+                    Notification.discord_state == DiscordAlertState.PENDING,
+                )
+            )
         )
         .values(discord_state=DiscordAlertState.DROPPED)
+        .execution_options(synchronize_session=False)
     )
     metrics.discord_notifications_total.labels(state="dropped").inc(result.rowcount)
     return result.rowcount

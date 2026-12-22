@@ -178,6 +178,8 @@ pending ─► delivered     shown in an embed Discord accepted
         ─► dropped       no longer worth sending; still in the app
 ```
 
+**Lock order.** Locks are taken in one order everywhere: user, then webhook, then notifications by ascending id. Every statement that changes several notifications locks them first through `services/notification_locks.py`; that includes "mark all read" and the matcher's pruning, which have nothing to do with Discord but touch the same rows. A plain `UPDATE` locks rows in whatever order the query plan reads them, so two of them can deadlock, and losing transaction 2 that way means sending the message twice. As a second line of defence, transaction 2 is tried once more after a deadlock. That repeats only the database work, never the send.
+
 ### Where it can crash
 
 | Crash point | Result |
