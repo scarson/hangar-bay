@@ -141,7 +141,11 @@ async def test_backlog_resets_an_emptied_state_to_zero(committed_sessions, caplo
             [_contract(1, "PENDING_ITEMS"), _contract(2, "ENRICHMENT_INCOMPLETE")]
         )
     await publish_enrichment_backlog()
-    assert _published_depths() == {**dict.fromkeys(STATES, 0), "pending": 1, "incomplete": 1}
+    assert _published_depths() == {
+        **dict.fromkeys(STATES, 0),
+        "pending": 1,
+        "incomplete": 1,
+    }
 
     async with committed_sessions.begin() as session:
         await session.execute(

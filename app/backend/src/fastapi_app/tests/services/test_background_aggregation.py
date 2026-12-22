@@ -174,8 +174,6 @@ async def test_ingestion_without_region_stamp_stores_null(
     assert row.start_location_region_id is None
 
 
-
-
 async def test_ingestion_flags_ships_and_resolves_type_names(
     db_session: AsyncSession,
 ):
@@ -655,20 +653,6 @@ async def test_contract_returning_no_items_is_not_marked_completed(
         for rec in caplog.records
         if rec.levelname == "WARNING"
     ), f"expected the zero-item warning; got {[r.getMessage() for r in caplog.records]}"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 async def test_multipage_item_fetch_persists_every_row_and_completes(
@@ -2972,7 +2956,6 @@ async def test_a_populated_date_completed_is_parsed_and_an_absent_one_is_null(
     )
 
 
-
 async def test_absent_item_flags_persist_as_null_and_false(db_session: AsyncSession):
     """ESI sends `is_blueprint_copy` true-or-ABSENT, never false (TEST-18).
 
@@ -4276,8 +4259,6 @@ def _enrichment_line(
     )
 
 
-
-
 @pytest.mark.parametrize(
     "region_results, outcome",
     [
@@ -4599,8 +4580,6 @@ async def test_an_aborted_run_still_reports_the_item_fetches_it_made(
 # --- a region that cannot be read whole must not hide what is stored for it ---
 
 
-
-
 async def test_an_inconsistent_sweep_does_not_hide_live_contracts(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
 ):
@@ -4800,8 +4779,6 @@ def _slow_items(clock: Clock, seconds: float, rows: list[dict]):
         return httpx.Response(200, json=rows, headers={"X-Pages": "1"})
 
     return respond
-
-
 
 
 async def test_each_kind_of_request_sees_the_deadline_meant_for_it(
@@ -5125,10 +5102,6 @@ async def test_a_half_looked_up_contract_is_not_flagged_from_the_half_that_resol
 # Discovery must go on regardless, and a run held back must still end when its time is up.
 
 
-
-
-
-
 async def test_item_loop_stops_when_the_enrichment_budget_is_spent(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
 ):
@@ -5309,12 +5282,8 @@ async def test_a_run_held_back_every_minute_still_ends_on_time(
 # earlier run learned about the item is still the best answer there is.
 
 
-
-
 RIFTER_TYPE = "/v3/universe/types/587/"
 FRIGATE_GROUP = "/v1/universe/groups/25/"
-
-
 
 
 @pytest.mark.parametrize(
@@ -5551,8 +5520,6 @@ async def test_items_a_failed_run_did_not_store_are_fetched_again(
 # Everything discovery writes is one transaction, so either all of it lands or none does, and
 # the record must say which. Enrichment commits batch by batch, and only the batch it is
 # cancelled in is lost.
-
-
 
 
 async def _cancel_once_held(run_job: Callable[[], Awaitable], hold: _Hold) -> None:

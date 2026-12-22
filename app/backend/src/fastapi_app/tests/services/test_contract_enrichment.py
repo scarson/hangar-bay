@@ -105,6 +105,10 @@ def _no_answer(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError("no route to ESI", request=request)
 
 
+def _dropped(request: httpx.Request) -> httpx.Response:
+    raise httpx.RemoteProtocolError("server disconnected", request=request)
+
+
 def _requests_for_items(server: EsiServer) -> list[int]:
     """The contracts whose items were asked for, in order, repeats included."""
     return [
@@ -175,6 +179,18 @@ async def test_discovery_makes_every_restamp_visible_at_once(
 
     assert seen_during_the_write == [ids] * 4
     assert await visible_contracts(db_session) == ids
+
+
+async def test_a_sweep_that_finds_nothing_reports_no_commit(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """There is nothing new to enrich, although the run is a success."""
+    async with whole_runs_over(EsiServer(regions={REGION: []}), monkeypatch) as (
+        jobs,
+        store,
+    ):
+        assert await jobs.discovery.run_discovery() is False
+    assert json.loads(store[INGEST_LAST_RUN_KEY])["outcome"] == "success"
 
 
 async def test_enrichment_failure_leaves_discovery_fresh(
@@ -411,6 +427,7 @@ async def test_attempted_contracts_are_never_picked_twice_in_one_run(
 
 RETRY_CASES = {
     "network error": (_no_answer, 300),
+    "connection dropped": (_dropped, 300),
     "server error": (_status_page(500), 300),
     "error limited": (_status_page(420), 300),
     "rate limited": (_status_page(429), 300),
@@ -423,6 +440,10 @@ RETRY_CASES = {
         3600,
     ),
     "unusable item": ([{**item_row(1, RIFTER), "type_id": None}], 3600),
+    "item with a list for a type": (
+        [{**item_row(1, RIFTER), "type_id": [RIFTER]}],
+        3600,
+    ),
     "missing key": ([{"record_id": 1}], 3600),
     "refused by the database": ([{**item_row(1, RIFTER), "quantity": None}], 3600),
     "unknown type": ([item_row(1, 404404)], 3600),
@@ -614,6 +635,7 @@ async def test_a_stop_during_type_lookups_changes_nothing(
     [
         ([_status_page(500), _status_page(404)], True),
         ([[item_row(1, 404404)], _status_page(404)], True),
+        ([[{**item_row(1, RIFTER), "quantity": None}], _status_page(404)], True),
         ([_status_page(404), _status_page(403)], False),
         ([_status_page(404), []], False),
         ([_status_page(500), [item_row(1, RIFTER)]], False),
@@ -622,6 +644,7 @@ async def test_a_stop_during_type_lookups_changes_nothing(
     ids=[
         "server-error",
         "unknown-type",
+        "refused-by-the-database",
         "all-gone",
         "gone-or-empty",
         "one-completed",
@@ -691,6 +714,7 @@ async def test_one_unpersistable_contract_does_not_block_its_batch(
         for cid in (1, 3):
             assert await _retry_state(db_session, cid) == (0, None)
         assert await _ids_with_status(db_session, "COMPLETED") == {1, 3}
+        jobs.matcher.match_contracts.assert_awaited_once_with({1, 3})
         assert await enrichment_state(db_session, 2) == (False, "PENDING_ITEMS", 0)
         assert (await _retry_state(db_session, 2))[0] == 1
         assert await stored_items(db_session, 2) == []

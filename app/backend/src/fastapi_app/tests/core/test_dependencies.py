@@ -86,7 +86,9 @@ async def test_lifespan_and_request_clients_share_one_governor(monkeypatch):
     monkeypatch.setattr(main_module, "add_watchlist_matcher_job", MagicMock())
     for name in ("add_discovery_job", "add_enrichment_job"):
         monkeypatch.setattr(
-            main_module, name, lambda scheduler, service, settings: services.append(service)
+            main_module,
+            name,
+            lambda scheduler, service, settings: services.append(service),
         )
     # The application outlives this test, so what startup leaves on it must be taken back.
     monkeypatch.setattr(main_module.app.state, "esi_governor", None, raising=False)
