@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
+from sqlalchemy import Integer, String, column, select, values
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app.models import Contract, ContractItem
@@ -302,8 +303,9 @@ async def test_pagination_with_search_returns_full_distinct_pages(
 async def test_pagination_sorted_by_ship_name_no_duplicates(
     client: AsyncClient, db_session: AsyncSession
 ):
-    """ship_name sort forces the item join even without filters; same invariants,
-    with contract_id as the tiebreaker when the aggregate sort key ties."""
+    """Name order alone needs no item join, so tied headlines page over plain contract
+    rows: two items on every contract must still not repeat or drop one, and
+    contract_id breaks the tie."""
     now = datetime.now(timezone.utc)
     for cid in (301, 302, 303):
         db_session.add(
@@ -2346,6 +2348,20 @@ async def sortable_field_contracts(db_session: AsyncSession):
     await db_session.flush()
 
 
+async def _name_sorted(client: AsyncClient, query: str, direction: str) -> dict:
+    """One page of the Name sort; `query` carries the scope and any paging."""
+    response = await client.get(
+        f"/contracts/?sort_by=ship_name&sort_direction={direction}&{query}"
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _headlines(body: dict) -> list[tuple[int, str]]:
+    """What the reader sees down the page, beside which contract it is."""
+    return [(row["contract_id"], row["primary_label"]) for row in body["items"]]
+
+
 async def _sorted_ids(
     client: AsyncClient, field: str, direction: str, region: int = SORTABLE_REGION
 ) -> list[int]:
@@ -2450,32 +2466,29 @@ async def test_a_new_sort_survives_the_grouped_joined_pagination_path(
     ]
 
 
-# --- NULL placement for the pre-F008 nullable sorts: volume, ship_name (region 99999972) ---
+# --- Volume and Name order over one mixed corpus (region 99999972) ---
 #
-# volume is a nullable column and ship_name resolves to ContractItem.type_name
-# across an outer join, so before these tests both sorts led with their
-# no-value rows under a descending sort while buyout, days_to_complete and
-# reward_per_volume put theirs last. A missing volume is not a small cargo and
-# a contract with no items has no ship to alphabetize, so NULL goes to the end
-# in both directions — the same contract the three newer sorts already pin.
+# volume is a nullable column: a missing volume is not a small cargo, so NULL goes
+# to the end in both directions, as it does for the other nullable sorts. Name has
+# no missing value — every row shows a headline, an item-less one included — so the
+# same item-less contracts that trail the volume sort take their alphabetical place
+# in the Name sort.
 
 NULLSORT_REGION = 99999972
 
 
 @pytest_asyncio.fixture
 async def volume_and_ship_name_sort_contracts(db_session: AsyncSession):
-    """Seven contracts in region 99999972, spanning the two pre-F008 nullable sorts.
+    """Seven contracts in region 99999972, spanning the volume and Name sorts.
 
     Volume gets four distinct non-NULL values on rows whose ingestion writer would
     produce them (TEST-18): couriers always carry a volume, and 972014 follows the
     item-exchange-with-volume shape 966021 established. The NULL-volume rows are
-    auctions, which ship without one in the 99999966 fixture too. Ship names get
-    three distinct values on auctioned items; 972013 carries two items so the
-    grouped-id pagination has joined rows to collapse (SQLA-1). Its
-    sort-direction-appropriate representative is "Bantam" ascending, "Zealot"
-    descending — straddling "Merlin", so an implementation that picks the
-    wrong-direction aggregate produces a different order in BOTH directions
-    instead of accidentally agreeing with the right one.
+    auctions, which ship without one in the 99999966 fixture too. Three auctions
+    carry named items. 972013 carries two, and its headline is "Bantam", the lower
+    record id, in both directions; "Zealot" straddles "Merlin", so an order that
+    picks a different item per direction moves 972013 past 972012 in the descending
+    sort. The four item-less contracts are headlined by their "Nullsort <id>" titles.
     """
     now = datetime.now(timezone.utc)
 
@@ -2528,21 +2541,16 @@ async def test_volume_sorts_both_ways_and_leaves_contracts_without_one_last(
     assert ascending[0] != descending[0]
 
 
-async def test_ship_name_sorts_both_ways_and_leaves_item_less_contracts_last(
+async def test_name_sort_ranks_item_less_contracts_by_their_titles(
     client: AsyncClient, volume_and_ship_name_sort_contracts
 ):
-    """An item-less contract has no ship to alphabetize, so it must not lead the
-    Z-first sort. The sort joins the items table, so the page paginates over
-    grouped contract ids (SQLA-1) — 972013's two rows must collapse to one."""
-    without_an_item = [972001, 972002, 972003, 972014]
-
+    """An item-less contract is headlined by its title, so the title is what places it.
+    Both orders read one headline per contract: 972013 is "Bantam" either way."""
     ascending = await _sorted_ids(client, "ship_name", "asc", region=NULLSORT_REGION)
     descending = await _sorted_ids(client, "ship_name", "desc", region=NULLSORT_REGION)
 
-    assert len(descending) == len(set(descending)) == 7
-    assert ascending == [972011, 972013, 972012] + without_an_item
-    assert descending == [972013, 972012, 972011] + without_an_item
-    assert ascending[0] != descending[0]
+    assert ascending == [972011, 972013, 972012, 972001, 972002, 972003, 972014]
+    assert descending == [972014, 972003, 972002, 972001, 972012, 972013, 972011]
 
 
 # --- NULL placement for the price sort (region 99999973) ---
@@ -2550,7 +2558,7 @@ async def test_ship_name_sorts_both_ways_and_leaves_item_less_contracts_last(
 # ESI marks price optional on the public route, so the column is nullable and a
 # contract without one must not lead the cheap-first sort: a missing price is
 # not an asking price of nothing (ESI-3), so NULL goes last both ways like the
-# other five nullable sorts.
+# other nullable sorts.
 
 PRICE_SORT_REGION = 99999973
 
@@ -2739,7 +2747,7 @@ OUT_OF_RANGE_REGION = 99999977
 
 
 def _paged_contract(cid: int, *, ship_name: str, seen: datetime) -> Contract:
-    """A live contract carrying one named ship, so the ship_name sort has a join to make.
+    """A live contract carrying one named ship, for the paging and delisting cases.
 
     `seen` is required rather than defaulted to `now()` inside: the delisting watermark
     is an exact `last_seen_at >= max(last_seen_at) in region` with no tolerance, so rows
@@ -2803,14 +2811,16 @@ async def test_a_page_past_the_end_of_the_joined_path_loads_from_an_empty_id_lis
 ):
     """The joined fetch path, where the empty page arrives as an empty `IN ()`.
 
-    Sorting by ship_name forces `_needs_item_join`, so pagination runs over distinct
-    contract ids first and the second query loads `WHERE contract_id IN (<page ids>)`.
+    `type_ids` forces `_needs_item_join`, so pagination runs over distinct contract
+    ids first and the second query loads `WHERE contract_id IN (<page ids>)`.
     Past the last page that list is empty, and an empty `IN` is the one shape a
     hand-built id filter can get wrong in a way that returns EVERYTHING rather than
     nothing — which would serve the whole corpus under a page number past its end.
 
-    ship_name rather than `search` on purpose: it reaches the same join without
+    `type_ids` rather than `search` on purpose: it reaches the same join without
     depending on the search predicate's offered-side semantics, which are still open.
+    The Name sort does not need the join, so without a filter that does this request
+    would page the simple path and prove nothing about an empty id list.
     """
     seen = datetime.now(timezone.utc)
     db_session.add_all([
@@ -2820,7 +2830,7 @@ async def test_a_page_past_the_end_of_the_joined_path_loads_from_an_empty_id_lis
     await db_session.flush()
 
     response = await client.get(
-        f"/contracts/?region_ids={OUT_OF_RANGE_REGION}"
+        f"/contracts/?region_ids={OUT_OF_RANGE_REGION}&type_ids=587"
         "&sort_by=ship_name&sort_direction=asc&page=5&size=2"
     )
 
@@ -2893,7 +2903,7 @@ async def test_min_runs_admits_the_esi_sentinel_and_rejects_one_below_it(
 # the column directly, the joined path orders an AGGREGATE of it (min for asc, max for
 # desc) over a grouped distinct-id query. NULL propagates through min/max, so the
 # placement holds for the same reason — but "for the same reason" is an argument, not a
-# test, and only two of the six nullable sorts had ever run it on the joined side.
+# test, and running it for some of the nullable sorts says nothing about the rest.
 #
 # Split into two corpora, one contract TYPE and one join LEVER each, because the types
 # differ in whether they carry items at all and therefore in how they reach the joined
@@ -2920,8 +2930,8 @@ NULLS_JOINED_REGION = 99999978
 NULLS_JOINED_TYPE_ID = 34567
 NULLS_COURIER_TITLE_STEM = "Nullsorted Courier"
 
-# Auctions carry buyout; item-bearing, so they also carry price, volume and item names.
-ITEM_BEARING_JOINED_SORTS = ("buyout", "price", "volume", "ship_name")
+# Auctions carry buyout; item-bearing, so they also carry price and volume.
+ITEM_BEARING_JOINED_SORTS = ("buyout", "price", "volume")
 # Couriers carry the delivery reward and window; the ratio needs the reward.
 COURIER_JOINED_SORTS = ("days_to_complete", "reward_per_volume")
 
@@ -3055,8 +3065,7 @@ async def test_the_joined_path_puts_nulls_last_for_the_item_bearing_sorts(
 ):
     """A missing value is not a low one, on the joined path as much as the simple one.
 
-    `type_ids` forces `_needs_item_join` for the three contract-column sorts; ship_name
-    reaches the same path on its own.
+    `type_ids` is what forces `_needs_item_join`: none of these sorts reads an item.
     """
     await _assert_nulls_last_both_ways(
         client,
@@ -3064,6 +3073,20 @@ async def test_the_joined_path_puts_nulls_last_for_the_item_bearing_sorts(
         sort_by,
         (978001, 978002, 978003),
     )
+
+
+async def test_name_sort_places_an_unnamed_item_by_its_title_on_the_joined_path(
+    client: AsyncClient, joined_auction_corpus
+):
+    """978003's only item has no name yet, so its title headlines it. That is a value
+    to order by, not a missing one: it lands between the two named ships."""
+    expected = [
+        (978001, "Apocalypse"), (978003, "Null Placement 978003"), (978002, "Zealot"),
+    ]
+    base = f"region_ids={NULLS_JOINED_REGION}&type_ids={NULLS_JOINED_TYPE_ID}"
+    for direction, rows in (("asc", expected), ("desc", expected[::-1])):
+        body = await _name_sorted(client, base, direction)
+        assert _headlines(body) == rows, direction
 
 
 @pytest.mark.parametrize("sort_by", COURIER_JOINED_SORTS)
@@ -3099,9 +3122,228 @@ async def test_the_two_joined_corpora_between_them_cover_every_nullable_sort():
     """Exhaustiveness over `NULLABLE_SORTS` itself, since splitting into two corpora
     replaced a parametrization that read the frozenset directly.
 
-    Without this, adding a seventh nullable sort leaves the joined path untested for it
+    Without this, adding another nullable sort leaves the joined path untested for it
     and nothing says so — the hand-written tuples above would simply not mention it.
     """
     assert set(ITEM_BEARING_JOINED_SORTS) | set(COURIER_JOINED_SORTS) == {
         field.value for field in NULLABLE_SORTS
     }
+
+
+# --- Name sort: the order the page's own headlines are in (region 99999979) ---
+#
+# The Name column shows primary_label, so sorting by it has to order those labels.
+# These assert the served (id, label) pairs rather than ids alone: the label is what
+# the reader sees out of order. WIDGET_TYPE_ID items are what the item filters match,
+# and no headline comes from one, so an order taken from the matching rows shows.
+
+NAME_SORT_REGION = 99999979
+WIDGET_TYPE_ID = 97901
+NAME_SORT_SCOPE = f"region_ids={NAME_SORT_REGION}"
+# Each filter keeps every contract of its corpus; only the first leaves the page on the
+# path that does not join items.
+NAME_SORT_FILTERS = {
+    "unfiltered": "",
+    "title-search": "&search=Headline",
+    "item-search": "&search=Widget",
+    "type-filter": f"&type_ids={WIDGET_TYPE_ID}",
+}
+
+
+def _headline_item(record_id: int, type_name, **overrides) -> ContractItem:
+    fields = dict(
+        record_id=record_id, type_id=587, type_name=type_name, quantity=1,
+        is_included=True, is_singleton=False, category="ship",
+    )
+    fields.update(overrides)
+    return ContractItem(**fields)
+
+
+def _widget(record_id: int, type_name: str, *, offered: bool) -> ContractItem:
+    return _headline_item(
+        record_id, type_name, type_id=WIDGET_TYPE_ID, category="module",
+        is_included=offered,
+    )
+
+
+def _headline_contract(cid: int, seen: datetime, *, items=(), **overrides) -> Contract:
+    fields = dict(
+        contract_id=cid, title=f"Headline Lot {cid}", price=1_000_000, collateral=0,
+        status="outstanding", type="item_exchange", issuer_id=979,
+        issuer_corporation_id=979, for_corporation=False, start_location_id=60003760,
+        start_location_region_id=NAME_SORT_REGION,
+        date_issued=seen - timedelta(days=1), date_expired=seen + timedelta(days=7),
+        last_seen_at=seen, items=list(items),
+    )
+    fields.update(overrides)
+    return Contract(**fields)
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+@pytest.mark.parametrize("filtered_by", NAME_SORT_FILTERS)
+async def test_name_sort_uses_displayed_headlines(
+    client: AsyncClient, db_session: AsyncSession, filtered_by: str, direction: str
+):
+    """The order follows the headline whichever item rows the filters matched.
+
+    Three ways to read the wrong item, one per contract: a requested item (979003), an
+    offered module recorded before the ship (979001), and a second offered ship that
+    sorts first alphabetically (979002).
+    """
+    seen = datetime.now(timezone.utc)
+    db_session.add_all([
+        _headline_contract(979001, seen, items=[
+            _widget(9790011, "Adaptive Widget", offered=True),
+            _headline_item(9790012, "Rokh"),
+        ]),
+        _headline_contract(979002, seen, items=[
+            _headline_item(9790023, "Algos"),
+            _widget(9790022, "Middle Widget", offered=False),
+            _headline_item(9790021, "Venture"),
+        ]),
+        _headline_contract(979003, seen, items=[
+            _widget(9790031, "Zulu Widget", offered=False),
+            _headline_item(9790032, "Rifter"),
+        ]),
+    ])
+    await db_session.flush()
+
+    body = await _name_sorted(
+        client, NAME_SORT_SCOPE + NAME_SORT_FILTERS[filtered_by], direction
+    )
+
+    expected = [(979003, "Rifter"), (979001, "Rokh"), (979002, "Venture")]
+    assert _headlines(body) == (expected if direction == "asc" else expected[::-1])
+    assert body["total"] == 3
+    assert body["segment_counts"]["item_exchange"] == 3
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+@pytest.mark.parametrize("filtered_by", NAME_SORT_FILTERS)
+async def test_name_sort_paginates_equal_headlines_in_both_directions(
+    client: AsyncClient, db_session: AsyncSession, filtered_by: str, direction: str
+):
+    """Tied headlines page by ascending contract id in both directions, exactly once.
+
+    Every contract holds two rows the item filters match, named so that ordering by
+    them would separate the three "Merlin" contracts (SQLA-1, TEST-4).
+    """
+    seen = datetime.now(timezone.utc)
+    corpus = [  # Inserted out of id order, so row order cannot stand in for a tiebreak.
+        (979014, "Merlin", "Alpha Widget"),
+        (979012, "Merlin", "Zulu Widget"),
+        (979015, "Atron", "Yankee Widget"),
+        (979011, "Zealot", "Bravo Widget"),
+        (979013, "Merlin", "Mike Widget"),
+    ]
+    db_session.add_all([
+        _headline_contract(cid, seen, items=[
+            _headline_item(cid * 10 + 1, ship),
+            _widget(cid * 10 + 2, widget, offered=False),
+            _widget(cid * 10 + 3, f"{widget} II", offered=True),
+        ])
+        for cid, ship, widget in corpus
+    ])
+    await db_session.flush()
+
+    tied = [(979012, "Merlin"), (979013, "Merlin"), (979014, "Merlin")]
+    first, last = (979015, "Atron"), (979011, "Zealot")
+    if direction == "desc":
+        first, last = last, first
+    scope = NAME_SORT_SCOPE + NAME_SORT_FILTERS[filtered_by]
+
+    pages = [
+        await _name_sorted(client, f"{scope}&size=2&page={page}", direction)
+        for page in (1, 2, 3, 4)
+    ]
+
+    assert [_headlines(page) for page in pages] == [
+        [first, tied[0]], [tied[1], tied[2]], [last], [],
+    ]
+    for page in pages:
+        assert page["total"] == 5
+        assert page["segment_counts"]["item_exchange"] == 5
+
+
+async def test_name_sort_orders_fallbacks_with_named_items(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """Every kind of headline shares one alphabet: having no items sends nothing to the end."""
+    seen = datetime.now(timezone.utc)
+    db_session.add_all([
+        _headline_contract(979021, seen, title="  Nomad Lot  "),
+        _headline_contract(979022, seen, items=[_headline_item(9790221, "Merlin")]),
+        _headline_contract(979023, seen, type="courier", title="", end_location_name="Jita"),
+        _headline_contract(979024, seen, type="courier", title="   "),
+        _headline_contract(979025, seen, title=None),
+        _headline_contract(979026, seen, title="", items=[_headline_item(9790261, "Bantam")]),
+        _headline_contract(979027, seen, title="Aft Lot", items=[_headline_item(9790271, "Atron")]),
+        _headline_contract(979028, seen, type="courier", title="Dock Lot", end_location_name="Jita"),
+    ])
+    await db_session.flush()
+
+    everything = [
+        (979027, "Atron"),
+        (979026, "Bantam"),
+        (979025, "Contract 979025"),
+        (979024, "Courier"),
+        (979023, "Courier to Jita"),
+        (979028, "Dock Lot"),
+        (979022, "Merlin"),
+        (979021, "Nomad Lot"),
+    ]
+    # Titles matched by a search, on the joined path. 979027 matches by title and is
+    # still placed by its ship.
+    titled_lot = [
+        row for row in everything if row[0] in {979021, 979022, 979027, 979028}
+    ]
+    for query, expected in (
+        (NAME_SORT_SCOPE, everything),
+        (f"{NAME_SORT_SCOPE}&search=Lot", titled_lot),
+    ):
+        assert _headlines(await _name_sorted(client, query, "asc")) == expected
+        assert _headlines(await _name_sorted(client, query, "desc")) == expected[::-1]
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+@pytest.mark.parametrize("filtered_by", ["unfiltered", "title-search"])
+async def test_name_sort_preserves_database_collation(
+    client: AsyncClient, db_session: AsyncSession, filtered_by: str, direction: str
+):
+    """Case and accents rank as this database's own collation ranks them.
+
+    The expected order comes from PostgreSQL sorting these literals, not from Python and
+    not from the key under test, so it holds whatever locale the server was created with.
+    """
+    labels = {
+        979031: "zealot", 979032: "Zealot", 979033: "atron", 979034: "Atron",
+        979035: "\u00c4lgos", 979036: "\u00e9lan", 979037: "Elan", 979038: "'Augmented' Hornet",
+        979039: "10MN Afterburner", 979040: "5MN Microwarpdrive",
+    }
+    reference = values(
+        column("contract_id", Integer), column("label", String), name="reference"
+    ).data(list(labels.items()))
+    by_label = reference.c.label
+    ordered = await db_session.execute(
+        select(reference.c.contract_id, by_label).order_by(
+            by_label.asc() if direction == "asc" else by_label.desc(),
+            reference.c.contract_id.asc(),
+        )
+    )
+    expected = [tuple(row) for row in ordered.all()]
+
+    seen = datetime.now(timezone.utc)
+    db_session.add_all([
+        # A second offered item that would reverse or merge the order if it were read.
+        _headline_contract(cid, seen, items=[
+            _headline_item(cid * 10 + 1, label),
+            _headline_item(cid * 10 + 2, f"M{979100 - cid}"),
+        ])
+        for cid, label in labels.items()
+    ])
+    await db_session.flush()
+
+    body = await _name_sorted(
+        client, NAME_SORT_SCOPE + NAME_SORT_FILTERS[filtered_by], direction
+    )
+    assert _headlines(body) == expected
