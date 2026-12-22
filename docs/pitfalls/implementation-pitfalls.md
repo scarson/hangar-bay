@@ -432,7 +432,8 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 *   Return the whole list or raise. Match every page's `Last-Modified` and `X-Pages` to page 1, and start again on a mismatch. A page that page 1 promised and that is empty, 404, 204 or 304 is a mismatch, not the end.
 *   Do not begin a multi-page read just before expiry; wait it out. Take the time left from the response's own headers (ESI-2), never from the local clock.
 *   Fail the region, not the check, when the pages never agree. A failed region is not restamped, so its contracts stay visible, and the run is recorded as partial or failed.
-*   Do not depend on one header. Without `Last-Modified`, `ESIClient.get_public_contracts` restarts when a page was answered after page 1's expiry, and logs a warning on every multi-page sweep.
+*   Treat a repeated `contract_id` as a mismatch, never as a copy to drop. If a page is served twice, every header agrees and the repeats are the only sign that another page is missing.
+*   Do not stand in for a missing `Last-Modified` with a comparison of `Date` and expiry. A lifetime shorter than the read, or an `Age` counted twice, fails a healthy list every time. `ESIClient.get_public_contracts` logs a warning on every multi-page sweep without the header. A refresh during such a sweep can go unnoticed.
 
 **Where It Bit Us:** Found by review on 2026-12-22, before anyone traced a missing contract to it. Two live reads across an expiry that day both mixed generations. In The Forge, pages 1 to 20 came from one and 21 to 32 from the next. In a four-page region, pages 1 and 2 came from 15:05:44 and pages 3 and 4 from 15:35:44, with `X-Pages: 4` throughout. The new list was served on every page tried within three seconds of expiry. Fixed in `core/esi_client_class.py` (`_sweep_region`).
 
@@ -475,7 +476,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A conclusion about what ESI does or does not offer is drawn from a spec fetched with an explicit `X-Compatibility-Date`** — a header-less fetch answers for the oldest published date, currently 2020-01-01 (ESI-4)
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
-- [ ] **A multi-page ESI read returns one whole generation or raises** — pages matched by `Last-Modified` and `X-Pages`, and no empty, 404, 204 or 304 page read as the end — wherever absence from the list means something (ESI-7)
+- [ ] **A multi-page ESI read returns one whole generation or raises** — pages matched by `Last-Modified` and `X-Pages`, no repeated id, and no empty, 404, 204 or 304 page read as the end — wherever absence from the list means something (ESI-7)
 - [ ] **Every new ESI call and wait goes through `ESIClient._send` and `_sleep`**, and a call stopped by its deadline leaves stored data as it was (ESI-8)
 
 ---

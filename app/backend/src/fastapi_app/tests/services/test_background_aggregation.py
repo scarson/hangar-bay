@@ -4770,7 +4770,7 @@ async def test_an_inconsistent_sweep_does_not_hide_live_contracts(
     record = json.loads(store[INGEST_KEY])
     assert (record["outcome"], record["regions_ok"], record["regions_failed"]) == ("partial", 1, 1)
     path = "/v1/contracts/public/10000002/"
-    reason = f"Page 2 of {path} is from another generation than page 1"
+    reason = f"Page 2 of {path} is from another generation than the pages before it"
     assert [message for _, _, message in _loud_records(caplog)] == [
         f"Sweep 1/3 of {path} was inconsistent: {reason}",
         f"Sweep 2/3 of {path} was inconsistent: {reason}",
@@ -4804,6 +4804,108 @@ async def test_a_run_whose_only_region_is_never_read_whole_is_a_failure(
 
     record = json.loads(store[INGEST_KEY])
     assert (record["outcome"], record["last_success_at"]) == ("failure", prior)
+
+
+async def test_a_page_served_twice_does_not_hide_the_contracts_it_displaced(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Page 2 answers with page 1's rows, under the same generation and page total. Every
+    header agrees, so the repeated ids are the only sign that two contracts are missing."""
+    ids = [950001, 950002, 950003, 950004]
+    server = _EsiServer()
+
+    def two_pages(rows_of_page_2: list[int]):
+        def respond(request: httpx.Request) -> httpx.Response:
+            page_ids = ids[:2] if request.url.params["page"] == "1" else rows_of_page_2
+            return httpx.Response(
+                200,
+                json=[_courier_contract_dict(cid) for cid in page_ids],
+                headers={"X-Pages": "2", "Last-Modified": _EsiServer.LAST_MODIFIED},
+            )
+        return respond
+
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                server.regions = {10000002: two_pages(ids[2:])}
+                await service.run_aggregation()
+                assert await _visible_contracts(db_session) == set(ids)
+                assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+                server.regions = {10000002: two_pages(ids[:2])}
+                await service.run_aggregation()
+
+    assert await _visible_contracts(db_session) == set(ids)
+    assert json.loads(store[INGEST_KEY])["outcome"] == "failure"
+    path = "/v1/contracts/public/10000002/"
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        f"Sweep 1/3 of {path} was inconsistent: Repeated contracts in {path}",
+        f"Sweep 2/3 of {path} was inconsistent: Repeated contracts in {path}",
+        "Failed to fetch contracts for region 10000002: ESI request failed with status 200: "
+        f"Repeated contracts in {path}",
+    ]
+
+
+async def test_a_contract_listed_in_two_regions_is_stored_under_the_first(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """One upsert statement cannot write a row twice, so passing both copies on would
+    abort the run for every region. Both regions were read whole and both count as ok."""
+    regions = [10000043, 10000002]
+    server = _EsiServer(
+        regions={
+            10000043: [_courier_contract_dict(950001), _courier_contract_dict(950002)],
+            10000002: [_courier_contract_dict(950002), _courier_contract_dict(950003)],
+        }
+    )
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service(regions).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+
+    stored = await db_session.execute(
+        select(Contract.contract_id, Contract.start_location_region_id)
+    )
+    assert dict(stored.tuples().all()) == {
+        950001: 10000043, 950002: 10000043, 950003: 10000002,
+    }
+    assert await _visible_contracts(db_session) == {950001, 950002, 950003}
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["regions_ok"], record["regions_failed"]) == ("success", 2, 0)
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Region 10000002 lists 1 contracts already read from another region; each is kept "
+        "under the region read first."
+    ]
+
+
+async def test_a_region_configured_twice_is_read_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    server = _EsiServer(
+        regions={
+            10000002: [_courier_contract_dict(950001)],
+            10000043: [_courier_contract_dict(950002)],
+        }
+    )
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002, 10000043, 10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+
+    assert server.regions_requested() == [10000002, 10000043]
+    assert await _visible_contracts(db_session) == {950001, 950002}
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["regions_ok"]) == ("success", 2)
+    assert _loud_records(caplog) == []
 
 
 # --- run deadline ------------------------------------------------------------

@@ -1538,7 +1538,7 @@ async def test_a_generation_change_mid_sweep_restarts_the_sweep(caplog):
     assert result == ([21, 22], [])
     assert _loud_messages(caplog) == [
         "Sweep 1/3 of /v1/contracts/public/10000002/ was inconsistent: Page 2 of "
-        "/v1/contracts/public/10000002/ is from another generation than page 1"
+        "/v1/contracts/public/10000002/ is from another generation than the pages before it"
     ]
 
 
@@ -1728,22 +1728,43 @@ async def test_an_unreadable_or_elapsed_expiry_never_delays_a_sweep(expires):
     assert result == ([11, 12], [])
 
 
-async def test_a_contract_on_two_pages_is_returned_once(caplog):
-    """The same id twice in one upsert aborts the whole run's transaction."""
+REPEATED_CONTRACTS = [
+    pytest.param([12, 13], id="one-contract-on-both-pages"),
+    pytest.param([11, 12], id="page-served-twice"),
+    pytest.param([13, 13], id="twice-on-one-page"),
+]
+
+
+@pytest.mark.parametrize("second_page", REPEATED_CONTRACTS)
+async def test_a_contract_seen_twice_in_a_sweep_restarts_it(second_page, caplog):
+    """Dropping the copy would leave a list that looks whole: whatever the second page
+    should have held is missing, though the page total and the generation both agree."""
     result = await _sweep([
         (1, _contract_page([11, 12], 2)),
-        (2, _contract_page([12, 13], 2)),
+        (2, _contract_page(second_page, 2)),
+        *_whole_sweep(21, GENERATION_1),
     ])
 
-    assert result == ([11, 12, 13], [])
+    assert result == ([21, 22], [])
     assert _loud_messages(caplog) == [
-        "Dropped 1 repeated contracts from the sweep of /v1/contracts/public/10000002/."
+        "Sweep 1/3 of /v1/contracts/public/10000002/ was inconsistent: "
+        "Repeated contracts in /v1/contracts/public/10000002/"
     ]
+
+
+async def test_a_sweep_that_repeats_contracts_every_time_raises():
+    outcome, slept = await _sweep([
+        (1, _contract_page([11, 12], 2)),
+        (2, _contract_page([11, 12], 2)),
+    ] * 3)
+
+    assert isinstance(outcome, ESISweepInconsistentError)
+    assert slept == []
 
 
 UNVERIFIED_SWEEP = (
     "/v1/contracts/public/10000002/ sent no Last-Modified, so its pages cannot be "
-    "matched to one generation; relying on the page total and expiry alone."
+    "matched to one generation; a refresh during the sweep could go unnoticed."
 )
 
 
@@ -1758,48 +1779,65 @@ async def test_pages_without_last_modified_still_sweep_with_a_warning(caplog):
     assert _loud_messages(caplog) == [UNVERIFIED_SWEEP]
 
 
-@pytest.mark.parametrize("seconds_after_expiry", [0, 5])
-async def test_without_last_modified_a_page_answered_after_expiry_restarts_the_sweep(
-    seconds_after_expiry, caplog
-):
-    """The refresh can move a contract off an unread page and onto one already read, and
-    the page total rarely changes with it. That contract would be taken as delisted
-    though it is still for sale, so the clock has to stand in for the missing header."""
-    later = ESI_NOW + timedelta(seconds=40 + seconds_after_expiry)
+async def test_later_pages_that_name_two_generations_restart_a_sweep_whose_first_named_none(caplog):
+    """The header missing from page 1 is no reason to ignore it on the pages that have it."""
     result = await _sweep([
-        (1, _contract_page([11], 2, last_modified=None, fresh_for=40)),
-        (2, _contract_page([12], 2, last_modified=None, answered_at=later)),
-        (1, _contract_page([21], 2, last_modified=None, answered_at=later)),
-        (2, _contract_page([22], 2, last_modified=None, answered_at=later)),
+        (1, _contract_page([11], 3, last_modified=None)),
+        (2, _contract_page([12], 3, last_modified=GENERATION_1)),
+        (3, _contract_page([13], 3, last_modified=GENERATION_2)),
+        *_whole_sweep(21, GENERATION_2),
     ])
 
     assert result == ([21, 22], [])
-    assert _loud_messages(caplog)[0] == UNVERIFIED_SWEEP
+    assert _loud_messages(caplog) == [
+        UNVERIFIED_SWEEP,
+        "Sweep 1/3 of /v1/contracts/public/10000002/ was inconsistent: Page 3 of "
+        "/v1/contracts/public/10000002/ is from another generation than the pages before it",
+    ]
+
+
+async def test_a_header_missing_from_page_1_alone_does_not_fail_the_region():
+    result = await _sweep([
+        (1, _contract_page([11], 3, last_modified=None)),
+        (2, _contract_page([12], 3)),
+        (3, _contract_page([13], 3)),
+    ])
+
+    assert result == ([11, 12, 13], [])
 
 
 @pytest.mark.parametrize(
     "lifetime",
     [
         pytest.param({"fresh_for": None}, id="no-expiry-at-all"),
-        pytest.param({"Cache-Control": "public, max-age=0"}, id="always-revalidate"),
+        pytest.param({"fresh_for": 40}, id="expires-while-the-sweep-runs"),
+        pytest.param(
+            {"Cache-Control": "public, max-age=100", "Age": "60"},
+            id="partly-spent-in-a-shared-cache",
+        ),
     ],
 )
-async def test_without_last_modified_or_a_usable_lifetime_the_sweep_still_completes(lifetime):
-    """A route whose lifetime says nothing about its next refresh would otherwise look
-    like a straddle on every sweep, and ingestion would stop for good."""
-    def page(number: int) -> tuple[int, httpx.Response]:
-        answered_at = ESI_NOW + timedelta(seconds=number)
-        return number, _contract_page(
-            [10 + number], 2, last_modified=None, answered_at=answered_at, **lifetime
-        )
+async def test_without_last_modified_a_lifetime_never_fails_a_healthy_region(lifetime):
+    """Comparing the pages' Dates with page 1's expiry would call each of these a refresh on
+    every attempt: the lifetime is shorter than the sweep, or a cache sent the original Date
+    with an Age already taken off. Ingestion would then stop for good."""
+    result = await _sweep([
+        (page, _contract_page(
+            [10 + page], 3, last_modified=None,
+            answered_at=ESI_NOW + timedelta(seconds=25 * (page - 1)), **lifetime,
+        ))
+        for page in (1, 2, 3)
+    ])
 
-    script = [page(1), page(2)]
-    if "Cache-Control" in lifetime:
-        script.insert(0, page(1))  # nothing left of its lifetime: waited out once
+    assert result == ([11, 12, 13], [])
 
-    outcome, _ = await _sweep(script)
 
-    assert outcome == [11, 12]
+async def test_a_lifetime_that_never_moves_on_is_waited_out_only_once():
+    first = (1, _contract_page([11], 2, last_modified=None, **{"Cache-Control": "max-age=0"}))
+
+    result = await _sweep([first, first, (2, _contract_page([12], 2, last_modified=None))])
+
+    assert result == ([11, 12], [2])
 
 
 # --- deadlines: no call outlasts the time its owner gave it ------------------

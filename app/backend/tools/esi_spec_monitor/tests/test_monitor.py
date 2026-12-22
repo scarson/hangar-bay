@@ -919,7 +919,7 @@ def test_the_manifest_declares_the_headers_that_prove_a_list_is_whole_and_no_oth
     assert declared == {
         "GET /contracts/public/{region_id}": {
             "Last-Modified": (
-                "core/esi_client_class.py ESIClient.get_public_contracts / _SweepGeneration"
+                "core/esi_client_class.py ESIClient._sweep_region"
             ),
             "X-Pages": "core/esi_client_class.py ESIClient.get_public_contracts / _read_page",
         },
