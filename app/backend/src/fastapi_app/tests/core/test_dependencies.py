@@ -1,5 +1,5 @@
 # ABOUTME: Pins the request-scoped ESIClient wiring in core/dependencies.py.
-# ABOUTME: Deleting the rate_limit_wait_budget kwarg would keep the rest of the suite green.
+# ABOUTME: Deleting either of its keyword arguments would keep the rest of the suite green.
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,3 +21,13 @@ async def test_get_esi_client_sets_a_1s_rate_limit_wait_budget():
     )
 
     assert client.rate_limit_wait_budget == 1.0
+
+
+async def test_get_esi_client_is_labelled_as_a_request_caller():
+    """The request counter separates user traffic from ingestion by this label alone;
+    without it a watchlist add is counted as ingestion's own request."""
+    client = await get_esi_client(
+        settings=MagicMock(), http_client=MagicMock(), redis_client=MagicMock()
+    )
+
+    assert client.caller == "request"

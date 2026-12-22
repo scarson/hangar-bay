@@ -522,6 +522,18 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 
 ---
 
+### DEPLOY-7: Rolling back past a migration aborts the deploy, leaving the faulty code live
+
+**The Flaw:** A rollback is a deploy of an earlier SHA, and every deploy first runs `alembic upgrade head` (`render.yaml`'s `preDeployCommand`). The database is stamped with the newest revision applied to it. If the older commit does not contain that revision, Alembic exits with `Can't locate revision identified by '<rev>'` and the deploy aborts.
+
+**Why It Matters:** It fails at the worst moment. The bad code keeps serving while the rollback appears to be what is broken. Having written the migration to be backward compatible does not help: Alembic never gets far enough to care.
+
+**The Fix:** **MUST NOT roll back to a SHA that lacks a migration already applied to production**, including one from an unrelated branch. Ship a risky change's migration as its own earlier release, so the rollback target contains it. When the target would lack it, roll forward: revert the faulty code in a commit that keeps the migration file, and deploy that.
+
+**Where It Bit Us:** Not yet. Reproduced locally with the pinned Alembic 1.16.1 while reviewing `docs/superpowers/plans/2026-12-22-ingestion-governor-and-topology.md`, which had planned such a rollback.
+
+---
+
 ### §5.C — Review Checklist
 
 - [ ] **`DATABASE_URL` reaches the engine driver-qualified** — the Settings validator normalizes `postgresql://`; no code assumes the platform sends `+asyncpg` (DEPLOY-1)
@@ -530,6 +542,7 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 - [ ] **Deploys are timed into the post-ingestion idle window, and same-commit redeploys go through the CD workflow's `workflow_dispatch` `sha` input** — a `pre_deploy_failed` ~38s in is the lock_timeout collision signature, not a migration bug (DEPLOY-4)
 - [ ] **`alembic heads` prints exactly one revision** — work split across parallel tasks authored its schema changes as a single migration up front, rather than one per task (DEPLOY-5)
 - [ ] **The backend lock was audited directly (OSV or pip-audit over a `pdm export`), not inferred clean from Dependabot** — Dependabot does not index `pdm.lock`, so its silence covers only the npm tree (DEPLOY-6)
+- [ ] **The rollback target contains every migration already applied to production** — a rollback runs `alembic upgrade head` first and aborts on a revision it cannot find (DEPLOY-7)
 
 ---
 
@@ -620,6 +633,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 ---
 
 # Appendix A: Historical Changelog
+
+## 2026-12-22 — DEPLOY-7 added: a rollback cannot go back past an applied migration
+
+- Added DEPLOY-7. Recorded pre-emptively. Two independent plan reviews on the same day found the same mistake, one in the ingestion topology plan and one in the static data migration plan: each promised a rollback to the previous SHA for a change that carried a migration.
 
 ## 2026-12-22 — ESI-5 added: static universe lookups removed at compatibility date 2026-11-19
 
@@ -780,6 +797,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-4 | Pre-deploy migrations collide with in-flight ingestion; redeploy via CD dispatch | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-5 | Parallel tasks each authoring a migration leave two alembic heads; `upgrade head` aborts the deploy | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | DEPLOY-6 | Dependabot does not index pdm.lock; backend deps need a direct OSV/pip-audit pass | MEDIUM | VALIDATED | Deployment & Platform |
+| DEPLOY-7 | Rolling back to a SHA that lacks an applied migration aborts the deploy with the faulty code live | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
 | ORCH-1 | Analysis Dispatches Must Persist Findings | HIGH | VALIDATED | Orchestration |
 

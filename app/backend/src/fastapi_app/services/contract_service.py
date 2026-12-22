@@ -839,7 +839,7 @@ def _detail_item(contract: Contract, names: dict[int, str]) -> ContractDetailSch
     )
 
 
-def _live_item_bearing_contracts():
+def live_item_bearing_contracts():
     """The population the readiness signal measures, as filter criteria.
 
     Expired and delisted rows are out because ingestion never revisits them: their
@@ -877,7 +877,7 @@ async def _enrichment_is_current(db: AsyncSession) -> bool:
             ),
         )
         .select_from(Contract)
-        .where(*_live_item_bearing_contracts())
+        .where(*live_item_bearing_contracts())
     )
     live, enriched = counts.one()
     return live > 0 and enriched / live >= _ENRICHMENT_READINESS_RATIO
@@ -897,7 +897,7 @@ async def _live_category_ids(db: AsyncSession) -> set[int]:
     rows = await db.execute(
         select(ContractItem.category_id)
         .join(Contract, Contract.contract_id == ContractItem.contract_id)
-        .where(*_live_item_bearing_contracts(), ContractItem.category_id.is_not(None))
+        .where(*live_item_bearing_contracts(), ContractItem.category_id.is_not(None))
         .distinct()
     )
     return set(rows.scalars())
