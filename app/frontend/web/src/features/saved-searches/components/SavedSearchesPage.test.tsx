@@ -1,7 +1,7 @@
 // ABOUTME: SavedSearchesPage tests over the real /saved-searches route — auth branches, empty state, Apply/Rename/Delete, error + skeleton sync.
 // ABOUTME: TEST-8: wait for the loading skeleton (role=status "Loading saved searches") to unmount before asserting list content.
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, screen, waitFor, waitForElementToBeRemoved } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, waitForElementToBeRemoved, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { emptyContractPage, jsonResponse, taxonomyResponse } from '../../../test/http'
 import { renderApp } from '../../../test/renderApp'
@@ -13,7 +13,7 @@ const SAVED = [
 ]
 
 interface Call { url: string; method?: string; body?: string }
-function stubFetch(handler: (url: string, call: Call) => Response): Call[] {
+function stubFetch(handler: (url: string, call: Call) => Response | Promise<Response>): Call[] {
   const calls: Call[] = []
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input as Request
@@ -181,7 +181,192 @@ describe('SavedSearchesPage', () => {
   })
 })
 
+describe('SavedSearchesPage row failures', () => {
+  const ROWS = [SAVED[0], { ...SAVED[0], id: 2, name: 'Second search' }]
+  const GONE = 'This saved search no longer exists. Reload the page to update the list.'
+  type Answer = () => Response | Promise<Response>
+
+  /** Both rows over a list that reflects successful mutations; writes answer whatever the test sets. */
+  async function openRows(write: { answer: Answer }) {
+    let rows = ROWS
+    const calls = stubFetch(async (url, call) => {
+      if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (/\/me\/notifications\//.test(url)) return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
+      if (call.method === 'GET') return jsonResponse(rows)
+      const response = await write.answer()
+      const id = Number(url.split('/').at(-1))
+      if (response.ok && call.method === 'DELETE') rows = rows.filter((row) => row.id !== id)
+      if (response.ok && call.method === 'PUT') {
+        rows = rows.map((row) => (row.id === id ? { ...row, name: JSON.parse(call.body!).name } : row))
+      }
+      return response
+    })
+    renderApp('/saved-searches')
+    await screen.findByText('Second search')
+    const [first, second] = screen.getAllByRole('listitem').map((item) => within(item))
+    return { first, second, writes: () => calls.filter((call) => call.method !== 'GET') }
+  }
+
+  type Row = Awaited<ReturnType<typeof openRows>>['first']
+  async function submitRename(row: Row, name: string) {
+    await userEvent.click(row.getByRole('button', { name: 'Rename' }))
+    fireEvent.change(row.getByLabelText('New name'), { target: { value: name } })
+    await userEvent.click(row.getByRole('button', { name: 'Save' }))
+  }
+  async function confirmDelete(row: Row) {
+    await userEvent.click(row.getByRole('button', { name: 'Delete' }))
+    await userEvent.click(row.getByRole('button', { name: 'Confirm delete?' }))
+  }
+
+  it.each([
+    { label: 'a name conflict', answer: () => jsonResponse({ detail: 'duplicate' }, 409), message: 'A saved search with that name already exists. Choose another name.' },
+    { label: 'a name the server rejects', answer: () => jsonResponse({ detail: [{ loc: ['body', 'name'], msg: 'too long' }] }, 422), message: 'That name is not valid. Use a name of 100 characters or fewer.' },
+    { label: 'a row that is gone', answer: () => jsonResponse({ detail: 'not found' }, 404), message: GONE },
+    { label: 'a server failure', answer: () => jsonResponse({ detail: 'boom' }, 500), message: 'Could not rename this search. Try again.' },
+    { label: 'a network failure', answer: () => { throw new TypeError('Failed to fetch') }, message: 'Could not rename this search. Try again.' },
+  ])('explains $label on the renamed row alone and keeps the typed name', async ({ answer, message }) => {
+    const { first, second } = await openRows({ answer })
+
+    await submitRename(first, 'Existing name')
+
+    expect((await first.findByRole('alert')).textContent).toBe(message)
+    expect(first.getByLabelText('New name')).toHaveValue('Existing name')
+    expect(first.getByLabelText('New name')).toHaveAccessibleDescription(message)
+    expect(second.queryByRole('alert')).not.toBeInTheDocument()
+    expect(second.getByText('Second search')).toBeInTheDocument()
+  })
+
+  it('clears a rename failure when the name is edited, then renames', async () => {
+    const write: { answer: Answer } = { answer: () => jsonResponse({ detail: 'duplicate' }, 409) }
+    const { first, writes } = await openRows(write)
+    await submitRename(first, 'Second search')
+    await first.findByRole('alert')
+
+    fireEvent.change(first.getByLabelText('New name'), { target: { value: 'Third search' } })
+    expect(first.queryByRole('alert')).not.toBeInTheDocument()
+
+    write.answer = () => jsonResponse({ ...ROWS[0], name: 'Third search' })
+    await userEvent.click(first.getByRole('button', { name: 'Save' }))
+    expect(await first.findByText('Third search')).toBeInTheDocument()
+    expect(first.queryByRole('alert')).not.toBeInTheDocument()
+    expect(writes().map((call) => JSON.parse(call.body!).name)).toEqual(['Second search', 'Third search'])
+  })
+
+  it('clears a rename failure on cancel and does not bring it back on reopening', async () => {
+    const { first } = await openRows({ answer: () => jsonResponse({ detail: 'duplicate' }, 409) })
+    await submitRename(first, 'Second search')
+    await first.findByRole('alert')
+
+    await userEvent.click(first.getByRole('button', { name: 'Cancel' }))
+    expect(first.queryByRole('alert')).not.toBeInTheDocument()
+    expect(first.getByText('Cheap frigates')).toBeInTheDocument()
+
+    await userEvent.click(first.getByRole('button', { name: 'Rename' }))
+    expect(first.queryByRole('alert')).not.toBeInTheDocument()
+    expect(first.getByLabelText('New name')).toHaveValue('Cheap frigates')
+  })
+
+  it.each([
+    { label: 'a server failure', answer: () => jsonResponse({ detail: 'boom' }, 500), message: 'Could not delete this search. Try again.' },
+    { label: 'a network failure', answer: () => { throw new TypeError('Failed to fetch') }, message: 'Could not delete this search. Try again.' },
+    { label: 'a row that is gone', answer: () => jsonResponse({ detail: 'not found' }, 404), message: GONE },
+  ])('explains $label on the row that was not deleted', async ({ answer, message }) => {
+    const { first, second } = await openRows({ answer })
+
+    await confirmDelete(first)
+
+    expect((await first.findByRole('alert')).textContent).toBe(message)
+    expect(first.getByText('Cheap frigates')).toBeInTheDocument()
+    expect(second.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('clears a delete failure when a fresh attempt is armed, then deletes', async () => {
+    const write: { answer: Answer } = { answer: () => jsonResponse({ detail: 'boom' }, 500) }
+    const { first } = await openRows(write)
+    await confirmDelete(first)
+    await first.findByRole('alert')
+    // Moving on from the confirmation leaves the plain Delete button behind.
+    fireEvent.blur(first.getByRole('button', { name: 'Confirm delete?' }))
+    expect(first.getByRole('alert')).toBeInTheDocument()
+
+    await userEvent.click(first.getByRole('button', { name: 'Delete' }))
+    expect(first.queryByRole('alert')).not.toBeInTheDocument()
+
+    write.answer = () => new Response(null, { status: 204 })
+    await userEvent.click(first.getByRole('button', { name: 'Confirm delete?' }))
+    await waitFor(() => expect(screen.queryByText('Cheap frigates')).not.toBeInTheDocument())
+    expect(screen.getByText('Second search')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('shows a delete failure that arrives after the confirmation has disarmed', async () => {
+    let fail: (() => void) | undefined
+    const { first, writes } = await openRows({
+      answer: () => new Promise<Response>((resolve) => { fail = () => resolve(jsonResponse({ detail: 'boom' }, 500)) }),
+    })
+    await confirmDelete(first)
+    await waitFor(() => expect(fail).toBeDefined())
+    fireEvent.blur(first.getByRole('button', { name: 'Confirm delete?' }))
+
+    // Re-arming mid-request must neither offer a second delete nor lose sight
+    // of the first one.
+    await userEvent.click(first.getByRole('button', { name: 'Delete' }))
+    expect(first.getByRole('button', { name: 'Confirm delete?' })).toBeDisabled()
+    fireEvent.blur(first.getByRole('button', { name: 'Confirm delete?' }))
+    expect(first.getByRole('button', { name: 'Delete' })).toBeInTheDocument()
+
+    fail!()
+    expect(await first.findByRole('alert')).toHaveTextContent('Could not delete this search. Try again.')
+    expect(first.getByRole('button', { name: 'Delete' })).toBeInTheDocument()
+    expect(writes()).toHaveLength(1)
+  })
+
+  it('returns to the sign-in prompt when a rename finds the session expired', async () => {
+    let signedIn = true
+    stubFetch((url, call) => {
+      if (/\/api\/v1\/me$/.test(url)) return signedIn ? jsonResponse(AUTHED) : jsonResponse({ detail: 'unauthenticated' }, 401)
+      if (/\/me\/notifications\//.test(url)) return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
+      if (call.method === 'GET') return jsonResponse(SAVED)
+      signedIn = false
+      return jsonResponse({ detail: 'unauthenticated' }, 401)
+    })
+    renderApp('/saved-searches')
+    await screen.findByText('Cheap frigates')
+    await submitRename(within(screen.getByRole('listitem')), 'Renamed')
+    expect(await screen.findByRole('heading', { name: /sign in to use saved searches/i })).toBeInTheDocument()
+  })
+})
+
 describe('summarizeSearch', () => {
+  it.each([
+    { types: ['item_exchange'], expected: 'Types: item exchange' },
+    { types: ['auction'], expected: 'Types: auction' },
+    { types: ['courier'], expected: 'Types: courier' },
+    { types: ['loan'], expected: 'Types: loan' },
+    { types: ['unknown'], expected: 'Types: unknown' },
+    { types: ['courier', 'auction'], expected: 'Types: courier, auction' },
+  ] as const)('names the selected contract types $types', ({ types, expected }) => {
+    expect(summarizeSearch({ ships_only: false, contract_type: [...types] })).toBe(
+      `All contracts · ${expected} · sorted by date issued desc`,
+    )
+  })
+
+  it.each([
+    { stored: true, expected: 'All contracts · BPC only · sorted by date issued desc' },
+    // Excluding copies still lists contracts holding no blueprint at all, so it
+    // must not read as a search for originals.
+    { stored: false, expected: 'All contracts · Excludes blueprint copies · sorted by date issued desc' },
+    { stored: null, expected: 'All contracts · sorted by date issued desc' },
+    { stored: undefined, expected: 'All contracts · sorted by date issued desc' },
+  ])('reads a stored is_bpc of $stored', ({ stored, expected }) => {
+    expect(summarizeSearch({ ships_only: false, is_bpc: stored })).toBe(expected)
+  })
+
+  it('claims no contract types when the stored list is empty or null', () => {
+    expect(summarizeSearch({ contract_type: [] })).not.toContain('Types')
+    expect(summarizeSearch({ contract_type: null })).not.toContain('Types')
+  })
+
   it('names the taxonomy and blueprint criteria, so two such searches read differently', () => {
     // The line is what tells one saved search from another. Without these,
     // every blueprint search on the page reads "All contracts · sorted by …"

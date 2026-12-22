@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { Button } from '../../../components/Button'
 import { Input } from '../../../components/Input'
-import type { SavedSearch } from '../../../lib/api/client'
+import { ApiError, type SavedSearch } from '../../../lib/api/client'
 import type { components } from '../../../lib/api/schema'
 import { useDocumentTitle } from '../../../lib/useDocumentTitle'
 import { RequireSignIn } from '../../auth/components/RequireSignIn'
@@ -19,7 +19,13 @@ export function summarizeSearch(p: Partial<SavedSearchParameters>): string {
   const parts: string[] = []
   if (p.search) parts.push(`“${p.search}”`)
   parts.push(p.ships_only ? 'Ships only' : 'All contracts')
-  if (p.is_bpc) parts.push('BPC only')
+  if (p.contract_type?.length) {
+    parts.push(`Types: ${p.contract_type.map((type) => type.replaceAll('_', ' ')).join(', ')}`)
+  }
+  // Excluding copies is not a search for originals: contracts holding no
+  // blueprint at all satisfy it too.
+  if (p.is_bpc === true) parts.push('BPC only')
+  else if (p.is_bpc === false) parts.push('Excludes blueprint copies')
   if (p.min_price != null || p.max_price != null) {
     const lo = p.min_price != null ? formatIsk(p.min_price) : '0'
     const hi = p.max_price != null ? formatIsk(p.max_price) : '∞'
@@ -103,6 +109,20 @@ function SavedSearchesList() {
   )
 }
 
+/** What to do about a failed rename or delete. Only failures that can pass unchanged are told to try again. */
+function rowFailureMessage(action: 'rename' | 'delete', error: Error): string {
+  if (error instanceof ApiError) {
+    if (error.status === 404) return 'This saved search no longer exists. Reload the page to update the list.'
+    if (action === 'rename' && error.status === 409) {
+      return 'A saved search with that name already exists. Choose another name.'
+    }
+    if (action === 'rename' && error.status === 422) {
+      return 'That name is not valid. Use a name of 100 characters or fewer.'
+    }
+  }
+  return `Could not ${action} this search. Try again.`
+}
+
 function SavedSearchRow({ saved }: { saved: SavedSearch }) {
   const navigate = useNavigate()
   const rename = useRenameSavedSearch()
@@ -119,6 +139,17 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
     return () => clearTimeout(timer)
   }, [confirmDelete])
 
+  // Only a failure is cleared: resetting a request still in flight would drop
+  // the pending state that keeps it from being sent twice, and its outcome.
+  const clearFailures = () => {
+    if (rename.isError) rename.reset()
+    if (remove.isError) remove.reset()
+  }
+  const renameFailure = rename.error !== null ? rowFailureMessage('rename', rename.error) : null
+  const failure =
+    renameFailure ?? (remove.error !== null ? rowFailureMessage('delete', remove.error) : null)
+  const failureId = `saved-search-failure-${saved.id}`
+
   const apply = () =>
     // parseContractSearch returns a ContractSearch (an interface — no implicit index signature), but
     // the cross-route navigate `search` slot wants { [k: string]: unknown }. Bridge through unknown
@@ -127,6 +158,11 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
       to: '/contracts',
       search: parseContractSearch(saved.search_parameters as Record<string, unknown>) as unknown as Record<string, unknown>,
     })
+
+  const editName = (event: React.ChangeEvent<HTMLInputElement>) => {
+    clearFailures()
+    setName(event.target.value)
+  }
 
   const submitRename = (event: React.FormEvent) => {
     event.preventDefault()
@@ -145,9 +181,9 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
                 focus into it follows the disclosure (WCAG-recommended) rather than the page-load
                 disorientation jsx-a11y/no-autofocus guards against. */}
             {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
-            <Input id={`rename-${saved.id}`} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+            <Input id={`rename-${saved.id}`} value={name} onChange={editName} aria-describedby={renameFailure !== null ? failureId : undefined} autoFocus />
             <Button type="submit" variant="primary" disabled={rename.isPending || name.trim().length === 0}>Save</Button>
-            <Button type="button" onClick={() => { setRenaming(false); setName(saved.name) }}>Cancel</Button>
+            <Button type="button" onClick={() => { clearFailures(); setRenaming(false); setName(saved.name) }}>Cancel</Button>
           </form>
         ) : (
           <>
@@ -159,7 +195,7 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
       {!renaming ? (
         <div className="flex shrink-0 items-center gap-2">
           <Button variant="primary" onClick={apply}>Apply</Button>
-          <Button onClick={() => setRenaming(true)}>Rename</Button>
+          <Button onClick={() => { clearFailures(); setRenaming(true) }}>Rename</Button>
           {confirmDelete ? (
             <Button
               className="text-danger"
@@ -170,9 +206,16 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
               Confirm delete?
             </Button>
           ) : (
-            <Button className="text-danger" onClick={() => setConfirmDelete(true)}>Delete</Button>
+            <Button className="text-danger" onClick={() => { clearFailures(); setConfirmDelete(true) }}>Delete</Button>
           )}
         </div>
+      ) : null}
+      {/* Beside the rename form and the confirmation, not inside either: a failure
+          can land after its own controls have closed. */}
+      {failure !== null ? (
+        <p id={failureId} role="alert" aria-live="polite" className="w-full text-xs text-danger">
+          {failure}
+        </p>
       ) : null}
     </li>
   )
