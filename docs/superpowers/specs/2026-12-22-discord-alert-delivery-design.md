@@ -217,7 +217,7 @@ Duplicates are the accepted cost: delivery is at-least-once, as the clean-sheet 
 |---|---|
 | Title | Watched hull names, comma-separated, at most 200 characters |
 | URL | `{FRONTEND_ORIGIN}/contracts/{contract_id}` |
-| Price | "Contract price", or for auctions "Starting bid" plus "Buyout" if set. "Unknown" when ESI sent none. It names the contract because a contract can include other items |
+| Price | "Contract price", or for auctions "Starting bid" plus "Buyout" if set. "Unknown" when ESI sent none. It names the contract because a contract can include other items. **If the contract also asks for items in return** (any item with `is_included = false`), every amount says so: "1 ISK plus requested items". Real contracts pair a token price with requested PLEX (one Orca was listed at 1 ISK plus 494 PLEX), so the ISK figure alone would mislead. Read from the contract's items when the message is built |
 | Location | Station name, at most 120 characters, or "Unknown location" |
 | Expires | `<t:{unix}:R>`, which Discord renders live in the reader's timezone. A written "3 hours left" would freeze when posted |
 | Thumbnail | Hull image from `images.evetech.net`, as the site uses |

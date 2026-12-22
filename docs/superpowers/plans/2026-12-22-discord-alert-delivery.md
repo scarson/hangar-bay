@@ -144,6 +144,7 @@ class ContractAlert:
     contract_id: int; contract_type: str; type_ids: tuple[int, ...]; type_names: tuple[str, ...]
     price: Decimal | None; buyout: Decimal | None; location: str | None
     date_issued: datetime; date_expired: datetime
+    requests_items: bool                   # the contract also asks for items in return
 
 def build_alert_message(shown: Sequence[ContractAlert], total: int, origin: str) -> dict: ...
 def build_test_message() -> dict: ...
@@ -154,6 +155,7 @@ Pure functions, no I/O. Content rules are in §8.
 
 **Tests first**
 - Exact payloads for an item exchange, an auction with and without a buyout, and an unknown price.
+- **(M)** When the contract requests items, no amount stands alone: "1 ISK plus requested items", on the bid and the buyout alike.
 - Ten worst-case alerts (every field at its limit, every character needing an escape) stay under 6000 characters.
 - `@everyone`, `<@123>`, `[x](http://evil)`, bidirectional overrides and zero-width characters are neutralised; escaping never ends on a lone backslash.
 - Every payload has `allowed_mentions == {"parse": []}`.
@@ -228,6 +230,7 @@ Behaviour is in §7. Check for any pending row first, so an idle tick costs one 
 - Two concurrent claims take different webhooks. Use two real connections, because the savepoint fixture cannot show this.
 - 27 contracts: one POST, 10 embeds, 10 `delivered`, 17 `summarized`, nothing next tick.
 - Two watched hulls in one contract: one embed naming both, and both rows `delivered`.
+- **(M)** A contract with an item where `is_included` is false is posted with "plus requested items"; one with only included items is not.
 - A contract that is unlisted while pending is not sent. It is sent if it returns, and dropped after 24 hours or at expiry if not. A webhook with only such rows is never claimed.
 - Six hours of timeouts disable nothing. Rows are dropped after attempt 12.
 - Pause: three different failing webhooks trigger it; one webhook failing three times does not; a global 429 triggers it at once.
