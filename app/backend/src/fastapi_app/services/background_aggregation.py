@@ -461,8 +461,9 @@ class ContractAggregationService:
         # self.cache = cache # Removed cache client attribute
         self.esi_client = esi_client
         self.settings = settings  # Assign the injected settings
-        # When the current run must be done with ESI. None outside a run, which sets no
-        # limit. Kept here as well as on the client, whose deadline moves during the run.
+        # When the current run must be done with ESI. None until the first run, which sets
+        # no limit. A finished run's deadline stays until the next run replaces it. Kept
+        # here as well as on the client, whose deadline moves during the run.
         self._run_deadline: Deadline | None = None
         # Contracts whose items are stored as this process's ENRICHMENT_VERSION reads them
         # and lack only a type or group lookup that failed. Held in memory rather than on
@@ -484,12 +485,14 @@ class ContractAggregationService:
 
     def _run_budget_seconds(self) -> float:
         """How long one run may spend on ESI. Clamped, because refusing a bad setting at
-        startup would take the site down with it."""
-        return min(
-            self.settings.AGGREGATION_RUN_BUDGET_SECONDS,
+        startup would take the site down with it. Zero or less leaves only the clamp: taken
+        literally it would stop ingestion for good."""
+        longest = (
             MAX_RUN_BUDGET_SHARE_OF_INTERVAL
-            * self.settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS,
+            * self.settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS
         )
+        budget = self.settings.AGGREGATION_RUN_BUDGET_SECONDS
+        return min(budget, longest) if budget > 0 else longest
 
     def _start_run_deadline(self) -> None:
         """Give the run that is starting its own ESI allowance."""
