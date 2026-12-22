@@ -40,6 +40,53 @@ def test_an_answer_from_discord_breaks_the_run():
     assert not pause.is_active()
 
 
+def test_one_refused_webhook_is_that_webhooks_fault():
+    pause = DiscordPause(_Clock())
+    for _ in range(10):
+        pause.record_refusal(1)
+    assert not pause.refusals_look_like_our_fault()
+    assert not pause.is_active()
+
+
+def test_refusals_of_different_webhooks_are_our_fault_and_three_pause():
+    clock = _Clock()
+    pause = DiscordPause(clock)
+    pause.record_refusal(1)
+    pause.record_refusal(2)
+    assert pause.refusals_look_like_our_fault()
+    assert not pause.is_active()
+    pause.record_refusal(3)
+    assert pause.is_active()
+
+    # Until something is accepted, one refusal per pause is enough to pause again.
+    clock.now += 300
+    assert not pause.is_active()
+    pause.record_refusal(1)
+    assert pause.is_active()
+    assert pause.refusals_look_like_our_fault()
+
+
+def test_only_an_accepted_message_clears_the_refusals():
+    pause = DiscordPause(_Clock())
+    pause.record_refusal(1)
+    pause.record_answer()
+    pause.record_refusal(2)
+    assert pause.refusals_look_like_our_fault()
+    pause.record_accepted()
+    pause.record_refusal(3)
+    assert not pause.refusals_look_like_our_fault()
+
+
+def test_accepted_messages_and_refusals_break_a_run_of_failures():
+    for answered in (DiscordPause.record_accepted, lambda pause: pause.record_refusal(9)):
+        pause = DiscordPause(_Clock())
+        pause.record_failure(1)
+        pause.record_failure(2)
+        answered(pause)
+        pause.record_failure(3)
+        assert not pause.is_active()
+
+
 def test_after_a_pause_it_takes_three_more_failures():
     clock = _Clock()
     pause = DiscordPause(clock)

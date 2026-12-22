@@ -226,6 +226,7 @@ Behaviour is in §7. Check for any pending row first, so an idle tick costs one 
 - One case per outcome row: states, `next_attempt_at`, `last_failure`, disabled fields.
 - A webhook served in one tick is due again in the next one 60 s later, and a one-second `Retry-After` does not get it claimed twice in one tick.
 - Two timeouts and then one refusal do not disable a webhook; three refusals do.
+- **(M)** A refusal drops only the alerts the message showed. When every webhook is refused, none is disabled and delivery pauses, with one attempt after each pause.
 - **(M)** Each crash point in §7, by raising at that point and running a second tick. Exactly the two marked cases send twice, and none loses an alert.
 - **(M)** The webhook is replaced while a send is in progress and the old URL returns 404: the new webhook stays active and the rows stay pending. If the old URL succeeds instead, the rows are `delivered`.
 - Two concurrent claims take different webhooks. Use two real connections, because the savepoint fixture cannot show this.

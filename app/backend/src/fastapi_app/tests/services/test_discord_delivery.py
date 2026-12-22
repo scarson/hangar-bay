@@ -211,6 +211,71 @@ async def test_three_refusals_in_a_row_disable_the_webhook(world, status):
     assert (webhook.status, webhook.disabled_reason) == ("disabled", "rejected")
 
 
+async def test_a_refusal_drops_only_the_alerts_that_were_in_the_message(world):
+    user = await world.user()
+    await world.alert(user, 100, type_ids=(621, 587))
+    for contract_id in range(1, 12):
+        await world.alert(user, contract_id)
+    world.answer_with(400)
+    await world.tick()
+    # The newest ten: contract 100, with both its alerts, and contracts 11 to 3.
+    assert await world.states(user) == ["pending"] * 2 + ["dropped"] * 11
+
+    world.answer_with(204)
+    await world.tick()
+    assert sorted(embed["url"].rsplit("/", 1)[1] for embed in world.embeds) == ["1", "2"]
+    assert await world.states(user) == ["delivered"] * 2 + ["dropped"] * 11
+
+
+async def test_refusals_of_every_webhook_are_our_fault_and_disable_none(world, monkeypatch):
+    """A fault in our own payload is refused everywhere; it must not disconnect every user."""
+    monkeypatch.setattr(delivery, "MAX_EMBEDS", 1)
+    users = [await world.user(n) for n in range(1, 5)]
+    for number in range(80):
+        await world.alert(users[number % 4], number)
+    world.answer_with(400)
+    await world.tick()
+    assert len(world.posts) == 3
+    assert world.pause.is_active()
+
+    for _ in range(120):
+        await world.tick()
+    webhooks = [await world.webhook(user) for user in users]
+    assert [webhook.status for webhook in webhooks] == ["active"] * 4
+    # Only the very first refusal could have been the webhook's own fault.
+    assert sorted(webhook.consecutive_failures for webhook in webhooks) == [0, 0, 0, 1]
+    # One message per pause, not one per webhook and minute.
+    assert len(world.posts) <= 3 + 120 / 5
+
+    world.answer_with(204)
+    await world.tick(1800)
+    assert [(await world.webhook(user)).last_failure for user in users] == [None] * 4
+    assert not world.pause.refusals_look_like_our_fault()
+
+
+async def test_a_webhook_near_its_limit_survives_a_fault_of_ours(world):
+    first = await world.user(1, next_attempt_at=world.now - timedelta(hours=1))
+    second = await world.user(2, last_failure="rejected", consecutive_failures=2)
+    await world.alert(first, 1)
+    await world.alert(second, 2)
+    world.answer_with(400)
+    await world.tick()
+    webhook = await world.webhook(second)
+    assert (webhook.status, webhook.consecutive_failures) == ("active", 2)
+    assert await world.states(second) == ["dropped"]
+
+
+async def test_a_refused_webhook_is_disabled_while_others_are_accepted(world):
+    broken, healthy = await world.user(1), await world.user(2)
+    world.answer = lambda request: httpx.Response(400 if "-1-" in request.url.path else 204)
+    for number in range(3):
+        await world.alert(broken, 10 + number)
+        await world.alert(healthy, 20 + number)
+        await world.tick(600)
+    assert (await world.webhook(broken)).status == "disabled"
+    assert await world.states(healthy) == ["delivered"] * 3
+
+
 async def test_two_timeouts_and_a_refusal_are_not_three_refusals(world):
     user = await world.user()
     await world.alert(user, 1)

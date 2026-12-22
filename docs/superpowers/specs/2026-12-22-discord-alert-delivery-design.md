@@ -198,7 +198,7 @@ Duplicates are the accepted cost: delivery is at-least-once, as the clean-sheet 
 | `delivered` | 2xx | `delivered` or `summarized` | Failures reset; next send at the next tick, or later if the headers ask |
 | `rate_limited` | 429 | stay pending | Wait for `Retry-After` or the backoff, whichever is longer; never disabled. If the limit is global, or the reply has no `X-RateLimit-Scope`, pause **all** delivery for that long, at most 1 h |
 | `gone`, `unauthorized` | 404, 401 | dropped | Disabled at once |
-| `rejected` | 3xx, any other 4xx | this batch dropped | Backoff; disabled after three in a row |
+| `rejected` | 3xx, any other 4xx | the ones the message showed (at most ten contracts) are dropped; the rest stay pending | Backoff; disabled after three in a row, unless the refusals look like our fault (below) |
 | `blocked` | 403 | stay pending | Backoff; never disabled |
 | `unavailable` | 5xx, timeout, connection or TLS error | stay pending | Backoff; never disabled |
 | `undecryptable` | stored value fails to decrypt or match | stay pending | Backoff; never disabled, because the usual cause is a missing key on our side. Logged as an error |
@@ -207,6 +207,7 @@ Duplicates are the accepted cost: delivery is at-least-once, as the clean-sheet 
 - **Our own waits are measured from the start of the tick, less 5 s.** Measured from the end of the send, a 60 s wait always ends just after the next tick, so every webhook would be served every second tick. `Retry-After` is measured from the reply and never shortened.
 - **Retry-After** must be a finite number and is clamped to between 1 s and 24 h; anything else counts as 60 s. **A limit that covers every webhook is clamped to 1 h.** Any user can provoke one with a test post, and alerts are given up after 24 hours, so a day-long pause would lose everyone's. If the limit still holds after an hour, the next send learns that and pauses again.
 - **Pausing.** If three *different* webhooks in a row end in `blocked` or `unavailable`, all delivery pauses for 5 minutes. Requiring three different ones stops one broken webhook from pausing everyone. The pause is held in memory, so a restart clears it. Saves and tests respect the pause and can start one through a global 429, but their other failures do not count towards the three: users must not be able to pause everyone's delivery.
+- **Refusals that are our fault.** A refusal is about the message, and every webhook gets messages from the same code. So once a second *different* webhook is refused with no alert message accepted in between, refusals stop counting towards disabling, and at the third different webhook all delivery pauses for 5 minutes. Without this, one bad payload would have disconnected every user after three refusals each. The list of refused webhooks is kept across pauses and cleared only by an accepted alert message: each pause is then followed by a single attempt, which costs at most ten alerts instead of ten per webhook. At most one webhook, the first to be refused, can collect strikes during such a fault, and only while no other has been refused. An accepted *test* message proves nothing, because it is a different, fixed message. The limit of the rule: a fault that affects only some messages, with accepted ones in between, still counts as the webhook's own.
 - **Disabling keeps the ciphertext**, so "Re-enable" needs no new paste.
 
 ## 8. The message
@@ -259,6 +260,7 @@ There is no account page. Alert settings live on the Notifications page, so a "D
 | Oldest pending over 15 min, outcomes `unavailable` | Discord outage | None. Delivery resumes by itself with one digest per webhook, up to 30 min after Discord recovers. To hurry it: `UPDATE discord_webhooks SET next_attempt_at = now() WHERE status = 'active'` |
 | Any `blocked`, or a pause caused by a global limit | Discord is refusing our IP or user agent | Turn the flag off, then investigate |
 | Jump in `gone` or `unauthorized` | Discord returned false 404s or 401s | Flag off; when it recovers, run the statement below |
+| `rejected` from several webhooks, delivery paused again and again | Discord refuses the messages we build | Turn the flag off and fix the payload. Each attempt costs up to ten alerts. If webhooks were disabled before the pause began, run the statement below |
 | Any `undecryptable` | An old key was removed from `TOKEN_CIPHER_KEYS` | Put the key back; delivery recovers by itself |
 | Last tick timestamp not moving | Scheduler stopped | Restart the service |
 
@@ -268,7 +270,7 @@ The flag is read from the environment, so changing it on Render takes a restart.
 UPDATE discord_webhooks
 SET status = 'active', disabled_reason = NULL, disabled_at = NULL,
     consecutive_failures = 0, last_failure = NULL, next_attempt_at = now()
-WHERE disabled_reason IN ('gone', 'unauthorized')
+WHERE disabled_reason IN ('gone', 'unauthorized', 'rejected')
   AND disabled_at BETWEEN '<start>' AND '<end>';
 ```
 

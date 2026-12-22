@@ -327,6 +327,10 @@ class DiscordDeliveryService:
             self.pause.pause_for(result.retry_after)
         elif result.outcome in (SendOutcome.BLOCKED, SendOutcome.UNAVAILABLE):
             self.pause.record_failure(claim.webhook_id)
+        elif result.outcome is SendOutcome.REJECTED:
+            self.pause.record_refusal(claim.webhook_id)
+        elif result.outcome is SendOutcome.DELIVERED:
+            self.pause.record_accepted()
         elif result.outcome is not SendOutcome.UNDECRYPTABLE:
             self.pause.record_answer()
 
@@ -373,32 +377,26 @@ class DiscordDeliveryService:
         # Refusals and other failures are counted separately, in one column: the count starts
         # again whenever the kind changes.
         same_kind = refused == (webhook.last_failure == SendOutcome.REJECTED)
-        webhook.consecutive_failures = (
-            webhook.consecutive_failures + 1 if same_kind else 1
-        )
+        if not same_kind:
+            webhook.consecutive_failures = 0
+        if not (refused and self.pause.refusals_look_like_our_fault()):
+            webhook.consecutive_failures += 1
         webhook.last_failure = result.outcome
-        backoff = _BACKOFF_MINUTES[
-            min(webhook.consecutive_failures, len(_BACKOFF_MINUTES)) - 1
-        ]
+        step = min(max(webhook.consecutive_failures, 1), len(_BACKOFF_MINUTES))
+        backoff = _BACKOFF_MINUTES[step - 1]
         webhook.next_attempt_at = _next_attempt(claim, result, backoff * 60, now)
         if refused:
             if webhook.consecutive_failures >= REFUSALS_BEFORE_DISABLING:
                 # Drops the refused alerts too, with all the others in one statement.
                 await disable_webhook(db, webhook, result.outcome, now)
                 return
-            # Sending the same content again would be refused again.
-            await _set_state(
-                db, [row.id for row in claim.rows], DiscordAlertState.DROPPED
-            )
+            # Sending the same content again would be refused again. The alerts that were not
+            # in the message stay queued.
+            shown, _ = _split_by_shown(claim.rows)
+            await _set_state(db, shown, DiscordAlertState.DROPPED)
 
     async def _mark_sent(self, db: AsyncSession, claim: Claim, now: datetime) -> None:
-        shown_contracts = {
-            alert.contract_id for alert in _group_by_contract(claim.rows)[:MAX_EMBEDS]
-        }
-        shown = [row.id for row in claim.rows if row.contract_id in shown_contracts]
-        others = [
-            row.id for row in claim.rows if row.contract_id not in shown_contracts
-        ]
+        shown, others = _split_by_shown(claim.rows)
         # Two statements follow, so take every lock first, in one order.
         await db.execute(_locked(shown + others))
         await _set_state(
@@ -484,6 +482,16 @@ def _group_by_contract(rows: Sequence[Row]) -> list[ContractAlert]:
         )
         for contract_id, group in by_contract.items()
     ]
+
+
+def _split_by_shown(rows: Sequence[Row]) -> tuple[list[int], list[int]]:
+    """Notification ids of the alerts a message shows as embeds, and of all the others."""
+    shown_contracts = {
+        alert.contract_id for alert in _group_by_contract(rows)[:MAX_EMBEDS]
+    }
+    shown = [row.id for row in rows if row.contract_id in shown_contracts]
+    others = [row.id for row in rows if row.contract_id not in shown_contracts]
+    return shown, others
 
 
 def _next_attempt(
