@@ -7,7 +7,7 @@
 
 **Spec:** [`2026-12-22-discord-alert-delivery-design.md`](../specs/2026-12-22-discord-alert-delivery-design.md). It is authoritative for behaviour; section numbers below (§) refer to it. This plan covers files, interfaces, tests and order only.
 
-**Status:** Tasks 1–9 (backend) are being built on the defaults in the spec's decision table (§2). Sam has not reviewed the spec yet, so merging still waits for that review.
+**Status:** Tasks 1–12 are built on the defaults in the spec's decision table (§2). Sam has not reviewed the spec yet, so merging still waits for that review.
 
 | Task | Status |
 |---|---|
@@ -20,7 +20,10 @@
 | 7. Queue new matches, drop webhooks on transfer | Done |
 | 8. Delivery run | Done |
 | 9. Schedule and measure | Done |
-| 10–13. UI, end-to-end specs, documentation, rollout | Not started; separate branch |
+| 10. Settings card | Done |
+| 11. End-to-end specs | Done |
+| 12. Documentation | Done |
+| 13. Rollout (Sam) | Not started |
 
 An independent security review of Tasks 1–9 led to fixes, all on the same branch. The task descriptions below include them; the reasons are in the spec's reasoning record (§12).
 
@@ -269,7 +272,7 @@ Register `deliver_discord_alerts` with `max_instances=1` and a first run at 180 
 
 ```ts
 useDiscordWebhook()        // key: ['notifications', 'discordWebhook', characterId]
-useSaveDiscordWebhook()    // mutation, gcTime: 0 so the URL is not kept in the mutation cache
+useSaveDiscordWebhook()    // mutate(readUrl): takes a function, because variables stay in the mutation cache
 useTestDiscordWebhook()
 useRemoveDiscordWebhook()
 ```
@@ -302,7 +305,7 @@ Add `interceptDiscordWebhook`. **Every existing spec that opens `/notifications`
 - F007: add Discord delivery as a story, linking to the spec.
 - Pitfalls: (a) httpx logs full request URLs at INFO, so a secret in a URL leaks by default; (b) our 422 responses echo the request body.
 - `.env.example`: the two settings, and a note on the key-rotation comment that dropping a key also breaks saved webhooks.
-- `render.yaml`: `DISCORD_DELIVERY_ENABLED` with `sync: false`, so the dashboard holds the value and a blueprint sync cannot undo an emergency switch-off. Unset means off.
+- `render.yaml`: `DISCORD_DELIVERY_ENABLED` with `sync: false`, so the dashboard holds the value and a blueprint sync cannot undo an emergency switch-off. Unset means off; an empty value stops the service from starting.
 - Dashboard: outcomes, oldest pending age, paused.
 
 **Commit:** `docs: document discord alert delivery and its operating rules`
@@ -310,8 +313,8 @@ Add `interceptDiscordWebhook`. **Every existing spec that opens `/notifications`
 ## Task 13: Rollout (Sam)
 
 1. Deploy with the flag off. Confirm the migration ran and ingestion is healthy.
-2. Create a webhook in a throwaway channel, turn the flag on, and connect it from the UI. Check the embed on desktop and on a phone.
-3. Search the production logs for `/api/webhooks/`. Any match must show `[redacted]`.
+2. Create a webhook in a throwaway channel. Add `DISCORD_DELIVERY_ENABLED=true` to the API service by hand (Render ignores new `sync: false` keys on an existing blueprint), then connect the webhook from the UI. Check the embed on desktop and on a phone.
+3. Search the production logs, ignoring case, for `webhooks/` and for its percent-encoded form `webhooks%2F`. Do not search for `/api/webhooks/`: we send to `/api/v10/webhooks/`. Any Discord URL found must show `[redacted]`.
 4. Delete the webhook in Discord and press **Send test**: the card should show it as disabled. If the logged outcome is not `gone`, correct §3 of the spec.
 5. Watch the oldest-pending gauge for a day before telling the corp.
 

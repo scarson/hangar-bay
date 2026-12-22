@@ -113,6 +113,47 @@
       "targets": [
         {"refId": "A", "expr": "{app=\"hangar-bay\"} |= \"event_name\""}
       ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Discord posts by outcome",
+      "description": "Messages posted to Discord webhooks, per minute, averaged over a few minutes: one post shows as a low, wide bump. Kind is alert or test. An outcome's very first post after a restart can be missing, because its series starts at 1.",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROM}"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 26},
+      "fieldConfig": {"defaults": {"unit": "cpm", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "60 * sum by (kind, outcome) (rate(hangar_bay_discord_posts_total[$__rate_interval]))", "legendFormat": "{{kind}} {{outcome}}"}
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Discord: oldest pending alert",
+      "description": "Age of the oldest alert that could be sent and has not been. Over 15 minutes usually means a Discord outage.",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROM}"},
+      "gridPos": {"h": 8, "w": 6, "x": 12, "y": 26},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "max(hangar_bay_discord_oldest_pending_age_seconds)", "legendFormat": "oldest pending"}
+      ]
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "Discord delivery paused",
+      "description": "1 while all posting to Discord is paused. Reads 0 while the feature is switched off.",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROM}"},
+      "gridPos": {"h": 8, "w": 6, "x": 18, "y": 26},
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [{"type": "value", "options": {"0": {"text": "No", "color": "green"}, "1": {"text": "Paused", "color": "orange"}}}]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {"refId": "A", "expr": "max(hangar_bay_discord_paused)"}
+      ]
     }
   ]
 }

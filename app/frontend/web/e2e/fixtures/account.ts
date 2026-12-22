@@ -70,3 +70,27 @@ export function makeNotification(overrides: Partial<WireNotification> = {}): Wir
     ...overrides,
   }
 }
+
+export interface WireDiscordWebhook {
+  available: boolean
+  state: 'not_configured' | 'active' | 'disabled'
+  id_hint: string | null
+  disabled_reason: 'gone' | 'unauthorized' | 'rejected' | null
+  failing: boolean
+  last_delivered_at: string | null
+  created_at: string | null
+}
+
+/** Nothing saved, with the feature switched on. The backend answers `available: false` by default. */
+export function makeDiscordWebhook(overrides: Partial<WireDiscordWebhook> = {}): WireDiscordWebhook {
+  return {
+    available: true,
+    state: 'not_configured',
+    id_hint: null,
+    disabled_reason: null,
+    failing: false,
+    last_delivered_at: null,
+    created_at: null,
+    ...overrides,
+  }
+}
