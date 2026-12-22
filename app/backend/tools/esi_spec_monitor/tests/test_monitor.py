@@ -910,17 +910,20 @@ def test_an_endpoint_declaring_no_headers_projects_no_header_map():
     assert all("response_headers" not in entry for entry in projection.values())
 
 
-def test_the_manifest_declares_the_item_page_total_and_no_other_header():
+def test_the_manifest_declares_the_headers_that_prove_a_list_is_whole_and_no_other():
     declared = {
         endpoint.key: endpoint.consumed_response_headers
         for endpoint in MANIFEST
         if endpoint.consumed_response_headers
     }
     assert declared == {
+        "GET /contracts/public/{region_id}": {
+            "Last-Modified": (
+                "core/esi_client_class.py ESIClient._sweep_region"
+            ),
+            "X-Pages": "core/esi_client_class.py ESIClient.get_public_contracts / _read_page",
+        },
         "GET /contracts/public/items/{contract_id}": {
-            "X-Pages": (
-                "core/esi_client_class.py ESIClient.get_contract_items / "
-                "_read_contract_item_page"
-            )
-        }
+            "X-Pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_page",
+        },
     }
