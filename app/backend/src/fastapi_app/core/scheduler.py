@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import datetime, timedelta  # Added for next_run_time
 
@@ -6,11 +7,19 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
 
 from ..core.config import Settings  # Keep for type hint if settings obj is still passed for interval
-from ..services.scheduled_jobs import run_aggregation_job, run_watchlist_matcher_job
+from ..services.scheduled_jobs import (
+    run_aggregation_job,
+    run_watchlist_matcher_job,
+    wait_for_running_jobs,
+)
 from ..services.background_aggregation import ContractAggregationService  # Import the service
 from ..services.watchlist_matcher import WatchlistMatcherService
 
 logger = logging.getLogger(__name__)
+
+# How long a stopping process waits for cancelled jobs to roll back and release their locks.
+# Render kills a service 30 s after asking it to stop, and open requests are drained first.
+JOB_STOP_TIMEOUT_SECONDS = 10
 
 
 def create_scheduler(app: FastAPI, settings: Settings) -> AsyncIOScheduler:
@@ -24,6 +33,25 @@ def create_scheduler(app: FastAPI, settings: Settings) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(jobstores=jobstores)
     app.state.scheduler = scheduler
     return scheduler
+
+
+async def stop_scheduler(scheduler: AsyncIOScheduler) -> None:
+    """Cancel the running jobs and wait for them to clean up.
+
+    The process exits as soon as the application's shutdown returns. A job that has not
+    finished by then leaves its lock behind, and the next process skips its first run.
+    """
+    scheduler.shutdown()
+    # The scheduler cancels its jobs from a callback, which has to run before the wait can
+    # tell the jobs that are stopping from any that were about to start.
+    await asyncio.sleep(0)
+    still_running = await wait_for_running_jobs(JOB_STOP_TIMEOUT_SECONDS)
+    if still_running:
+        logger.warning(
+            "%s scheduled job(s) still running %ss after being cancelled; their locks may "
+            "outlive this process.",
+            still_running, JOB_STOP_TIMEOUT_SECONDS,
+        )
 
 
 def add_aggregation_job(scheduler: AsyncIOScheduler, aggregation_service: ContractAggregationService, settings: Settings):  # Add service, keep settings for interval
