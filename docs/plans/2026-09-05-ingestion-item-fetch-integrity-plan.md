@@ -104,23 +104,25 @@ notes and commit messages.
      in the Deviations / Discoveries subsections below it — never above the table. -->
 
 **Plan review:** ✅ COMPLETED 2026-09-05 — 5 rounds, terminating round independent (cold read, GPT-6 Astra high)
-**Overall:** 0/2 phases shipped; 0 deferred. Task 1 is implemented on the execution branch.
+**Overall:** 0/2 phases shipped; 0 deferred. Both tasks are implemented on `claude/item-fetch-integrity`; the PR, its reviews and integration into `dev` remain.
 
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
 | 1 — Complete uncached item reads | 🚧 In progress | — (branch commit `6198954cc6`, not yet integrated) | Task 1 implemented and verified; 1/1 tasks complete |
-| 2 — Actual 304 and failure boundaries | 🚧 In progress | — | Task 2; depends on Task 1 |
+| 2 — Actual 304 and failure boundaries | 🚧 In progress | — (branch commit `ab5e83b181`, not yet integrated) | Task 2 implemented and verified; publication open |
 
 ### Deviations
 
 - **Monitor snapshot built offline (Task 1).** The monitor CLI was not run, because its User-Agent carries a personal email address. `snapshot.json` came from the same `build_snapshot` and `serialize` functions over saved copies of both specs. See Task 1's monitor step.
 - **Snapshot carries six more changes than the header (Task 1).** The newest view moved to 2026-11-19, which drops six consumed `/universe/*` routes. See Task 1's monitor step.
 - **Reviews (both tasks).** The execution session could not start a separate reviewer and had no second model provider. The implementer reviewed its own work; the independent and cross-provider reviews this plan asks for remain open for the PR.
+- **One documentation line beyond the listed files (Task 2).** `design/fastapi/00-fastapi-architecture-overview.md` named the deleted exception as its example, so `761bfc89c0` names `ESIRequestFailedError` instead.
 - **Environment (both tasks).** Run on Linux with a per-worktree PostgreSQL and Redis, not the Windows setup in Verification environment. Neither the PowerShell commands nor `--basetemp` were needed.
 - Preparation PR review extended Task 1 to register the consumed `200 X-Pages` header in the ESI drift monitor, test its projection/comparison and regenerate that monitor's snapshot. This keeps the changed ESI dependency covered in the same implementation PR. The two-task sequence and production merge classification are unchanged.
 
 ### Discoveries
 
+- **2026-12-22:** two comments outside this plan's files still describe a 304 as skipping work: `services/db_upsert.py:42` and the docstring of `test_an_empty_batch_is_a_no_op_rather_than_an_error` in `tests/services/test_db_upsert.py`. An ETag-304 region reaches the upsert with its cached contracts. Left unchanged because Task 2 limits source edits to its three files.
 - **2026-12-22:** no drift in the cited sources. Between the plan's base `f457acb2` and `dev` at `bd960994`, only `pdm.lock` and `pyproject.toml` changed under `app/backend`.
 - **2026-12-22:** ESI compatibility date 2026-11-19 has no `/universe/categories/{category_id}`, `/universe/groups/{group_id}`, `/universe/regions`, `/universe/regions/{region_id}`, `/universe/stations/{station_id}` or `/universe/types/{type_id}`. The pinned 2026-07-21 still serves all six, so nothing breaks until the pin or ESI's floor moves; item enrichment and system resolution depend on them (`core/esi_client_class.py`, the `get_universe_*` methods).
 - **2026-12-22:** `_get_with_transient_retry` retries only `ReadTimeout` and `ConnectError` (`core/esi_client_class.py`). Other transport errors, such as `RemoteProtocolError`, propagate raw on the first attempt. An item fetch still fails whole, so this is a retry-coverage gap and not an integrity one. Retry policy is out of this plan's scope.
@@ -320,7 +322,7 @@ Include the response request path in each message. Do not log bodies. No cache c
 
 ## Phase 2 — Actual 304 and failure boundaries
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:30:33Z on branch `claude/item-fetch-integrity`.
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:30:33Z on branch `claude/item-fetch-integrity`. Implemented in `ab5e83b181` (2026-12-22); full backend suite 899 passed, flake8 clean. Awaiting PR review and integration into `dev`.
 
 ### Task 2: Remove the unreachable exception and preserve real cached-region behavior
 
@@ -332,7 +334,7 @@ Include the response request path in each message. Do not log bodies. No cache c
 
 **Before starting work:** Invoke `superpowers:test-driven-development`. Read `docs/pitfalls/testing-pitfalls.md`. Follow failing test → minimal implementation → green. Include the real boundary behavior in tests before removing branches.
 
-- [ ] **Rewrite each impossible service test in place, preserving its purpose and assertions.** The five test functions that import the exception must all remain represented. The last freshness function is parameterized across two Redis failures:
+- [x] **Rewrite each impossible service test in place, preserving its purpose and assertions.** The five test functions that import the exception must all remain represented. The last freshness function is parameterized across two Redis failures:
 
 | Existing test | Replacement boundary and retained assertion |
 |---|---|
@@ -368,7 +370,7 @@ assert [(c["contract_id"], c["_hb_region_id"]) for c in contracts] == [
 assert (regions_ok, regions_failed) == (2, 0)
 ```
 
-- [ ] **Run the replacements before deleting production code.** They should already pass through actual current 304 behavior. This is characterization, not a manufactured failing test for dead-code deletion. Task 1 supplies the production bug's red/green evidence. Falsify the region-data assertion by temporarily making cached 304 reads return `[]`. The nonempty cached-region tests must fail. Restore and rerun.
+- [x] **Run the replacements before deleting production code.** They should already pass through actual current 304 behavior. This is characterization, not a manufactured failing test for dead-code deletion. Task 1 supplies the production bug's red/green evidence. Falsify the region-data assertion by temporarily making cached 304 reads return `[]`. The nonempty cached-region tests must fail. Restore and rerun.
 
   Add a real-boundary cached-region commit-failure case using cached courier contracts with input region stamps `-1`. Take `db_session`. Bind `bg_agg.AsyncSessionLocal` to a `TEST_DATABASE_URL` sessionmaker through `monkeypatch`. Follow `test_freshness_success_when_all_regions_fetch_ok` for database setup and `test_freshness_failure_when_commit_raises` for the commit failure boundary. Dispose the engine in `finally`, even if an assertion fails. Serve names and station HTTP responses as specified for the successful cached-region case. Assert outcome `failure` with the previous last-success time and gauge preserved. Capture/assert the expected failure log. A successful 304 fetch cannot freshen a failed transaction.
 
@@ -392,7 +394,7 @@ finally:
 
   In the commit-failure test, inject the failing `commit` on sessions created by this `maker`, as the existing commit-failure test does. Preserve this test-DB binding and cleanup.
 
-- [ ] **Remove only unreachable production code.** Delete the `ESINotModifiedError` class, its import, and the dedicated catches in `_fetch_regions` and `_fetch_item_rows`. Retain their ordinary `Exception` isolation and counter logic. Replace comments asserting that all 304s skip work with accurate descriptions. Cached nonempty bodies are processed and committed. Only empty fetch results take the no-data path. Search the touched tests' section comments and docstrings for the same false model. Preserve comments whose claims remain true. Do not add compatibility aliases or catches for the deleted class.
+- [x] **Remove only unreachable production code.** Delete the `ESINotModifiedError` class, its import, and the dedicated catches in `_fetch_regions` and `_fetch_item_rows`. Retain their ordinary `Exception` isolation and counter logic. Replace comments asserting that all 304s skip work with accurate descriptions. Cached nonempty bodies are processed and committed. Only empty fetch results take the no-data path. Search the touched tests' section comments and docstrings for the same false model. Preserve comments whose claims remain true. Do not add compatibility aliases or catches for the deleted class.
 
 ```powershell
 # From repository root; no matches is the expected final source state.
@@ -401,4 +403,8 @@ rg -n ESINotModifiedError app/backend/src/fastapi_app
 
 - [ ] **Verify and independently review the combined batch.** Using the environment commands, run the focused modules, lint, then the complete backend suite. Confirm all former scenarios remain covered. Confirm all expected error logs are captured/asserted. Confirm existing region ETag and retry tests pass. Confirm there are no new skips or source changes outside the listed files. After completing this group, review once from a perspective the individual tasks did not apply: follow HTTP bytes through page completion, database rows, ship flag/version, region counters, transaction commit and freshness record. Run further rounds only while material findings continue. Stop on a clean independent round. Include a cross-provider review for the data-integrity surface.
 
+  > **Status, 2026-12-22.** Focused modules, lint and the full suite passed, and the implementer traced the path from HTTP bytes to freshness record. The independent and cross-provider reviews have not been done, so this step stays open.
+
 - [ ] **Commit and publish.** Explicitly stage the three Task 2 files with `refactor(api): preserve real esi response coverage`. Record the work SHA in a separate plan-status commit. Push the branch. Open one PR to `dev` carrying both tasks, verification and `Review — data-integrity paths`. Wait for green CI. Investigate routine failures within the project's three-attempt limit. Provide Sam the reviewable PR. The coordinator alone performs root operations. Following Sam's eventual merge, record the verified merge SHA and both shipped phase banners in a follow-up documentation commit.
+
+  > **Status, 2026-12-22.** The work and plan-status commits exist on the branch. Pushing, opening the PR and recording the merge belong to the coordinating session.
