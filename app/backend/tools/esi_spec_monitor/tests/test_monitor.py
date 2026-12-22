@@ -13,11 +13,13 @@ is that a specific, deliberately-introduced mutation IS reported.
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
-from esi_spec_monitor.manifest import Endpoint, KnownAbsentField
+from esi_spec_monitor.manifest import MANIFEST, Endpoint, KnownAbsentField
 from esi_spec_monitor.monitor import (
+    SNAPSHOT_PATH,
     build_snapshot,
     compare_snapshots,
     format_report,
@@ -641,3 +643,20 @@ def test_unresolvable_ref_raises_rather_than_projecting_an_empty_shape():
     ]["schema"] = {"$ref": "#/components/schemas/DoesNotExist"}
     with pytest.raises(KeyError):
         project(spec, FIXTURE_MANIFEST)
+
+
+def test_every_consumed_endpoint_exists_at_the_date_the_client_sends():
+    """The committed snapshot may record a removal ahead of us, never one under us.
+
+    `--update` accepts whatever ESI publishes, so bumping the pinned date past a
+    route's removal and regenerating would leave the monitor green while the
+    application calls a route the served spec no longer has. The newest view is
+    allowed to show removals: that is advance notice, and it is what the pinned
+    view must not become.
+    """
+    snapshot = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+    pinned = snapshot["views"]["pinned"]
+    missing = [e.key for e in MANIFEST if not pinned.get(e.key, {}).get("present")]
+    assert missing == [], (
+        f"absent at {snapshot['pinned_compatibility_date']}, the date the client sends: {missing}"
+    )

@@ -29,7 +29,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4 | §4.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5 | §4.C |
 | 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6 | §5.C |
 | 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
@@ -409,6 +409,19 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Stands:** **Resolved.** Hangar Bay sends `X-Compatibility-Date: 2026-07-21`, the newest published date, chosen deliberately rather than inherited. Nothing broke in the move: every route we consume was byte-identical from the old `2020-01-01` floor through `2026-07-21`, and all nine are unauthenticated. The pin unblocks `/meta/status`, which does not exist at the old floor and which ESI-1 wants for upstream health. One consequence to carry forward: `/route/{origin}/{destination}` is a hard cutover at `2025-09-30` — `GET` with query parameters below it, `POST` with a JSON body, renamed preference values and an object envelope at or above it, with the old shape returning 404. Any future work that calls `/route/` must use the POST form. The monitor exists so that the *next* date question does not require a spike. It replaces a set of VCR cassettes that were deleted in PR #110 — they had been intended to catch this class of drift and could not, because they recorded our own app talking to itself (testing-pitfalls TEST-14) and because a live sample can only reveal drift the sample happens to contain.
 
+### ESI-5: ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19
+
+**The Flaw:** Ingestion resolves types, groups, categories and stations through ESI, and the region filter's codegen reads regions from it. CCP removed all of those static routes at compatibility date `2026-11-19`; the [announcement](https://developers.eveonline.com/blog/the-sde-over-http-static-data-dynamically) says "from the compatibility date 2026-11-19, these routes are no longer available via ESI" and moves the data to the Static Data Export (SDE) HTTP API. Bumping `ESI_COMPATIBILITY_DATE` to that date or later is therefore a migration, not a version bump.
+
+**Why It Matters:** Losing `/universe/types` and `/universe/groups` removes the ship flag, which decides the product's default view, and losing `/universe/stations` leaves every system id NULL. The failure can also hide: on 2026-12-22 the version-prefixed spellings we call (`/v3/universe/types/587/`) still answered 200 at `2026-11-19` while the documented spelling (`/universe/types/587`) answered 404. That is an undocumented leftover, so it is no evidence that the routes are safe to depend on.
+
+**The Fix:**
+*   Keep `ESI_COMPATIBILITY_DATE` below `2026-11-19` until the lookups listed in `tools/esi_spec_monitor/manifest.py` read from the SDE instead.
+*   Build no new feature on a static `/universe/*` route. `/universe/ids` and `/universe/names` were kept and remain fine.
+*   Expect differences when migrating: the SDE carries no ready-made NPC station names, and its security status is unrounded.
+
+**Where It Stands:** **Open, not urgent.** We send `2026-07-21`, where every route is still served. CCP has published no end date for older compatibility dates; its [versioning post](https://developers.eveonline.com/blog/changing-versions-v42-was-getting-out-of-hand) of 2025-07-10 says only that "we will aim to maintain at least one year's backwards compatibility", with exceptions announced separately. The monitor's snapshot records the six affected endpoints as absent in its newest view only, and `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a date bump ever carries that absence into the view we depend on.
+
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
 **The Flaw:** `Number('   ')` is `0`. A junk filter written as `typeof v === 'string' && v !== '' ? Number(v) : NaN` therefore lets a whitespace-only value through as a legitimate zero. Where 0 is itself a valid value for the field — every numeric query param here: `min_price`, `max_price`, `min_runs`, `min_me`, `min_te` and their maxima — nothing downstream can tell the accident from a deliberate zero.
@@ -433,6 +446,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A new or changed ESI dependency is added to `tools/esi_spec_monitor/manifest.py` in the same PR** — an endpoint or field outside the manifest is outside the drift monitor's lens (ESI-4)
 - [ ] **A conclusion about what ESI does or does not offer is drawn from a spec fetched with an explicit `X-Compatibility-Date`** — a header-less fetch answers for the oldest published date, currently 2020-01-01 (ESI-4)
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
+- [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
 
 ---
 
@@ -607,6 +621,11 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 
 # Appendix A: Historical Changelog
 
+## 2026-12-22 — ESI-5 added: static universe lookups removed at compatibility date 2026-11-19
+
+- Added ESI-5. The spec monitor had been red since 2026-11-20 with six `ENDPOINT_MISSING` notes, all in its newest-date view. The snapshot now accepts them as advance notice, because the date we send still serves every route.
+- Accepting them exposed a hole: a later date bump plus `--update` would have turned the monitor green with the routes missing from the view we depend on. A test on the committed snapshot now fails in that case.
+
 ## 2026-08-08 — WEB-2 added: a borrowed formatter rounds a measurement into a false claim
 
 - Added WEB-2. Found by F008 Task D5's full-stack verification, not by any test: the new composition summary formatted total volume with `formatIsk` (`maximumFractionDigits: 0`), so `2 Blueprints · 0.02 m³` rendered as `2 Blueprints · 0 m³`. Six of the ten composition-bearing contracts in the live dev corpus measured under 1 m³, because a blueprint copy is 0.01 m³ and blueprint lots are what that line most often describes.
@@ -754,6 +773,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-2 | `Expires` deprecated by event-driven invalidation; read `Cache-Control` | MEDIUM | VALIDATED | External Integrations (ESI) |
 | ESI-3 | ESI omits fields rather than sending falsy values; `== False` matches nothing | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-4 | No `X-Compatibility-Date` pins the client to the oldest published date | MEDIUM | VALIDATED | External Integrations (ESI) |
+| ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |
