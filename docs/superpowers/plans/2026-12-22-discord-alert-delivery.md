@@ -17,7 +17,7 @@
 | 4. Send safely | Done |
 | 5. Build the message | Done |
 | 6. Webhook API | Done |
-| 7. Queue new matches, drop webhooks on transfer | Not started |
+| 7. Queue new matches, drop webhooks on transfer | Done |
 | 8. Delivery run | Not started |
 | 9. Schedule and measure | Not started |
 | 10–13. UI, end-to-end specs, documentation, rollout | Not started; separate branch |
