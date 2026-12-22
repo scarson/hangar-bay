@@ -63,6 +63,7 @@ class _FreezingDatabase:
         server = await asyncio.start_server(self._connect, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         engine = create_async_engine(self.url.set(host="127.0.0.1", port=port))
+        tasks_before = asyncio.all_tasks()
         try:
             yield async_sessionmaker(engine, expire_on_commit=False)
         finally:
@@ -72,6 +73,12 @@ class _FreezingDatabase:
                 writer.close()
             server.close()
             await engine.dispose()
+            # Closing a connection that was dropped goes on waiting for the database. Left
+            # alone, those tasks are reported as errors in whichever test runs later.
+            left_over = asyncio.all_tasks() - tasks_before
+            for task in left_over:
+                task.cancel()
+            await asyncio.gather(*left_over, return_exceptions=True)
 
 
 @pytest.fixture
