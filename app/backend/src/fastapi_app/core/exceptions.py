@@ -26,3 +26,12 @@ class ESIWorkStoppedError(ESIRequestFailedError):
 
 class ESIDeadlineExceededError(ESIWorkStoppedError):
     """Raised when an ESI call cannot finish before its caller's deadline."""
+
+
+class ESIBudgetExhaustedError(ESIWorkStoppedError):
+    """Raised when ESI's rate limits leave no room for a call within its caller's patience.
+
+    420 is what ESI itself answers once its error budget is spent.
+    """
+    def __init__(self, status_code: int = 420, message: str = ""):
+        super().__init__(status_code, message)
