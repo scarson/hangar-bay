@@ -1,6 +1,6 @@
 // ABOUTME: F005 saved-searches manage page — auth-gated list with per-row Apply (navigate to /contracts), inline Rename, and two-step Delete.
 // ABOUTME: summarizeSearch renders a human-readable criteria line from the stored SavedSearchParameters blob.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { Button } from '../../../components/Button'
 import { Input } from '../../../components/Input'
@@ -130,6 +130,7 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
   const [renaming, setRenaming] = useState(false)
   const [name, setName] = useState(saved.name)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const renameCancelled = useRef(false)
 
   // Auto-disarm the two-step delete after 5s so a stray first click can't leave the row armed
   // indefinitely (blur also disarms; this covers the focus-retained case). Cleared on unmount/re-arm.
@@ -159,6 +160,12 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
       search: parseContractSearch(saved.search_parameters as Record<string, unknown>) as unknown as Record<string, unknown>,
     })
 
+  const openRename = () => {
+    clearFailures()
+    setName(saved.name)
+    setRenaming(true)
+  }
+
   const editName = (event: React.ChangeEvent<HTMLInputElement>) => {
     clearFailures()
     setName(event.target.value)
@@ -168,7 +175,27 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
     event.preventDefault()
     const trimmed = name.trim()
     if (trimmed.length === 0) return
-    rename.mutate({ id: saved.id, name: trimmed }, { onSuccess: () => setRenaming(false) })
+    renameCancelled.current = false
+    rename.mutate(
+      { id: saved.id, name: trimmed },
+      {
+        onSuccess: () => {
+          if (!renameCancelled.current) setRenaming(false)
+        },
+        onError: () => {
+          if (renameCancelled.current) rename.reset()
+        },
+      },
+    )
+  }
+
+  // A request already sent cannot be recalled, and stays pending so a second
+  // rename cannot race it. Its answer is no longer the user's concern: by then
+  // the form may be open again for another name, or the row on its way out.
+  const cancelRename = () => {
+    renameCancelled.current = true
+    clearFailures()
+    setRenaming(false)
   }
 
   return (
@@ -183,7 +210,7 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
             {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
             <Input id={`rename-${saved.id}`} value={name} onChange={editName} aria-describedby={renameFailure !== null ? failureId : undefined} autoFocus />
             <Button type="submit" variant="primary" disabled={rename.isPending || name.trim().length === 0}>Save</Button>
-            <Button type="button" onClick={() => { clearFailures(); setRenaming(false); setName(saved.name) }}>Cancel</Button>
+            <Button type="button" onClick={cancelRename}>Cancel</Button>
           </form>
         ) : (
           <>
@@ -195,7 +222,7 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
       {!renaming ? (
         <div className="flex shrink-0 items-center gap-2">
           <Button variant="primary" onClick={apply}>Apply</Button>
-          <Button onClick={() => { clearFailures(); setRenaming(true) }}>Rename</Button>
+          <Button onClick={openRename}>Rename</Button>
           {confirmDelete ? (
             <Button
               className="text-danger"

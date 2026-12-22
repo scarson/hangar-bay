@@ -321,6 +321,78 @@ describe('SavedSearchesPage row failures', () => {
     expect(writes()).toHaveLength(1)
   })
 
+  describe('a rename cancelled while its request is in flight', () => {
+    /** Submits a rename that answers only when told to, then cancels it. */
+    async function cancelRenameInFlight() {
+      let settle: ((response: Response) => void) | undefined
+      const write: { answer: Answer } = {
+        answer: () => new Promise<Response>((resolve) => { settle = resolve }),
+      }
+      const page = await openRows(write)
+      await submitRename(page.first, 'Second search')
+      await waitFor(() => expect(settle).toBeDefined())
+      await userEvent.click(page.first.getByRole('button', { name: 'Cancel' }))
+      return { ...page, write, settleRename: (response: Response) => settle!(response) }
+    }
+
+    it('leaves a reopened form open when the rename succeeds', async () => {
+      const { first, settleRename } = await cancelRenameInFlight()
+      await userEvent.click(first.getByRole('button', { name: 'Rename' }))
+      fireEvent.change(first.getByLabelText('New name'), { target: { value: 'Third search' } })
+      // One rename at a time, so the later name cannot be overtaken by the earlier.
+      expect(first.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+      settleRename(jsonResponse({ ...ROWS[0], name: 'Second search' }))
+
+      await waitFor(() => expect(first.getByRole('button', { name: 'Save' })).toBeEnabled())
+      expect(first.getByLabelText('New name')).toHaveValue('Third search')
+    })
+
+    it('opens on the stored name after the rename succeeds', async () => {
+      const { first, settleRename } = await cancelRenameInFlight()
+      settleRename(jsonResponse({ ...ROWS[0], name: 'Second search' }))
+      // The list then reports the name that was submitted.
+      await waitFor(() => expect(screen.getAllByText('Second search')).toHaveLength(2))
+
+      await userEvent.click(first.getByRole('button', { name: 'Rename' }))
+      expect(first.getByLabelText('New name')).toHaveValue('Second search')
+    })
+
+    it('says nothing in a reopened form when the rename fails', async () => {
+      const { first, settleRename } = await cancelRenameInFlight()
+      await userEvent.click(first.getByRole('button', { name: 'Rename' }))
+
+      settleRename(jsonResponse({ detail: 'duplicate' }, 409))
+
+      await waitFor(() => expect(first.getByRole('button', { name: 'Save' })).toBeEnabled())
+      expect(first.queryByRole('alert')).not.toBeInTheDocument()
+    })
+
+    it('does not hide a later delete failure', async () => {
+      const { first, write, settleRename } = await cancelRenameInFlight()
+      await userEvent.click(first.getByRole('button', { name: 'Delete' }))
+      await act(async () => settleRename(jsonResponse({ detail: 'duplicate' }, 409)))
+
+      write.answer = () => jsonResponse({ detail: 'boom' }, 500)
+      await userEvent.click(first.getByRole('button', { name: 'Confirm delete?' }))
+
+      await waitFor(() =>
+        expect(first.getByRole('alert').textContent).toBe('Could not delete this search. Try again.'),
+      )
+    })
+
+    it('leaves a rename submitted afterwards to close its own form', async () => {
+      const { first, write, settleRename } = await cancelRenameInFlight()
+      await act(async () => settleRename(jsonResponse({ detail: 'duplicate' }, 409)))
+
+      write.answer = () => jsonResponse({ ...ROWS[0], name: 'Third search' })
+      await submitRename(first, 'Third search')
+
+      expect(await first.findByText('Third search')).toBeInTheDocument()
+      expect(first.queryByLabelText('New name')).not.toBeInTheDocument()
+    })
+  })
+
   it('returns to the sign-in prompt when a rename finds the session expired', async () => {
     let signedIn = true
     stubFetch((url, call) => {
