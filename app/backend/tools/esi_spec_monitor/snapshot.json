@@ -15,7 +15,7 @@
           "material_efficiency": "background_aggregation._fetch_item_rows -> ContractItem.material_efficiency; blueprint display and the min_me/max_me filter (F008)",
           "quantity": "background_aggregation._fetch_item_rows -> ContractItem.quantity",
           "record_id": "background_aggregation._fetch_item_rows -> ContractItem.record_id (primary key)",
-          "response-header:200:x-pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_contract_item_page",
+          "response-header:200:x-pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_page",
           "runs": "background_aggregation._fetch_item_rows -> ContractItem.runs; blueprint-copy display and the min_runs/max_runs filter (F008)",
           "time_efficiency": "background_aggregation._fetch_item_rows -> ContractItem.time_efficiency; blueprint display and the min_te/max_te filter (F008)",
           "type_id": "background_aggregation._fetch_item_rows -> ContractItem.type_id; drives the /universe/types enrichment fan-out"
@@ -153,6 +153,8 @@
           "issuer_corporation_id": "background_aggregation._build_contract_rows -> Contract.issuer_corporation_id",
           "issuer_id": "background_aggregation._build_contract_rows -> Contract.issuer_id, and name resolution",
           "price": "background_aggregation._build_contract_rows -> Contract.price (sortable, filterable)",
+          "response-header:200:last-modified": "core/esi_client_class.py ESIClient.get_public_contracts / _SweepGeneration",
+          "response-header:200:x-pages": "core/esi_client_class.py ESIClient.get_public_contracts / _read_page",
           "reward": "background_aggregation._build_contract_rows -> Contract.reward",
           "start_location_id": "background_aggregation._build_contract_rows -> Contract.start_location_id, and name resolution",
           "title": "background_aggregation._build_contract_rows -> Contract.title",
@@ -301,6 +303,17 @@
             "format": "double",
             "required": false,
             "type": "number"
+          }
+        },
+        "response_headers": {
+          "response-header:200:last-modified": {
+            "required": false,
+            "type": "string"
+          },
+          "response-header:200:x-pages": {
+            "format": "int64",
+            "required": false,
+            "type": "integer"
           }
         },
         "response_statuses": [
@@ -633,7 +646,7 @@
           "material_efficiency": "background_aggregation._fetch_item_rows -> ContractItem.material_efficiency; blueprint display and the min_me/max_me filter (F008)",
           "quantity": "background_aggregation._fetch_item_rows -> ContractItem.quantity",
           "record_id": "background_aggregation._fetch_item_rows -> ContractItem.record_id (primary key)",
-          "response-header:200:x-pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_contract_item_page",
+          "response-header:200:x-pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_page",
           "runs": "background_aggregation._fetch_item_rows -> ContractItem.runs; blueprint-copy display and the min_runs/max_runs filter (F008)",
           "time_efficiency": "background_aggregation._fetch_item_rows -> ContractItem.time_efficiency; blueprint display and the min_te/max_te filter (F008)",
           "type_id": "background_aggregation._fetch_item_rows -> ContractItem.type_id; drives the /universe/types enrichment fan-out"
@@ -771,6 +784,8 @@
           "issuer_corporation_id": "background_aggregation._build_contract_rows -> Contract.issuer_corporation_id",
           "issuer_id": "background_aggregation._build_contract_rows -> Contract.issuer_id, and name resolution",
           "price": "background_aggregation._build_contract_rows -> Contract.price (sortable, filterable)",
+          "response-header:200:last-modified": "core/esi_client_class.py ESIClient.get_public_contracts / _SweepGeneration",
+          "response-header:200:x-pages": "core/esi_client_class.py ESIClient.get_public_contracts / _read_page",
           "reward": "background_aggregation._build_contract_rows -> Contract.reward",
           "start_location_id": "background_aggregation._build_contract_rows -> Contract.start_location_id, and name resolution",
           "title": "background_aggregation._build_contract_rows -> Contract.title",
@@ -919,6 +934,17 @@
             "format": "double",
             "required": false,
             "type": "number"
+          }
+        },
+        "response_headers": {
+          "response-header:200:last-modified": {
+            "required": false,
+            "type": "string"
+          },
+          "response-header:200:x-pages": {
+            "format": "int64",
+            "required": false,
+            "type": "integer"
           }
         },
         "response_statuses": [
