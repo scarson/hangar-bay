@@ -80,7 +80,7 @@ This section provides a detailed breakdown of the backend project structure. The
 │   │   ├── cache.py          # Functions for initializing and managing the Redis cache connection (`init_cache`, `close_cache`).
 │   │   ├── dependencies.py   # Contains common FastAPI dependencies, like `get_cache`, `get_esi_client`, and `get_settings`.
 │   │   ├── esi_client_class.py # Defines the `ESIClient` class, a dedicated client for interacting with the EVE Online ESI API.
-│   │   ├── exceptions.py     # Custom application-specific exceptions (e.g., `ESINotModifiedError`).
+│   │   ├── exceptions.py     # Custom application-specific exceptions (e.g., `ESIRequestFailedError`).
 │   │   ├── http_client.py    # Manages the global `httpx.AsyncClient` instance for the application.
 │   │   ├── logging.py        # Configures the `structlog` structured logging for the application.
 │   │   └── scheduler.py      # Sets up the `APScheduler` for running background tasks, including job definitions.
