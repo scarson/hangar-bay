@@ -29,7 +29,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5 | §4.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-6 | §4.C |
 | 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6 | §5.C |
 | 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
@@ -422,6 +422,20 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Stands:** **Open, not urgent.** We send `2026-07-21`, where every route is still served. CCP has published no end date for older compatibility dates; its [versioning post](https://developers.eveonline.com/blog/changing-versions-v42-was-getting-out-of-hand) of 2025-07-10 says only that "we will aim to maintain at least one year's backwards compatibility", with exceptions announced separately. The monitor's snapshot records the six affected endpoints as absent in its newest view only, and `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a date bump ever carries that absence into the view we depend on.
 
+### ESI-6: A paged ESI list can change between two of its pages
+
+**The Flaw:** ESI replaces a paged list as a whole when it expires. A client that is part-way through then reads the remaining pages from a different list. Every page still answers 200, and `X-Pages` usually does not change. Reading an empty page, a 404 or a 204 as "the end" has the same effect: a short list that looks complete.
+
+**Why It Matters:** Ingestion treats absence as information: `still_listed_by_esi()` takes a contract missing from its region's newest sweep as delisted and hides it. The public contract list is ordered by `contract_id`, so when a contract on an early page sells, everything after it moves up one place, and the first contract of the next page moves onto a page already read. It is skipped, and a live listing leaves the site with no error anywhere. Expiry comes every 1800 s and scheduled runs every 3600 s, so a process that starts at a bad moment can meet the same expiry every hour.
+
+**The Fix:**
+*   Return the whole list or raise. Match every page's `Last-Modified` and `X-Pages` to page 1, and start again on a mismatch. A page that page 1 promised and that is empty, 404, 204 or 304 is a mismatch, not the end.
+*   Do not begin a multi-page read just before expiry; wait it out. Take the time left from the response's own headers (ESI-2), never from the local clock.
+*   Fail the region, not the check, when the pages never agree. A failed region is not restamped, so its contracts stay visible, and the run is recorded as partial or failed.
+*   Do not depend on one header. Without `Last-Modified`, `ESIClient.get_public_contracts` restarts when a page was answered after page 1's expiry, and logs a warning on every multi-page sweep.
+
+**Where It Bit Us:** Found by review on 2026-12-22, before anyone traced a missing contract to it. Two live reads across an expiry that day both mixed generations. In The Forge, pages 1 to 20 came from one and 21 to 32 from the next. In a four-page region, pages 1 and 2 came from 15:05:44 and pages 3 and 4 from 15:35:44, with `X-Pages: 4` throughout. The new list was served on every page tried within three seconds of expiry. Fixed in `core/esi_client_class.py` (`_sweep_region`).
+
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
 **The Flaw:** `Number('   ')` is `0`. A junk filter written as `typeof v === 'string' && v !== '' ? Number(v) : NaN` therefore lets a whitespace-only value through as a legitimate zero. Where 0 is itself a valid value for the field — every numeric query param here: `min_price`, `max_price`, `min_runs`, `min_me`, `min_te` and their maxima — nothing downstream can tell the accident from a deliberate zero.
@@ -447,6 +461,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A conclusion about what ESI does or does not offer is drawn from a spec fetched with an explicit `X-Compatibility-Date`** — a header-less fetch answers for the oldest published date, currently 2020-01-01 (ESI-4)
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
+- [ ] **A multi-page ESI read returns one whole generation or raises** — pages matched by `Last-Modified` and `X-Pages`, and no empty, 404, 204 or 304 page read as the end — wherever absence from the list means something (ESI-6)
 
 ---
 
@@ -634,6 +649,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 
 # Appendix A: Historical Changelog
 
+## 2026-12-22 — ESI-6 added: a paged list can change between two of its pages
+
+- Added ESI-6. Found while planning the ingestion governor and confirmed by two live reads across an expiry. Fixed by the same plan's region-sweep slice.
+
 ## 2026-12-22 — DEPLOY-7 added: a rollback cannot go back past an applied migration
 
 - Added DEPLOY-7. Recorded pre-emptively. Two independent plan reviews on the same day found the same mistake, one in the ingestion topology plan and one in the static data migration plan: each promised a rollback to the previous SHA for a change that carried a migration.
@@ -791,6 +810,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-3 | ESI omits fields rather than sending falsy values; `== False` matches nothing | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-4 | No `X-Compatibility-Date` pins the client to the oldest published date | MEDIUM | VALIDATED | External Integrations (ESI) |
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
+| ESI-6 | A paged ESI list can change between two of its pages | HIGH | VALIDATED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |
