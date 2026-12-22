@@ -18,8 +18,8 @@
 |---|---|---|---|---|
 | 1 | Ingestion metrics | Routine | 🚧 in review, code complete on `claude/ingestion-metrics` (stacked on the item-fetch branch) | [PR #218](https://github.com/scarson/hangar-bay/pull/218) |
 | 2 | Complete, consistent region sweeps | Review (data integrity) | 🚧 in review, code complete on `claude/consistent-region-sweeps` (stacked on Slice 1) | [PR #222](https://github.com/scarson/hangar-bay/pull/222) |
-| 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 claimed 2026-12-22T15:44Z on `claude/ingestion-deadlines`, stacked on Slice 2; code complete, no PR yet | none |
-| 4 | Shared rate-limit governor | Routine | ⬜ after 3 | none |
+| 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-deadlines` (stacked on Slice 2) | [PR #225](https://github.com/scarson/hangar-bay/pull/225) |
+| 4 | Shared rate-limit governor | Routine | 🚧 claimed 2026-12-22T16:36Z on `claude/ingestion-governor`, stacked on Slice 3 | none |
 | 5a | Extract enrichment and lock code, no behaviour change | Routine | ⬜ after 4 and decision 8 | none |
 | 5b-schema | Retry columns only: migration and model fields | Review (schema) | ⬜ after 5a | none |
 | 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | ⬜ after 5b-schema | none |
