@@ -170,6 +170,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/me/discord-webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Discord Webhook */
+        get: operations["get_discord_webhook_me_discord_webhook_get"];
+        /** Save Discord Webhook */
+        put: operations["save_discord_webhook_me_discord_webhook_put"];
+        post?: never;
+        /** Delete Discord Webhook */
+        delete: operations["delete_discord_webhook_me_discord_webhook_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/me/discord-webhook/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retest Discord Webhook */
+        post: operations["retest_discord_webhook_me_discord_webhook_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me/notification-settings": {
         parameters: {
             query?: never;
@@ -654,6 +690,50 @@ export interface components {
             character_id: number;
             /** Character Name */
             character_name: string;
+        };
+        /**
+         * DiscordWebhookStatusSchema
+         * @description What the settings page may know. There is deliberately no URL, token or full id here.
+         */
+        DiscordWebhookStatusSchema: {
+            /**
+             * Available
+             * @description False while Discord delivery is switched off.
+             */
+            available: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Disabled Reason */
+            disabled_reason?: ("gone" | "unauthorized" | "rejected") | null;
+            /**
+             * Failing
+             * @description True when the most recent attempt failed.
+             * @default false
+             */
+            failing: boolean;
+            /**
+             * Id Hint
+             * @description Last four digits of the webhook id.
+             */
+            id_hint?: string | null;
+            /** Last Delivered At */
+            last_delivered_at?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "not_configured" | "active" | "disabled";
+        };
+        /**
+         * DiscordWebhookUpdate
+         * @description The URL is a credential: SecretStr keeps it out of the model's repr.
+         */
+        DiscordWebhookUpdate: {
+            /**
+             * Url
+             * Format: password
+             */
+            url: string;
         };
         /**
          * ErrorDetail
@@ -1231,6 +1311,214 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CurrentUserSchema"];
+                };
+            };
+        };
+    };
+    get_discord_webhook_me_discord_webhook_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscordWebhookStatusSchema"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+        };
+    };
+    save_discord_webhook_me_discord_webhook_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscordWebhookUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscordWebhookStatusSchema"];
+                };
+            };
+            /** @description The URL was refused, or Discord refused the webhook */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many test messages */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Discord did not accept the test message for a reason that may pass */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Discord delivery is off, paused or not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+        };
+    };
+    delete_discord_webhook_me_discord_webhook_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+        };
+    };
+    retest_discord_webhook_me_discord_webhook_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscordWebhookStatusSchema"];
+                };
+            };
+            /** @description The URL was refused, or Discord refused the webhook */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description No webhook is saved */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Too many test messages */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Discord did not accept the test message for a reason that may pass */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Discord delivery is off, paused or not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
                 };
             };
         };
