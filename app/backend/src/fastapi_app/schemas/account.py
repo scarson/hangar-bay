@@ -1,16 +1,26 @@
 # ABOUTME: Pydantic schemas for M3 saved searches — the extra="forbid" search_parameters model + CRUD request/response shapes.
 # ABOUTME: search_parameters mirrors the frontend ContractSearch minus page; unknown keys are rejected at the boundary.
 from datetime import datetime
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator, model_validator
 
-from .contracts import ContractType, SortableContractFields, SortDirection
+from .contracts import (
+    INTEGER_MAX,
+    ContractType,
+    QueryableText,
+    SortableContractFields,
+    SortDirection,
+    reject_nul,
+)
 
 # Upper bound for ISK price fields: 1e15, far above any real EVE price and well inside the
 # NUMERIC(20,2) storage width, so a schema-valid price can never fail numeric persistence.
 # Paired with allow_inf_nan=False so inf/NaN can't slip past the ge/le comparisons.
 PRICE_CEILING = 1_000_000_000_000_000
+
+# An id the contract list can query: ContractFilters compares these with INTEGER columns.
+QueryableId = Annotated[PositiveInt, Field(le=INTEGER_MAX)]
 
 
 class SavedSearchParameters(BaseModel):
@@ -18,8 +28,9 @@ class SavedSearchParameters(BaseModel):
     frontend ContractSearch shape minus `page`; extra="forbid" rejects the wire-only
     `is_ship_contract`, `page`, and arbitrary junk (design §4.5). The type, taxonomy, and
     blueprint-attribute filters are held here because the contracts query honours them, and their
-    bounds match ContractFilters. `search` has no ceiling here because this model also reads
-    stored rows; SavedSearchCreateParameters bounds what may be written."""
+    lower bounds match ContractFilters. Its upper bounds, and its ban on NUL in `search`, are
+    absent here because this model also reads stored rows; SavedSearchCreateParameters applies
+    them to what may be written."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -45,19 +56,28 @@ class SavedSearchParameters(BaseModel):
 
 
 class SavedSearchCreateParameters(SavedSearchParameters):
-    """What a creation request may hold: the stored shape plus ContractFilters' text ceiling, so
-    a search the contract list would reject is never saved. The ceiling lives here rather than on
-    the stored model because that model validates every read: one row holding longer text would
-    fail serialization and take its owner's whole list down with it (FASTAPI-3)."""
+    """What a creation request may hold: the stored shape plus ContractFilters' limits on text and
+    integers, so a search the contract list would reject is never saved. The limits live here
+    rather than on the stored model because that model validates every read: one row beyond them
+    would fail serialization and take its owner's whole list down with it (FASTAPI-3)."""
 
-    search: Optional[str] = Field(default=None, min_length=3, max_length=100)
+    search: Optional[QueryableText] = Field(default=None, min_length=3, max_length=100)
+    region_ids: Optional[List[QueryableId]] = Field(default=None)
+    category_id: Optional[List[QueryableId]] = Field(default=None)
+    group_id: Optional[List[QueryableId]] = Field(default=None)
+    min_runs: Optional[int] = Field(default=None, ge=-1, le=INTEGER_MAX)
+    max_runs: Optional[int] = Field(default=None, ge=-1, le=INTEGER_MAX)
+    min_me: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
+    max_me: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
+    min_te: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
+    max_te: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
 
 
 def _trimmed_nonempty_name(value: str) -> str:
     value = value.strip()
     if not value:
         raise ValueError("name must not be empty")
-    return value
+    return reject_nul(value)
 
 
 class SavedSearchCreate(BaseModel):

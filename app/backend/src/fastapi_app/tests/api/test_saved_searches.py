@@ -210,6 +210,73 @@ async def test_already_stored_overlong_text_stays_readable_renamable_and_deletab
     assert [s["id"] for s in (await client.get("/me/saved-searches/")).json()] == [sibling["id"]]
 
 
+# ---------- criteria the contract list cannot query: creation is narrower than stored reads ----------
+INT32_MAX = 2**31 - 1
+UNQUERYABLE = {
+    "search": "rifter\x00",
+    "region_ids": [10000002, INT32_MAX + 1],
+    "category_id": [INT32_MAX + 1],
+    "group_id": [INT32_MAX + 1],
+    "min_runs": INT32_MAX + 1,
+    "max_runs": INT32_MAX + 1,
+    "min_me": INT32_MAX + 1,
+    "max_me": INT32_MAX + 1,
+    "min_te": INT32_MAX + 1,
+    "max_te": INT32_MAX + 1,
+}
+
+
+@pytest.mark.parametrize("field, value", UNQUERYABLE.items(), ids=UNQUERYABLE)
+@pytest.mark.asyncio
+async def test_create_rejects_criteria_the_contract_list_rejects(authed_user, field, value):
+    user, client = authed_user
+    resp = await client.post("/me/saved-searches/", json=_body(name="Unqueryable", **{field: value}))
+    assert resp.status_code == 422
+    assert [e["loc"][:3] for e in resp.json()["detail"]] == [["body", "search_parameters", field]]
+    assert (await client.get("/me/saved-searches/")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_create_accepts_the_largest_values_the_columns_hold(authed_user):
+    user, client = authed_user
+    largest = {
+        field: [INT32_MAX] if isinstance(value, list) else INT32_MAX
+        for field, value in UNQUERYABLE.items() if field != "search"
+    }
+    resp = await client.post("/me/saved-searches/", json=_body(name="At the bound", **largest))
+    assert resp.status_code == 201
+    assert largest.items() <= resp.json()["search_parameters"].items()
+
+
+@pytest.mark.asyncio
+async def test_already_stored_unqueryable_criteria_stay_readable_renamable_and_deletable(authed_user, db_session):
+    """Seeded through the ORM because creation refuses these values."""
+    user, client = authed_user
+    row = SavedSearch(user_id=user.id, name="Unqueryable", search_parameters=UNQUERYABLE)
+    db_session.add(row)
+    await db_session.flush()
+    row_id = row.id
+
+    (listed,) = (await client.get("/me/saved-searches/")).json()
+    assert UNQUERYABLE.items() <= listed["search_parameters"].items()
+
+    renamed = await client.put(f"/me/saved-searches/{row_id}", json={"name": "Renamed"})
+    assert renamed.status_code == 200
+    assert renamed.json()["search_parameters"] == listed["search_parameters"]
+
+    assert (await client.delete(f"/me/saved-searches/{row_id}")).status_code == 204
+    assert (await client.get("/me/saved-searches/")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_name_rejects_text_postgresql_cannot_store(authed_user):
+    user, client = authed_user
+    assert (await client.post("/me/saved-searches/", json=_body(name="Fri\x00gs"))).status_code == 422
+    saved = (await client.post("/me/saved-searches/", json=_body(name="Frigs"))).json()
+    assert (await client.put(f"/me/saved-searches/{saved['id']}", json={"name": "Fri\x00gs"})).status_code == 422
+    assert [s["name"] for s in (await client.get("/me/saved-searches/")).json()] == ["Frigs"]
+
+
 # ---------- non-finite / storage-overflow prices (finding 4; TEST-1 HTTP-level) ----------
 # httpx's json= encoder refuses inf/nan client-side (allow_nan=False), so send raw JSON bytes: the
 # server-side parser accepts Infinity/NaN tokens, exercising the schema's allow_inf_nan guard.

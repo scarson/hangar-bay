@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app.models import Contract, ContractItem
 from fastapi_app.models.contracts import EsiTaxonomyCache
+from fastapi_app.schemas.contracts import ContractFilters
 from fastapi_app.services.background_aggregation import ENRICHMENT_VERSION
 from fastapi_app.services.contract_service import NULLABLE_SORTS
 
@@ -3347,3 +3348,76 @@ async def test_name_sort_preserves_database_collation(
         client, NAME_SORT_SCOPE + NAME_SORT_FILTERS[filtered_by], direction
     )
     assert _headlines(body) == expected
+
+
+# ---------- values the database cannot hold ----------
+INT32_MAX = 2**31 - 1
+INT64_MAX = 2**63 - 1
+
+# Each integer filter with the lowest and highest value the column it is compared with can hold,
+# or, where the filter's own rule is narrower, the lowest value that rule allows.
+INTEGER_FILTER_RANGES = {
+    "min_runs": (-1, INT32_MAX),
+    "max_runs": (-1, INT32_MAX),
+    "min_me": (0, INT32_MAX),
+    "max_me": (0, INT32_MAX),
+    "min_te": (0, INT32_MAX),
+    "max_te": (0, INT32_MAX),
+    "region_ids": (-(2**31), INT32_MAX),
+    "system_ids": (-(2**31), INT32_MAX),
+    "station_ids": (-(2**63), INT64_MAX),
+    "type_ids": (-(2**31), INT32_MAX),
+    "category_id": (-(2**31), INT32_MAX),
+    "group_id": (-(2**31), INT32_MAX),
+    # The offset, not the page, is what the database reads: the last page whose offset is
+    # representable at the largest page size.
+    "page": (1, INT64_MAX // 100 + 1),
+    "size": (1, 100),
+}
+
+
+async def test_every_integer_filter_has_a_tested_range():
+    """A filter added without a range here would reach the driver unbounded."""
+    integer_filters = {
+        name for name, field in ContractFilters.model_fields.items() if "int" in str(field.annotation)
+    }
+    assert integer_filters == set(INTEGER_FILTER_RANGES)
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [(name, bound) for name, bounds in INTEGER_FILTER_RANGES.items() for bound in bounds],
+)
+async def test_integer_filters_accept_every_value_their_column_can_hold(
+    client: AsyncClient, setup_contracts, name, value
+):
+    response = await client.get("/contracts/", params={name: value, "size": 100} if name != "size" else {name: value})
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        (name, value)
+        for name, (lowest, highest) in INTEGER_FILTER_RANGES.items()
+        for value in (lowest - 1, highest + 1)
+    ],
+)
+async def test_integer_filters_reject_values_beyond_their_column(
+    client: AsyncClient, setup_contracts, name, value
+):
+    response = await client.get("/contracts/", params={name: value})
+    assert response.status_code == 422
+    assert [error["loc"][:2] for error in response.json()["detail"]] == [["query", name]]
+
+
+async def test_an_id_beyond_its_column_is_rejected_among_valid_ones(client: AsyncClient, setup_contracts):
+    response = await client.get("/contracts/", params={"region_ids": [10000002, INT32_MAX + 1]})
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("text", ["abc\x00", "\x00abc", "ab\x00cd"])
+async def test_search_rejects_text_postgresql_cannot_store(client: AsyncClient, setup_contracts, text):
+    response = await client.get("/contracts/", params={"search": text})
+    assert response.status_code == 422
+    assert [error["loc"] for error in response.json()["detail"]] == [["query", "search"]]

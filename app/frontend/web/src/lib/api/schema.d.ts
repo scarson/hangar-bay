@@ -728,10 +728,10 @@ export interface components {
         };
         /**
          * SavedSearchCreateParameters
-         * @description What a creation request may hold: the stored shape plus ContractFilters' text ceiling, so
-         *     a search the contract list would reject is never saved. The ceiling lives here rather than on
-         *     the stored model because that model validates every read: one row holding longer text would
-         *     fail serialization and take its owner's whole list down with it (FASTAPI-3).
+         * @description What a creation request may hold: the stored shape plus ContractFilters' limits on text and
+         *     integers, so a search the contract list would reject is never saved. The limits live here
+         *     rather than on the stored model because that model validates every read: one row beyond them
+         *     would fail serialization and take its owner's whole list down with it (FASTAPI-3).
          */
         SavedSearchCreateParameters: {
             /** Category Id */
@@ -783,8 +783,9 @@ export interface components {
          *     frontend ContractSearch shape minus `page`; extra="forbid" rejects the wire-only
          *     `is_ship_contract`, `page`, and arbitrary junk (design §4.5). The type, taxonomy, and
          *     blueprint-attribute filters are held here because the contracts query honours them, and their
-         *     bounds match ContractFilters. `search` has no ceiling here because this model also reads
-         *     stored rows; SavedSearchCreateParameters bounds what may be written.
+         *     lower bounds match ContractFilters. Its upper bounds, and its ban on NUL in `search`, are
+         *     absent here because this model also reads stored rows; SavedSearchCreateParameters applies
+         *     them to what may be written.
          */
         SavedSearchParameters: {
             /** Category Id */
