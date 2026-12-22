@@ -316,3 +316,86 @@ def test_clean_downgrade_restores_int32_issuer_columns(blank_migrated_sync_conne
         conn.rollback()
         command.upgrade(cfg, "head")
         conn.commit()
+
+
+def test_item_fetch_retry_migration_makes_every_stored_contract_due_now(
+    blank_migrated_sync_connection,
+):
+    """A contract stored before the upgrade must come out of it with no attempts and no
+    waiting time: anything else would hold its items back for a failure that never happened.
+
+    The insert after the upgrade names neither column, as the release before this one does.
+    It must still succeed, because that release keeps running until the deploy finishes and
+    is what a rollback returns to. Session-scoped fixture: undone in `finally` (TEST-23).
+    """
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import text
+
+    conn = blank_migrated_sync_connection
+    cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    cfg.attributes["connection"] = conn
+    migration = next(
+        script
+        for script in ScriptDirectory.from_config(cfg).walk_revisions()
+        if script.path.endswith("_contracts_item_fetch_retry.py")
+    )
+
+    def insert_contract(contract_id: int) -> None:
+        conn.execute(
+            text(
+                """
+                INSERT INTO contracts
+                    (contract_id, collateral, status, type, issuer_id,
+                     issuer_corporation_id, for_corporation, date_issued, date_expired,
+                     item_processing_status, is_ship_contract)
+                VALUES
+                    (:contract_id, 0, 'outstanding', 'item_exchange', 1, 1, FALSE,
+                     '2026-07-01T00:00:00Z', '2026-12-31T00:00:00Z', 'PENDING_ITEMS',
+                     FALSE)
+                """
+            ),
+            {"contract_id": contract_id},
+        )
+        conn.commit()
+
+    def retry_columns() -> dict[str, tuple]:
+        """Name to (type, nullable), for whichever of the two columns exist."""
+        rows = conn.execute(
+            text(
+                "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+                "WHERE table_name = 'contracts' "
+                "AND column_name IN ('item_fetch_attempts', 'next_item_fetch_at')"
+            )
+        )
+        return {name: (kind, nullable) for name, kind, nullable in rows}
+
+    added = {
+        "item_fetch_attempts": ("integer", "NO"),
+        "next_item_fetch_at": ("timestamp with time zone", "YES"),
+    }
+    assert retry_columns() == added
+    try:
+        command.downgrade(cfg, migration.down_revision)
+        conn.commit()
+        assert retry_columns() == {}
+        insert_contract(990010)
+
+        command.upgrade(cfg, "head")
+        conn.commit()
+        insert_contract(990011)
+        assert retry_columns() == added
+        assert conn.execute(
+            text(
+                "SELECT contract_id, item_fetch_attempts, next_item_fetch_at "
+                "FROM contracts ORDER BY contract_id"
+            )
+        ).all() == [(990010, 0, None), (990011, 0, None)]
+    finally:
+        conn.rollback()
+        command.upgrade(cfg, "head")
+        conn.execute(text("DELETE FROM contracts WHERE contract_id IN (990010, 990011)"))
+        conn.commit()
