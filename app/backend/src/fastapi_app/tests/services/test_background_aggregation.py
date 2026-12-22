@@ -10,21 +10,32 @@ general shape of this trap: the gap only shows up when the real pipeline,
 not a hand-built fixture, writes the row.
 """
 
+import asyncio
 import json
+import logging
+import re
+from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import Select, Update, select, update
+from sqlalchemy import Select, Update, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import fastapi_app.services.background_aggregation as bg_agg
+from fastapi_app.core.esi_client_class import ESIClient, esi_route_label
+from fastapi_app.core.esi_governor import ERROR_BUDGET_FLOOR, EsiGovernor, Lane
+from fastapi_app.core.exceptions import ESIRequestFailedError
 from fastapi_app.models.contracts import Contract, ContractItem, EsiTaxonomyCache
 from fastapi_app.schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
 from fastapi_app.services.background_aggregation import ContractAggregationService
-from fastapi_app.tests.core.test_esi_client import _etag_client, _etag_response
+from fastapi_app.services.contract_service import still_listed_by_esi
+from fastapi_app.tests.clock_double import Clock, StandingStill
 from fastapi_app.tests.lock_double import FakeLockRedis as _FakeLockRedis
+from fastapi_app.tests.metric_samples import label_values, metric_value
 
 pytestmark = pytest.mark.asyncio
 
@@ -86,6 +97,9 @@ def _make_service() -> ContractAggregationService:
     # from the taxonomy-name fan-out; tests that exercise failure paths override it.
     esi_client.get_universe_category = AsyncMock(return_value={"name": "Ship"})
     settings = MagicMock()
+    # A run works out its deadline from these, and a mock cannot be compared with a number.
+    settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS = 3600
+    settings.AGGREGATION_RUN_BUDGET_SECONDS = 2700
     return ContractAggregationService(esi_client=esi_client, settings=settings)
 
 
@@ -270,52 +284,59 @@ async def test_process_contracts_type_resolution_failure_degrades_gracefully(
     assert item.type_name is None
 
 
-async def test_reingestion_with_unmodified_items_keeps_ship_flag(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+async def test_reingestion_with_a_failed_item_fetch_keeps_ship_flag(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
 ):
     """Regression: the contract upsert used to write is_ship_contract=False on
-    every run, while ETag-304'd items skip enrichment — so ship flags decayed
-    to False on the next aggregation cycle. The upsert must leave
+    every run, while a contract whose items were not re-read skipped enrichment — so
+    ship flags decayed to False on the next aggregation cycle. The upsert must leave
     enrichment-maintained columns untouched on conflict.
 
-    The version bump is what puts the contract back in the fetch set, so the 304
-    branch is actually reached: an already-enriched contract is skipped before ESI
-    is asked at all. A 304 leaves the contract unenriched this cycle, so its stamp
-    must stay at the old version — stamping the new one on a 304 would claim an
+    The version bump is what puts the contract back in the fetch set, so the item
+    fetch is actually attempted: an already-enriched contract is skipped before ESI
+    is asked at all. A failed fetch leaves the contract unenriched this cycle, so its
+    stamp must stay at the old version — stamping the new one would claim an
     enrichment that never ran."""
-    from fastapi_app.core.exceptions import ESINotModifiedError
+    server = _EsiServer(item_pages={900104: [[_item_row(41, 587)]]})
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
 
-    service = _make_service()
-    service.esi_client.get_contract_items = AsyncMock(
-        return_value=[{"record_id": 41, "type_id": 587, "quantity": 1, "is_included": True}]
-    )
-    service.esi_client.get_universe_type = AsyncMock(
-        return_value={"name": "Tristan", "group_id": 25, "market_group_id": 1367}
-    )
-    service.esi_client.get_universe_group = AsyncMock(
-        return_value={"name": "Frigate", "category_id": 6}
-    )
-    await service._process_contracts(db_session, [_ship_contract_dict(900104)])
-    stamped_version = bg_agg.ENRICHMENT_VERSION
+    async with _service_over(server) as service:
+        await service._process_contracts(db_session, [_ship_contract_dict(900104)])
+        stamped_version = bg_agg.ENRICHMENT_VERSION
+        assert await _enrichment_state(db_session, 900104) == (True, "COMPLETED", stamped_version)
+        assert _loud_records(caplog) == []
 
-    # Second run: same contract, re-queued by a version bump, items unchanged
-    # (ESI answers 304).
-    monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
-    service.esi_client.get_contract_items = AsyncMock(side_effect=ESINotModifiedError())
-    await service._process_contracts(db_session, [_ship_contract_dict(900104)])
-    assert service.esi_client.get_contract_items.await_count == 1, (
-        "the re-queued contract must actually reach ESI, or the 304 branch is untested"
-    )
+        # Second run: same contract, re-queued by a version bump, items unreachable
+        # until the client's retries are spent.
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", stamped_version + 1)
+        server.item_pages[900104] = [_item_transport_failure]
+        server.requests.clear()
+        await service._process_contracts(db_session, [_ship_contract_dict(900104)])
 
-    contract = (
-        await db_session.execute(select(Contract).where(Contract.contract_id == 900104))
-    ).scalar_one()
-    assert contract.is_ship_contract is True, "ship flag must survive 304'd re-ingestion"
-    assert contract.item_processing_status == "COMPLETED"
-    assert contract.enrichment_version == stamped_version
-    assert contract.enrichment_version != bg_agg.ENRICHMENT_VERSION, (
-        "a 304 enriches nothing, so the contract stays queued at the old version"
+    assert server.item_pages_requested(900104) == [1, 1, 1], (
+        "the re-queued contract must actually reach ESI, or the failure is untested"
     )
+    ship_flag, status, version = await _enrichment_state(db_session, 900104)
+    assert ship_flag is True, "ship flag must survive a re-ingestion that read no items"
+    assert status == "COMPLETED"
+    assert version == stamped_version, (
+        "a failed fetch enriches nothing, so the contract stays queued at the old version"
+    )
+    path = "/v1/contracts/public/items/900104/?page=1"
+    assert _loud_records(caplog) == [
+        *(
+            (
+                "fastapi_app.core.esi_client_class", "WARNING",
+                f"Network error for {path} on attempt {n}/3: item transport unavailable",
+            )
+            for n in (1, 2, 3)
+        ),
+        (
+            "fastapi_app.services.background_aggregation", "ERROR",
+            "Failed to fetch items for contract 900104: ESI request failed with status 0: "
+            f"Network error for {path}: item transport unavailable",
+        ),
+    ]
 
 
 async def test_id_list_updates_batch_across_the_chunk_boundary(
@@ -618,66 +639,300 @@ async def test_contract_returning_no_items_is_not_marked_completed(
     ), f"expected the zero-item warning; got {[r.getMessage() for r in caplog.records]}"
 
 
-async def test_multipage_item_fetch_persists_every_row_and_completes(db_session: AsyncSession):
-    """Drives _process_contracts through a REAL ESIClient over a mocked transport,
-    so the pagination walk and the enrichment bookkeeping are exercised together —
-    a fixture-satisfied seam between them cannot hide truncation."""
-    items_path = "/v1/contracts/public/items/940001/"
-    pages = {
-        f"{items_path}?page=1": [
-            {"record_id": 990001, "type_id": 587, "quantity": 1, "is_included": True}
-        ],
-        f"{items_path}?page=2": [
-            {"record_id": 990002, "type_id": 587, "quantity": 1, "is_included": True}
-        ],
+class _EsiServer:
+    """ESI at the HTTP boundary: a real `httpx` transport handler over static data.
+
+    Everything above it — retries, pagination, the object cache, name resolution — is
+    the production client's own code. `item_pages` maps a contract id to its pages,
+    each either a list of rows or a callable taking the request, which returns an
+    `httpx.Response` or raises a transport error. `regions` maps a region id to its
+    single page of contracts, or to a callable taking the request.
+
+    A request nobody serves raises, but the pipeline isolates most fetch failures by
+    logging them, so a test must also assert the log it expects: see `_loud_records`.
+    """
+
+    TYPES = {
+        34: {"name": "Tritanium", "group_id": 18, "market_group_id": 1857},
+        587: {"name": "Rifter", "group_id": 25, "market_group_id": 64},
     }
+    GROUPS = {
+        18: {"name": "Mineral", "category_id": 4},
+        25: {"name": "Frigate", "category_id": 6},
+    }
+    CATEGORIES = {4: {"name": "Material"}, 6: {"name": "Ship"}}
+    STATIONS = {60003760: {"name": "Jita IV - Moon 4", "system_id": 30000142}}
 
-    def serve_page(path, headers=None):
-        # An unexpected path raises KeyError rather than serving a default: a walk
-        # that runs past page 2 must fail loudly, not quietly repeat a page.
-        body = pages[path]
-        return _etag_response(
-            200,
-            json_data=body,
-            content=json.dumps(body).encode(),
-            headers={"X-Pages": "2"},
+    # What page 1 of a region names its generation by; every page of one list shares it.
+    LAST_MODIFIED = "Tue, 22 Dec 2026 14:05:41 GMT"
+
+    def __init__(
+        self, item_pages: dict[int, list] | None = None, regions: dict[int, object] | None = None
+    ):
+        self.item_pages = item_pages or {}
+        self.regions = regions or {}
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if (request.method, path) == ("POST", "/v3/universe/names/"):
+            ids = json.loads(request.content)
+            return httpx.Response(200, json=[{"id": i, "name": f"Name {i}"} for i in ids])
+        if match := re.fullmatch(r"/v1/contracts/public/items/(\d+)/", path):
+            return self._item_page(request, int(match[1]))
+        if match := re.fullmatch(r"/v1/contracts/public/(\d+)/", path):
+            return self._region_page(request, int(match[1]))
+        for pattern, objects in (
+            (r"/v3/universe/types/(\d+)/", self.TYPES),
+            (r"/v1/universe/groups/(\d+)/", self.GROUPS),
+            (r"/v1/universe/categories/(\d+)/", self.CATEGORIES),
+            (r"/v2/universe/stations/(\d+)/", self.STATIONS),
+        ):
+            if match := re.fullmatch(pattern, path):
+                return httpx.Response(200, json=objects[int(match[1])])
+        raise AssertionError(f"unserved ESI request: {request.method} {request.url}")
+
+    def _item_page(self, request: httpx.Request, contract_id: int) -> httpx.Response:
+        pages = self.item_pages[contract_id]
+        page = pages[int(request.url.params["page"]) - 1]
+        if callable(page):
+            return page(request)
+        return httpx.Response(200, json=page, headers={"X-Pages": str(len(pages))})
+
+    def _region_page(self, request: httpx.Request, region_id: int) -> httpx.Response:
+        page = self.regions[region_id]
+        if callable(page):
+            return page(request)
+        return httpx.Response(
+            200, json=page, headers={"X-Pages": "1", "Last-Modified": self.LAST_MODIFIED}
         )
 
-    client = _etag_client(AsyncMock(side_effect=serve_page))
-    # Location-name resolution is a POST sitting above this seam; serve it over the
-    # same transport so the real method runs and logs no resolution failure.
-    client.http_client.post = AsyncMock(
-        return_value=_etag_response(
-            200,
-            json_data=[
-                {"id": 60003760, "name": "Jita IV - Moon 4 - Caldari Navy Assembly Plant"}
-            ],
-        )
-    )
-    client.get_universe_type = AsyncMock(
-        return_value={"name": "Rifter", "group_id": 25, "market_group_id": 64}
-    )
-    client.get_universe_group = AsyncMock(return_value={"name": "Frigate", "category_id": 6})
+    def regions_requested(self) -> list[int]:
+        """The region ids whose contract pages were asked for, in order."""
+        paths = [re.fullmatch(r"/v1/contracts/public/(\d+)/", r.url.path) for r in self.requests]
+        return [int(match[1]) for match in paths if match]
 
-    service = ContractAggregationService(esi_client=client, settings=MagicMock())
+    def item_pages_requested(self, contract_id: int) -> list[int]:
+        """The page numbers asked of one contract, in order, repeats included."""
+        path = f"/v1/contracts/public/items/{contract_id}/"
+        return [int(r.url.params["page"]) for r in self.requests if r.url.path == path]
 
-    await service._process_contracts(db_session, [_ship_contract_dict(940001)])
 
-    row = (
-        await db_session.execute(select(Contract).where(Contract.contract_id == 940001))
-    ).scalar_one()
-    assert row.item_processing_status == "COMPLETED"
+class _EsiCache:
+    """The ESI client's Redis: plain get/set over a dict of cached entries."""
 
-    # Both pages must have landed: a truncated walk yields {990001} while the status
-    # still reads COMPLETED, which is exactly the failure this seam can hide.
-    record_ids = set(
+    def __init__(self):
+        self.store: dict = {}
+
+    async def get(self, key):
+        return self.store.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.store[key] = value
+
+
+@asynccontextmanager
+async def _service_over(
+    server: _EsiServer, settings: MagicMock | None = None
+):
+    """An aggregation service whose real ESIClient talks to `server` and an empty cache."""
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net", transport=httpx.MockTransport(server)
+    ) as http_client:
+        client = ESIClient(MagicMock(), http_client, _EsiCache())
+        yield ContractAggregationService(esi_client=client, settings=settings or MagicMock())
+
+
+def _loud_records(caplog) -> list[tuple[str, str, str]]:
+    """Every WARNING-or-worse record as (logger, level, complete message)."""
+    return [
+        (record.name, record.levelname, record.getMessage())
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+
+
+def _item_row(record_id: int, type_id: int) -> dict:
+    return {"record_id": record_id, "type_id": type_id, "quantity": 1, "is_included": True}
+
+
+async def _enrichment_state(db_session: AsyncSession, contract_id: int) -> tuple:
+    """(ship flag, status, enrichment version) as stored.
+
+    Selecting columns rather than the entity reads the database itself: an ORM object
+    the session already holds would answer from its identity map.
+    """
+    return tuple(
         (
             await db_session.execute(
-                select(ContractItem.record_id).where(ContractItem.contract_id == 940001)
+                select(
+                    Contract.is_ship_contract,
+                    Contract.item_processing_status,
+                    Contract.enrichment_version,
+                ).where(Contract.contract_id == contract_id)
             )
-        ).scalars()
+        ).one()
     )
-    assert record_ids == {990001, 990002}
+
+
+async def _stored_items(db_session: AsyncSession, contract_id: int) -> list[dict]:
+    """Every column of every stored item row of one contract."""
+    rows = await db_session.execute(
+        select(ContractItem.__table__)
+        .where(ContractItem.contract_id == contract_id)
+        .order_by(ContractItem.record_id)
+    )
+    return [dict(row) for row in rows.mappings()]
+
+
+async def test_multipage_item_fetch_persists_every_row_and_completes(
+    db_session: AsyncSession, caplog
+):
+    """Drives _process_contracts through a REAL ESIClient over a mocked transport,
+    so the pagination walk and the enrichment bookkeeping are exercised together —
+    a fixture-satisfied seam between them cannot hide truncation.
+
+    The only ship is on the LAST page: a walk that stops early loses the ship flag as
+    well as the rows, while still stamping the contract complete."""
+    server = _EsiServer(
+        item_pages={
+            940001: [[_item_row(990001, 34)], [_item_row(990002, 34)], [_item_row(990003, 587)]]
+        }
+    )
+    async with _service_over(server) as service:
+        await service._process_contracts(db_session, [_ship_contract_dict(940001)])
+
+    assert server.item_pages_requested(940001) == [1, 2, 3]
+    items = await _stored_items(db_session, 940001)
+    assert {item["record_id"] for item in items} == {990001, 990002, 990003}
+    assert await _enrichment_state(db_session, 940001) == (
+        True, "COMPLETED", bg_agg.ENRICHMENT_VERSION,
+    )
+    assert _loud_records(caplog) == []
+
+
+def _item_transport_failure(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("item transport unavailable", request=request)
+
+
+@pytest.mark.parametrize(
+    "last_page, error_status, error_text",
+    [
+        pytest.param(
+            lambda request: httpx.Response(304, headers={"X-Pages": "3"}),
+            304, "Unexpected item response for {path}", id="not-modified",
+        ),
+        pytest.param(
+            lambda request: httpx.Response(204),
+            204, "Unexpected item response for {path}", id="no-content",
+        ),
+        pytest.param([], 200, "Empty item page for {path}", id="empty-array"),
+        pytest.param(
+            _item_transport_failure,
+            0, "Network error for {path}: item transport unavailable", id="transport-failure",
+        ),
+    ],
+)
+async def test_incomplete_item_fetch_preserves_enrichment_state(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+    last_page,
+    error_status: int,
+    error_text: str,
+):
+    """An item fetch that dies on its last page changes nothing already stored.
+
+    The pages before the failure hold no ship, so treating them as the whole contract
+    would write their rows, clear a correct ship flag and stamp the contract complete —
+    after which no later run would ever ask again.
+    """
+    seeded, fresh, healthy = 940101, 940102, 940103
+    complete_pages = {
+        seeded: [[_item_row(991001, 34)], [_item_row(991002, 34)], [_item_row(991003, 587)]],
+        fresh: [[_item_row(992001, 34)], [_item_row(992002, 34)], [_item_row(992003, 587)]],
+        healthy: [[_item_row(993001, 587)]],
+    }
+    server = _EsiServer(item_pages=dict(complete_pages))
+
+    # Attributes each backoff wait to the item page whose failure caused it.
+    waits: list[tuple[str, float]] = []
+
+    async def record_wait(seconds):
+        waits.append((str(server.requests[-1].url.raw_path, "ascii"), seconds))
+
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", record_wait)
+
+    async with _service_over(server) as service:
+        await service._process_contracts(db_session, [_ship_contract_dict(seeded)])
+        seeded_version = bg_agg.ENRICHMENT_VERSION
+        seeded_items = await _stored_items(db_session, seeded)
+        assert [item["record_id"] for item in seeded_items] == [991001, 991002, 991003]
+        assert await _enrichment_state(db_session, seeded) == (True, "COMPLETED", seeded_version)
+        assert _loud_records(caplog) == []
+
+        # A version bump re-queues the seeded contract. The readable pages carry record
+        # ids stored nowhere yet, so a prefix that reaches the writer adds visible rows.
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", seeded_version + 1)
+        server.item_pages[seeded] = [[_item_row(991004, 34)], [_item_row(991005, 34)], last_page]
+        server.item_pages[fresh] = [*complete_pages[fresh][:2], last_page]
+        server.requests.clear()
+        batch = [_ship_contract_dict(cid) for cid in (seeded, fresh, healthy)]
+        await service._process_contracts(db_session, batch)
+
+        assert await _stored_items(db_session, seeded) == seeded_items
+        assert await _enrichment_state(db_session, seeded) == (True, "COMPLETED", seeded_version)
+        assert await _stored_items(db_session, fresh) == []
+        assert await _enrichment_state(db_session, fresh) == (False, "PENDING_ITEMS", 0)
+        # The failure belongs to its own contract: the one after it still completes.
+        assert await _enrichment_state(db_session, healthy) == (
+            True, "COMPLETED", seeded_version + 1,
+        )
+
+        attempts = 3 if last_page is _item_transport_failure else 1
+        expected_records = []
+        for cid in (seeded, fresh):
+            path = f"/v1/contracts/public/items/{cid}/?page=3"
+            message = error_text.format(path=path)
+            assert server.item_pages_requested(cid) == [1, 2, *[3] * attempts]
+            assert [seconds for url, seconds in waits if url == path] == (
+                [0.5, 1.0] if attempts == 3 else []
+            )
+            if attempts == 3:
+                expected_records += [
+                    (
+                        "fastapi_app.core.esi_client_class", "WARNING",
+                        f"Network error for {path} on attempt {n}/3: item transport unavailable",
+                    )
+                    for n in (1, 2, 3)
+                ]
+            expected_records.append(
+                (
+                    "fastapi_app.services.background_aggregation", "ERROR",
+                    f"Failed to fetch items for contract {cid}: "
+                    f"ESI request failed with status {error_status}: {message}",
+                )
+            )
+        assert _loud_records(caplog) == expected_records
+        errors = [r.exc_info[1] for r in caplog.records if r.levelno == logging.ERROR]
+        assert [(type(e), e.status_code, e.message) for e in errors] == [
+            (
+                ESIRequestFailedError, error_status,
+                error_text.format(path=f"/v1/contracts/public/items/{cid}/?page=3"),
+            )
+            for cid in (seeded, fresh)
+        ]
+
+        # Nothing was stranded: the next run that reads every page completes both.
+        caplog.clear()
+        server.item_pages.update(complete_pages)
+        await service._process_contracts(db_session, batch)
+
+    for cid, record_ids in ((seeded, [991001, 991002, 991003]), (fresh, [992001, 992002, 992003])):
+        assert [i["record_id"] for i in await _stored_items(db_session, cid)] == record_ids
+        assert await _enrichment_state(db_session, cid) == (True, "COMPLETED", seeded_version + 1)
+    assert _loud_records(caplog) == []
 
 
 async def test_successful_enrichment_stamps_the_current_version(db_session: AsyncSession):
@@ -1728,10 +1983,10 @@ async def test_run_aggregation_reuses_app_session_factory_and_never_logs_databas
 # --- ingestion-freshness recording (M4 Task 3.3) ---
 # Key contract, pinned: JSON {"finished_at": iso, "outcome": "success|partial|failure",
 # "regions_ok": int, "regions_failed": int, "last_success_at": iso-or-null} at key
-# "hangar-bay:ingest:last_run", no TTL. regions_ok counts regions CHECKED OK — a fetch
-# success AND an ETag-304 both count; success/partial may be recorded only after the
-# shared transaction commits or completes as a valid no-op (the all-304 path);
-# any processing/commit/top-level failure forces outcome="failure".
+# "hangar-bay:ingest:last_run", no TTL. regions_ok counts regions whose whole list was
+# read, an empty one included; success/partial may be recorded only after the shared
+# transaction commits, or completes as a valid no-op when no region had any contract; any
+# processing/commit/top-level failure forces outcome="failure".
 
 INGEST_KEY = "hangar-bay:ingest:last_run"
 
@@ -1783,25 +2038,126 @@ async def test_freshness_success_when_all_regions_fetch_ok(
     assert _gauge_value() > before
 
 
-async def test_freshness_success_when_all_regions_304(monkeypatch: pytest.MonkeyPatch):
-    """The all-304 steady state is a SUCCESS (checked-ok), never a failure."""
+def _courier_contract_dict(cid: int) -> dict:
+    """A contract that persists without an item fetch, stamped with no real region.
+
+    The -1 stamp makes a source-region assertion reachable only if the fetch loop
+    writes the stamp itself.
+    """
+    return {**_ship_contract_dict(cid), "type": "courier", "_hb_region_id": -1}
+
+
+async def test_freshness_success_when_every_region_commits_its_contracts(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Every region read through the real client is a success, and each one's contracts
+    are stamped with their own region, written and committed."""
     import json as _json
 
-    service = _freshness_service([10000002, 10000043])
-    from fastapi_app.core.exceptions import ESINotModifiedError as _NotModified
-    service.esi_client.get_public_contracts = AsyncMock(side_effect=_NotModified("304"))
+    from fastapi_app.tests.conftest import TEST_DATABASE_URL
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine(TEST_DATABASE_URL)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(bg_agg, "AsyncSessionLocal", maker, raising=False)
+
+    regions = [10000002, 10000043]
+    server = _EsiServer(
+        regions={
+            10000002: [_courier_contract_dict(910011)],
+            10000043: [_courier_contract_dict(910012)],
+        }
+    )
 
     store: dict = {}
     before = _gauge_value()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
-        await service.run_aggregation()
+    try:
+        async with _service_over(server, settings=_freshness_service(regions).settings) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+    finally:
+        await engine.dispose()
 
+    assert server.regions_requested() == regions
+    stored = await db_session.execute(
+        select(Contract.contract_id, Contract.start_location_region_id)
+        .order_by(Contract.contract_id)
+    )
+    assert [tuple(row) for row in stored] == [(910011, 10000002), (910012, 10000043)]
     record = _json.loads(store[INGEST_KEY])
     assert record["outcome"] == "success"
     assert record["regions_ok"] == 2
     assert record["regions_failed"] == 0
     assert record["last_success_at"] == record["finished_at"]
     assert _gauge_value() > before
+    assert _loud_records(caplog) == []
+
+
+async def test_a_healthy_sweep_does_not_freshen_a_run_whose_commit_fails(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """A healthy sweep says ESI answered, not that anything of ours was written.
+
+    The contracts still have to commit. When that fails the outcome is a failure,
+    last_success_at keeps the PRIOR success and the gauge does not move."""
+    import json as _json
+
+    from fastapi_app.tests.conftest import TEST_DATABASE_URL
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine(TEST_DATABASE_URL)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    def boom_factory():
+        session = maker()
+
+        async def boom():
+            raise RuntimeError("simulated commit failure")
+
+        session.commit = boom
+        return session
+
+    monkeypatch.setattr(bg_agg, "AsyncSessionLocal", boom_factory, raising=False)
+
+    server = _EsiServer(regions={10000002: [_courier_contract_dict(910013)]})
+    prior = "2026-07-18T00:00:00+00:00"
+    store: dict = {
+        INGEST_KEY: _json.dumps(
+            {
+                "finished_at": prior,
+                "outcome": "success",
+                "regions_ok": 1,
+                "regions_failed": 0,
+                "last_success_at": prior,
+            }
+        )
+    }
+    before = _gauge_value()
+    try:
+        async with _service_over(
+            server, settings=_freshness_service([10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+    finally:
+        await engine.dispose()
+
+    assert server.regions_requested() == [10000002]
+    record = _json.loads(store[INGEST_KEY])
+    assert record["outcome"] == "failure"
+    assert record["regions_ok"] == 1
+    assert record["regions_failed"] == 0
+    assert record["last_success_at"] == prior
+    assert record["finished_at"] != prior  # the record was rewritten, not left alone
+    assert _gauge_value() == before
+    assert (await db_session.execute(select(Contract.contract_id))).all() == []
+    assert _loud_records(caplog) == [
+        (
+            "fastapi_app.services.background_aggregation", "ERROR",
+            "An unexpected error occurred during the aggregation process: "
+            "simulated commit failure",
+        )
+    ]
 
 
 async def test_freshness_partial_when_one_region_fails(monkeypatch: pytest.MonkeyPatch):
@@ -1880,26 +2236,27 @@ async def test_freshness_failure_when_commit_raises(
     assert _gauge_value() == before
 
 
-async def test_freshness_recorder_overwrites_a_non_object_prior_record(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_freshness_recorder_overwrites_a_non_object_prior_record(caplog):
     """A corrupt (valid JSON, non-object) prior record must be treated as no-prior and
     OVERWRITTEN — an uncaught AttributeError would skip the SET forever, leaving every
     future run unable to repair the key."""
     import json as _json
 
-    service = _freshness_service([10000002])
-    from fastapi_app.core.exceptions import ESINotModifiedError as _NotModified
-    service.esi_client.get_public_contracts = AsyncMock(side_effect=_NotModified("304"))
+    server = _EsiServer(regions={10000002: []})
 
     store: dict = {INGEST_KEY: "[]"}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
-        await service.run_aggregation()
+    async with _service_over(
+        server, settings=_freshness_service([10000002]).settings
+    ) as service:
+        with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            await service.run_aggregation()
 
+    assert server.regions_requested() == [10000002]
     record = _json.loads(store[INGEST_KEY])
     assert isinstance(record, dict)
     assert record["outcome"] == "success"
     assert record["last_success_at"] == record["finished_at"]
+    assert _loud_records(caplog) == []
 
 async def test_run_aggregation_skips_cleanly_when_the_lock_is_already_held(
     caplog, monkeypatch: pytest.MonkeyPatch
@@ -1941,7 +2298,7 @@ async def test_freshness_failure_when_every_region_fetch_fails(
     """Total ESI outage: no exception propagates, so the outcome must derive from the
     counters (ok == 0) rather than from the forced-failure path.
 
-    Success, all-304, partial and forced (commit raise) are pinned; this natural
+    Success, partial and forced (commit raise) are pinned; this natural
     all-failed path is the readiness signal for an ESI outage and had no test that
     last_success_at survives it and the gauge stays put.
     """
@@ -1989,7 +2346,6 @@ async def test_a_freshness_cache_failure_never_fails_the_run(caplog, failing_op:
     record SET. They sit inside the same try today, but parametrizing means a refactor
     that lifts either one out of the guard fails here instead of in production.
     """
-    from fastapi_app.core.exceptions import ESINotModifiedError as _NotModified
 
     class _RecorderCacheFails(_FakeLockRedis):
         """Lock traffic works; only the freshness call under test blows up."""
@@ -2004,16 +2360,23 @@ async def test_a_freshness_cache_failure_never_fails_the_run(caplog, failing_op:
                 raise RuntimeError("valkey blip")
             return await super().set(key, value, nx=nx, ex=ex)
 
-    service = _freshness_service([10000002])
-    service.esi_client.get_public_contracts = AsyncMock(side_effect=_NotModified("304"))
+    server = _EsiServer(regions={10000002: []})
 
     store: dict = {}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_RecorderCacheFails(store)):
-        with caplog.at_level("WARNING"):
-            await service.run_aggregation()  # must not raise
+    async with _service_over(
+        server, settings=_freshness_service([10000002]).settings
+    ) as service:
+        with patch.object(bg_agg.aioredis, "from_url", return_value=_RecorderCacheFails(store)):
+            with caplog.at_level("WARNING"):
+                await service.run_aggregation()  # must not raise
 
-    service.esi_client.get_public_contracts.assert_awaited()  # the run really ran
-    assert "failed to record ingest outcome" in caplog.text
+    assert server.regions_requested() == [10000002]  # the run really ran
+    assert _loud_records(caplog) == [
+        (
+            "fastapi_app.services.background_aggregation", "WARNING",
+            "failed to record ingest outcome",
+        )
+    ]
     assert INGEST_KEY not in store
     # And the swallow does not strand the lock: release still happened in the finally.
     assert bg_agg.AGGREGATION_LOCK_KEY not in store
@@ -2099,23 +2462,28 @@ async def test_fetch_regions_isolates_one_regions_failure(caplog):
     assert "Failed to fetch contracts for region 10000002" in caplog.text
 
 
-async def test_fetch_regions_counts_a_304_region_as_ok():
-    """A 304 means ESI answered healthily and our data is current — it is a
-    CHECKED-OK region, not a failure, so an all-304 run still reports success."""
-    from fastapi_app.core.exceptions import ESINotModifiedError as _NotModified
-
-    service = _make_service()
-    service.esi_client.get_public_contracts = AsyncMock(
-        side_effect=[_NotModified("304"), [_ship_contract_dict(920002)]]
+async def test_fetch_regions_joins_every_healthy_region_into_one_batch(caplog):
+    """Each region the real client reads whole counts as ok, an empty one included, and
+    its contracts join the batch under their own region's stamp."""
+    server = _EsiServer(
+        regions={
+            10000002: [_courier_contract_dict(920001)],
+            10000019: [],
+            10000043: [_courier_contract_dict(920002)],
+        }
     )
 
-    contracts, regions_ok, regions_failed = await service._fetch_regions(
-        [10000002, 10000043]
-    )
+    async with _service_over(server) as service:
+        contracts, regions_ok, regions_failed = await service._fetch_regions(
+            [10000002, 10000019, 10000043]
+        )
 
-    assert [c["contract_id"] for c in contracts] == [920002]
-    assert regions_ok == 2
-    assert regions_failed == 0
+    assert [(c["contract_id"], c["_hb_region_id"]) for c in contracts] == [
+        (920001, 10000002),
+        (920002, 10000043),
+    ]
+    assert (regions_ok, regions_failed) == (3, 0)
+    assert _loud_records(caplog) == []
 
 
 async def test_fetch_regions_stamps_each_contract_with_its_own_region():
@@ -2860,10 +3228,9 @@ async def test_freshness_recorder_treats_an_unparseable_prior_as_no_prior(
 #
 # One unparseable date used to abort the WHOLE aggregation run. `_fetch_regions`
 # concatenates every page of every configured region before a single
-# `_process_contracts` call, and the ETag layer stores its validator at FETCH time and
-# serves the cached body back on a 304 — so the same bad contract was re-processed and
-# re-failed every hour for as long as it stayed listed, which for a public contract is
-# up to two weeks. Nothing surfaced it: /ready reports the failure but never fails
+# `_process_contracts` call, so the same bad contract was re-processed and re-failed
+# every hour for as long as it stayed listed, which for a public contract is up to two
+# weeks. Nothing surfaced it: /ready reports the failure but never fails
 # readiness, and the frontend has no staleness signal at all.
 #
 # The policy now follows the COLUMN, because the three dates are not interchangeable:
@@ -3958,3 +4325,1726 @@ async def test_the_upsert_batch_sizes_stay_under_asyncpgs_bind_parameter_ceiling
 
     assert bg_agg.CONTRACT_UPSERT_BATCH_SIZE * widths[Contract] <= ASYNCPG_MAX_BIND_PARAMS
     assert bg_agg.ITEM_UPSERT_BATCH_SIZE * widths[ContractItem] <= ASYNCPG_MAX_BIND_PARAMS
+
+
+# --- ingestion metrics and the log lines that carry the same numbers ---
+# Production has no metrics scraper, so the log is where an operator reads these. Each
+# test below therefore checks the counter AND the line, never one standing in for both.
+
+RUN_DURATION_COUNT = "hangar_bay_ingest_run_duration_seconds_count"
+STAGE_DURATION_COUNT = "hangar_bay_ingest_stage_duration_seconds_count"
+ITEM_FETCHES = "hangar_bay_ingest_contract_item_fetches_total"
+ITEM_ROWS_FETCHED = "hangar_bay_ingest_items_fetched_total"
+STAGES = ["sweep", "persist_contracts", "fetch_items", "enrich", "persist_items"]
+
+
+def _runs_observed() -> dict[str, float]:
+    """How many run durations have been observed under each outcome label."""
+    return {
+        outcome: metric_value(RUN_DURATION_COUNT, job="aggregation", outcome=outcome)
+        for outcome in {"success", "partial", "failure"} | label_values(RUN_DURATION_COUNT, "outcome")
+    }
+
+
+def _stages_observed() -> dict[str, float]:
+    return {
+        stage: metric_value(STAGE_DURATION_COUNT, stage=stage)
+        for stage in {*STAGES} | label_values(STAGE_DURATION_COUNT, "stage")
+    }
+
+
+def _item_fetches_counted() -> dict[str, float]:
+    return {
+        result: metric_value(ITEM_FETCHES, result=result)
+        for result in {"complete", "empty", "gone", "failed"} | label_values(ITEM_FETCHES, "result")
+    }
+
+
+def _increases(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
+    """The entries that moved, and by how much."""
+    return {
+        key: value - before.get(key, 0.0)
+        for key, value in after.items()
+        if value != before.get(key, 0.0)
+    }
+
+
+def _info_lines(caplog, prefix: str) -> list[str]:
+    """The aggregation service's INFO lines starting with `prefix`, durations masked."""
+    return [
+        re.sub(r"duration=\d+\.\ds", "duration=<n>s", record.getMessage())
+        for record in caplog.records
+        if record.name == "fastapi_app.services.background_aggregation"
+        and record.levelno == logging.INFO
+        and record.getMessage().startswith(prefix)
+    ]
+
+
+def _run_line(outcome: str, *, complete=0, empty=0, gone=0, failed=0) -> str:
+    return (
+        f"Aggregation run finished: outcome={outcome} duration=<n>s "
+        f"item_fetches_complete={complete} item_fetches_empty={empty} "
+        f"item_fetches_gone={gone} item_fetches_failed={failed}"
+    )
+
+
+@asynccontextmanager
+async def _test_database_sessions(monkeypatch: pytest.MonkeyPatch):
+    """Point run_aggregation's own sessions at the test database for one block."""
+    from fastapi_app.tests.conftest import TEST_DATABASE_URL
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine(TEST_DATABASE_URL)
+    monkeypatch.setattr(
+        bg_agg, "AsyncSessionLocal", async_sessionmaker(engine, expire_on_commit=False)
+    )
+    try:
+        yield
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "region_results, outcome",
+    [
+        ([[], []], "success"),
+        ([[], RuntimeError("ESI 500")], "partial"),
+        ([RuntimeError("ESI 500"), RuntimeError("ESI 500")], "failure"),
+    ],
+)
+async def test_run_duration_is_observed_once_per_outcome(caplog, region_results, outcome):
+    service = _freshness_service([10000002, 10000043])
+    service.esi_client.get_public_contracts = AsyncMock(side_effect=region_results)
+
+    store: dict = {}
+    before = _runs_observed()
+    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+    assert _increases(before, _runs_observed()) == {outcome: 1}
+    assert _info_lines(caplog, "Aggregation run finished") == [_run_line(outcome)]
+    assert json.loads(store[INGEST_KEY])["outcome"] == outcome
+
+
+async def test_an_aborted_run_observes_its_duration_as_a_failure(caplog):
+    """An abort reports through a second call site from the one a finished run uses."""
+    service = _freshness_service([10000002])
+    service.esi_client.get_public_contracts = AsyncMock(return_value=[_ship_contract_dict(940001)])
+    service._process_contracts = AsyncMock(side_effect=RuntimeError("simulated abort"))
+
+    before = _runs_observed()
+    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+    assert _increases(before, _runs_observed()) == {"failure": 1}
+    assert _info_lines(caplog, "Aggregation run finished") == [_run_line("failure")]
+
+
+async def test_run_duration_measures_from_lock_acquisition_to_the_outcome(
+    monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """A count alone cannot tell a duration from a constant, so the clock is driven here
+    and the observed seconds are read back."""
+    now = [1000.0]
+    monkeypatch.setattr(bg_agg.time, "perf_counter", lambda: now[0])
+
+    async def sweep_for_90_seconds(region_id):
+        now[0] += 90.0
+        return []
+
+    service = _freshness_service([10000002])
+    service.esi_client.get_public_contracts = sweep_for_90_seconds
+    run_seconds = "hangar_bay_ingest_run_duration_seconds_sum"
+    stage_seconds = "hangar_bay_ingest_stage_duration_seconds_sum"
+    run_before = metric_value(run_seconds, job="aggregation", outcome="success")
+    sweep_before = metric_value(stage_seconds, stage="sweep")
+
+    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+    assert metric_value(
+        run_seconds, job="aggregation", outcome="success"
+    ) - run_before == pytest.approx(90.0)
+    assert metric_value(stage_seconds, stage="sweep") - sweep_before == pytest.approx(90.0)
+    assert "outcome=success duration=90.0s" in caplog.text
+    assert "stage=sweep duration=90.0s" in caplog.text
+
+
+async def test_a_lock_skipped_run_observes_no_duration(caplog):
+    """A run that never got the lock did no work; a near-zero sample for it would drag
+    every percentile of the runs that did."""
+    service = _freshness_service([10000002])
+    service.esi_client.get_public_contracts = AsyncMock(return_value=[])
+
+    before = _runs_observed(), _stages_observed()
+    store: dict = {bg_agg.AGGREGATION_LOCK_KEY: "another-runners-token"}
+    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+    assert "existing concurrency lock" in caplog.text  # the skip path is the one that ran
+    assert (_runs_observed(), _stages_observed()) == before
+    assert _info_lines(caplog, "Aggregation run finished") == []
+
+
+async def test_run_duration_survives_a_freshness_write_failure(caplog):
+    """The observation must not depend on Valkey: when the freshness record cannot be
+    written, the metric and the log line are all that is left of the run."""
+
+    class _FreshnessWriteFails(_FakeLockRedis):
+        async def set(self, key, value, nx=False, ex=None):
+            if key == INGEST_KEY:
+                raise RuntimeError("valkey blip")
+            return await super().set(key, value, nx=nx, ex=ex)
+
+    service = _freshness_service([10000002])
+    service.esi_client.get_public_contracts = AsyncMock(return_value=[])
+
+    store: dict = {}
+    before = _runs_observed()
+    with patch.object(bg_agg.aioredis, "from_url", return_value=_FreshnessWriteFails(store)):
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+    assert INGEST_KEY not in store
+    assert _increases(before, _runs_observed()) == {"success": 1}
+    assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success")]
+    assert _loud_records(caplog) == [
+        (
+            "fastapi_app.services.background_aggregation", "WARNING",
+            "failed to record ingest outcome",
+        )
+    ]
+
+
+async def test_each_stage_logs_its_duration(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """One line and one observation per stage, in the order the stages run."""
+    server = _EsiServer(
+        item_pages={940010: [[_item_row(9400101, 587)]]},
+        regions={10000002: [_ship_contract_dict(940010)]},
+    )
+
+    before = _stages_observed()
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+                with caplog.at_level("INFO"):
+                    await service.run_aggregation()
+
+    assert _increases(before, _stages_observed()) == dict.fromkeys(STAGES, 1)
+    assert _info_lines(caplog, "Ingest stage finished") == [
+        f"Ingest stage finished: stage={stage} duration=<n>s" for stage in STAGES
+    ]
+    assert _loud_records(caplog) == []
+    assert await _enrichment_state(db_session, 940010) == (
+        True, "COMPLETED", bg_agg.ENRICHMENT_VERSION,
+    )
+
+
+async def test_a_stage_that_raises_still_logs_its_duration_and_propagates(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The stage a run died in is the one whose timing matters most."""
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeError("simulated upsert failure")
+
+    monkeypatch.setattr(bg_agg, "bulk_upsert", refuse)
+    before = _stages_observed()
+
+    with caplog.at_level("INFO"):
+        with pytest.raises(RuntimeError, match="simulated upsert failure"):
+            await _make_service()._process_contracts(db_session, [_ship_contract_dict(940011)])
+
+    assert _increases(before, _stages_observed()) == {"persist_contracts": 1}
+    assert _info_lines(caplog, "Ingest stage finished") == [
+        "Ingest stage finished: stage=persist_contracts duration=<n>s"
+    ]
+
+
+def _failed_item_fetches(caplog) -> tuple[list[int], list[str]]:
+    """(contracts whose item fetch was logged as failed, every other loud message)."""
+    failed: list[int] = []
+    others: list[str] = []
+    for _, _, message in _loud_records(caplog):
+        if match := re.match(r"Failed to fetch items for contract (\d+): ", message):
+            failed.append(int(match[1]))
+        else:
+            others.append(message)
+    return failed, others
+
+
+def _item_response(status: int):
+    """An item page answering with a bare `status`."""
+    return lambda request: httpx.Response(status)
+
+
+async def test_item_fetch_results_are_counted_by_contract(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Every contract asked for its items lands in exactly one result, and only a
+    complete fetch adds item rows.
+
+    The complete contract holds four rows over two pages, so rows, pages, requests and
+    contracts all count differently. The unmappable one answers 200 with a row the mapping cannot
+    read: it must read as failed, not as both complete and failed. The 500 is retried
+    twice, which must not make it three failures.
+    """
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    pages = {
+        940020: [[_item_row(1, 587), _item_row(2, 34), _item_row(3, 34)], [_item_row(5, 34)]],  # complete
+        940021: [[]],  # empty: 200 with no rows
+        940022: [_item_response(204)],  # empty: no content
+        940023: [_item_response(403)],  # gone
+        940024: [_item_response(404)],  # gone
+        940025: [_item_response(500)],  # failed: ESI's fault
+        940026: [[{"record_id": 4}]],  # failed: a row with no type_id
+        940027: [_item_response(400)],  # failed: a 4xx that says nothing about the contract
+    }
+    server = _EsiServer(
+        item_pages=pages, regions={10000002: [_ship_contract_dict(cid) for cid in pages]}
+    )
+
+    before = _item_fetches_counted()
+    rows_before = metric_value(ITEM_ROWS_FETCHED)
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+                with caplog.at_level("INFO"):
+                    await service.run_aggregation()
+
+    counted = {"complete": 1, "empty": 2, "gone": 2, "failed": 3}
+    assert _increases(before, _item_fetches_counted()) == counted
+    assert metric_value(ITEM_ROWS_FETCHED) - rows_before == 4
+    assert _failed_item_fetches(caplog) == (
+        [940023, 940024, 940025, 940026, 940027],
+        [
+            *(
+                "ESI request to /v1/contracts/public/items/940025/?page=1 failed with "
+                f"status 500. Attempt {n}/3."
+                for n in (1, 2, 3)
+            ),
+            # The unmappable contract was reached before its row failed to map.
+            "3 contracts returned zero items and were not marked COMPLETED (an "
+            "item_exchange/auction contract cannot be empty); they stay in the item "
+            "re-fetch set.",
+        ],
+    )
+    assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success", **counted)]
+
+
+async def test_losing_the_page_total_header_shows_up_as_failed_item_fetches(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """If ESI stopped sending X-Pages, no item list could be proven complete and every
+    fetch would fail, while the sweep and the commit still succeed and the run records a
+    success. The failed count is what makes that visible, in the counter and in the
+    run's own line; the outcome deliberately stays what it was.
+
+    A second run follows because the count in the line belongs to its own run: a tally
+    carried over would report four.
+    """
+    contract_ids = [940030, 940031]
+    server = _EsiServer(
+        item_pages={
+            cid: [lambda request: httpx.Response(200, json=[_item_row(1, 587)])]
+            for cid in contract_ids
+        },
+        regions={10000002: [_ship_contract_dict(cid) for cid in contract_ids]},
+    )
+
+    store: dict = {}
+    before = _item_fetches_counted()
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                with caplog.at_level("INFO"):
+                    await service.run_aggregation()
+                    await service.run_aggregation()
+
+    assert _increases(before, _item_fetches_counted()) == {"failed": 4}
+    assert _failed_item_fetches(caplog) == (contract_ids * 2, [])
+    assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success", failed=2)] * 2
+    assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+    for cid in contract_ids:
+        assert await _enrichment_state(db_session, cid) == (False, "PENDING_ITEMS", 0)
+
+
+async def test_an_aborted_run_still_reports_the_item_fetches_it_made(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The fetches happened whether or not the run went on to commit them."""
+    server = _EsiServer(
+        item_pages={940040: [[_item_row(1, 587)]], 940041: [_item_response(404)]},
+        regions={10000002: [_ship_contract_dict(940040), _ship_contract_dict(940041)]},
+    )
+    real_upsert = bg_agg.bulk_upsert
+
+    async def refuse_items(db, model, rows, **kwargs):
+        if model is ContractItem:
+            raise RuntimeError("simulated item write failure")
+        return await real_upsert(db, model, rows, **kwargs)
+
+    monkeypatch.setattr(bg_agg, "bulk_upsert", refuse_items)
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+                with caplog.at_level("INFO"):
+                    await service.run_aggregation()
+
+    assert _info_lines(caplog, "Aggregation run finished") == [
+        _run_line("failure", complete=1, gone=1)
+    ]
+    assert _failed_item_fetches(caplog) == (
+        [940041],
+        [
+            "An unexpected error occurred during the aggregation process: "
+            "simulated item write failure"
+        ],
+    )
+
+
+# --- a region that cannot be read whole must not hide what is stored for it ---
+
+
+async def _visible_contracts(db_session: AsyncSession) -> set[int]:
+    """The contracts the site still offers, by the predicate its queries use."""
+    rows = await db_session.execute(
+        select(Contract.contract_id).where(still_listed_by_esi())
+    )
+    return set(rows.scalars())
+
+
+async def test_an_inconsistent_sweep_does_not_hide_live_contracts(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Every sweep of one region straddles a refresh, for the whole of a run.
+
+    Its pages held one of the region's two contracts, so accepting them would restamp
+    that one and turn the other into a delisting. Nothing may move instead. The healthy
+    region beside it loses a contract for real, which must still disappear: otherwise
+    this would pass with the delisting predicate broken.
+    """
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    regions = [10000002, 10000043]
+    server = _EsiServer(
+        regions={
+            10000002: [_courier_contract_dict(950001), _courier_contract_dict(950002)],
+            10000043: [_courier_contract_dict(950003), _courier_contract_dict(950004)],
+        }
+    )
+
+    def torn(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params["page"])
+        rows = [_courier_contract_dict(950001 if page == 1 else 950005)]
+        headers = {"X-Pages": "2", "Last-Modified": f"Tue, 22 Dec 2026 14:0{page}:00 GMT"}
+        return httpx.Response(200, json=rows, headers=headers)
+
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service(regions).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+                assert await _visible_contracts(db_session) == {950001, 950002, 950003, 950004}
+                assert _loud_records(caplog) == []
+
+                server.regions = {10000002: torn, 10000043: [_courier_contract_dict(950003)]}
+                server.requests.clear()
+                await service.run_aggregation()
+
+    assert await _visible_contracts(db_session) == {950001, 950002, 950003}
+    assert server.regions_requested() == [10000002] * 6 + [10000043]
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["regions_ok"], record["regions_failed"]) == ("partial", 1, 1)
+    path = "/v1/contracts/public/10000002/"
+    reason = f"Page 2 of {path} is from another generation than the pages before it"
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        f"Sweep 1/3 of {path} was inconsistent: {reason}",
+        f"Sweep 2/3 of {path} was inconsistent: {reason}",
+        "Failed to fetch contracts for region 10000002: "
+        f"ESI request failed with status 200: {reason}",
+    ]
+
+
+async def test_a_run_whose_only_region_is_never_read_whole_is_a_failure(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The one-region production shape: the contracts stay, and the run says so by
+    failing. last_success_at keeps the prior success, so /ready reports stale data."""
+    prior = "2026-07-18T00:00:00+00:00"
+    store: dict = {
+        INGEST_KEY: json.dumps({"finished_at": prior, "outcome": "success", "last_success_at": prior})
+    }
+    server = _EsiServer(
+        regions={
+            10000002: lambda request: httpx.Response(
+                200, json=[], headers={"X-Pages": "2", "Last-Modified": _EsiServer.LAST_MODIFIED}
+            )
+        }
+    )
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["last_success_at"]) == ("failure", prior)
+
+
+async def test_a_page_served_twice_does_not_hide_the_contracts_it_displaced(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Page 2 answers with page 1's rows, under the same generation and page total. Every
+    header agrees, so the repeated ids are the only sign that two contracts are missing."""
+    ids = [950001, 950002, 950003, 950004]
+    server = _EsiServer()
+
+    def two_pages(rows_of_page_2: list[int]):
+        def respond(request: httpx.Request) -> httpx.Response:
+            page_ids = ids[:2] if request.url.params["page"] == "1" else rows_of_page_2
+            return httpx.Response(
+                200,
+                json=[_courier_contract_dict(cid) for cid in page_ids],
+                headers={"X-Pages": "2", "Last-Modified": _EsiServer.LAST_MODIFIED},
+            )
+        return respond
+
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                server.regions = {10000002: two_pages(ids[2:])}
+                await service.run_aggregation()
+                assert await _visible_contracts(db_session) == set(ids)
+                assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+                server.regions = {10000002: two_pages(ids[:2])}
+                await service.run_aggregation()
+
+    assert await _visible_contracts(db_session) == set(ids)
+    assert json.loads(store[INGEST_KEY])["outcome"] == "failure"
+    path = "/v1/contracts/public/10000002/"
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        f"Sweep 1/3 of {path} was inconsistent: Repeated contracts in {path}",
+        f"Sweep 2/3 of {path} was inconsistent: Repeated contracts in {path}",
+        "Failed to fetch contracts for region 10000002: ESI request failed with status 200: "
+        f"Repeated contracts in {path}",
+    ]
+
+
+async def test_a_contract_listed_in_two_regions_is_stored_under_the_first(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """One upsert statement cannot write a row twice, so passing both copies on would
+    abort the run for every region. Both regions were read whole and both count as ok."""
+    regions = [10000043, 10000002]
+    server = _EsiServer(
+        regions={
+            10000043: [_courier_contract_dict(950001), _courier_contract_dict(950002)],
+            10000002: [_courier_contract_dict(950002), _courier_contract_dict(950003)],
+        }
+    )
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service(regions).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+
+    stored = await db_session.execute(
+        select(Contract.contract_id, Contract.start_location_region_id)
+    )
+    assert dict(stored.tuples().all()) == {
+        950001: 10000043, 950002: 10000043, 950003: 10000002,
+    }
+    assert await _visible_contracts(db_session) == {950001, 950002, 950003}
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["regions_ok"], record["regions_failed"]) == ("success", 2, 0)
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Region 10000002 lists 1 contracts already read from another region; each is kept "
+        "under the region read first."
+    ]
+
+
+async def test_a_region_configured_twice_is_read_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    server = _EsiServer(
+        regions={
+            10000002: [_courier_contract_dict(950001)],
+            10000043: [_courier_contract_dict(950002)],
+        }
+    )
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(
+            server, settings=_freshness_service([10000002, 10000043, 10000002]).settings
+        ) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                await service.run_aggregation()
+
+    assert server.regions_requested() == [10000002, 10000043]
+    assert await _visible_contracts(db_session) == {950001, 950002}
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["regions_ok"]) == ("success", 2)
+    assert _loud_records(caplog) == []
+
+
+# --- run deadline ------------------------------------------------------------
+# One run gets one ESI allowance, kept below the schedule's interval so that its lock
+# outlives it. Item fetching stops before the allowance is gone, because every item it
+# fetched is wasted if no time is left to look the item's type up. Whatever the run could
+# not reach must look exactly as if the run had never asked for it.
+
+HOUR = 3600
+
+
+@asynccontextmanager
+async def _ingestion_over(server, monkeypatch, *, interval=HOUR, budget=2700, regions=None):
+    """(service, lock and freshness store) for whole runs against `server`."""
+    settings = _freshness_service(regions or [10000002]).settings
+    settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS = interval
+    settings.AGGREGATION_RUN_BUDGET_SECONDS = budget
+    store: dict = {}
+    async with _test_database_sessions(monkeypatch):
+        async with _service_over(server, settings=settings) as service:
+            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+                yield service, store
+
+
+def _slow_items(clock: Clock, seconds: float, rows: list[dict]):
+    """An item page that takes `seconds` to arrive."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        clock.advance(seconds)
+        return httpx.Response(200, json=rows, headers={"X-Pages": "1"})
+
+    return respond
+
+
+async def _contract_and_item_rows(db_session: AsyncSession) -> tuple[list, list]:
+    """Every stored contract and item row, whole, read from the database itself."""
+    contracts = await db_session.execute(
+        select(Contract.__table__).order_by(Contract.contract_id)
+    )
+    items = await db_session.execute(
+        select(ContractItem.__table__).order_by(ContractItem.record_id)
+    )
+    return list(contracts.all()), list(items.all())
+
+
+@pytest.mark.parametrize(
+    "interval, budget, run_seconds, item_seconds",
+    [
+        pytest.param(3600, 2700, 2700, 2400, id="production"),
+        pytest.param(7200, 2700, 2700, 2400, id="a-longer-interval-adds-nothing"),
+        pytest.param(3600, 3600, 2700, 2400, id="budget-too-long-for-the-interval"),
+        pytest.param(3600, 0, 2700, 2400, id="zero-leaves-only-the-interval-cap"),
+        pytest.param(3600, -5, 2700, 2400, id="negative-leaves-only-the-interval-cap"),
+        pytest.param(600, 2700, 450, 300, id="short-interval"),
+        pytest.param(300, 2700, 225, 150, id="interval-shorter-than-the-full-reserve"),
+    ],
+)
+async def test_run_budget_is_clamped_below_the_interval(
+    db_session: AsyncSession, monkeypatch, interval, budget, run_seconds, item_seconds
+):
+    """Clamped rather than refused at startup, where an error would keep the site down.
+
+    Item fetching sees an earlier deadline than the run, and type lookups see the run's.
+    """
+    Clock(monkeypatch)
+    seconds_left = {}
+    server = _EsiServer(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+
+    def noting_time_left(request: httpx.Request) -> httpx.Response:
+        route = esi_route_label(request.url.path)
+        seconds_left.setdefault(route, set()).add(service.esi_client.deadline.remaining())
+        return server(request)
+
+    async with _ingestion_over(
+        noting_time_left, monkeypatch, interval=interval, budget=budget
+    ) as (service, store):
+        await service.run_aggregation()
+
+    assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+    assert seconds_left == {
+        "region_contracts": {run_seconds},
+        "universe_resolve": {run_seconds},
+        "contract_items": {item_seconds},
+        "universe_static": {run_seconds},
+    }
+
+
+async def test_items_not_reached_in_one_run_are_fetched_by_the_next(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Two of four contracts fit. They are stored complete, and the other two are listed
+    and waiting: not failed, not attempted, and mentioned once rather than once each. The
+    second run starts with a full allowance and asks for those two only."""
+    clock = Clock(monkeypatch)
+    ids = [960001, 960002, 960003, 960004]
+    server = _EsiServer(
+        item_pages={cid: [_slow_items(clock, 1200, [_item_row(cid, 587)])] for cid in ids},
+        regions={10000002: [_ship_contract_dict(cid) for cid in ids]},
+    )
+    before = _item_fetches_counted()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+        assert [await _enrichment_state(db_session, cid) for cid in ids] == [
+            (True, "COMPLETED", bg_agg.ENRICHMENT_VERSION),
+            (True, "COMPLETED", bg_agg.ENRICHMENT_VERSION),
+            (False, "PENDING_ITEMS", 0),
+            (False, "PENDING_ITEMS", 0),
+        ]
+        assert await _visible_contracts(db_session) == set(ids)
+        assert _increases(before, _item_fetches_counted()) == {"complete": 2}
+        assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success", complete=2)]
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            "Item fetching stopped with 2 contracts left for the next run: ESI request "
+            "failed with status 0: No time left to request "
+            "/v1/contracts/public/items/960003/?page=1"
+        ]
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+
+        server.requests.clear()
+        caplog.clear()
+        await service.run_aggregation()
+
+    assert [len(server.item_pages_requested(cid)) for cid in ids] == [0, 0, 1, 1]
+    for cid in ids:
+        assert await _enrichment_state(db_session, cid) == (
+            True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+        )
+    assert _loud_records(caplog) == []
+
+
+async def test_an_item_fetch_cut_short_leaves_the_reserve_whole(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The second contract is slow, then fails, with a moment of item time left. Retrying
+    it would eat into the time kept for type lookups, and the first contract's items need
+    those to be worth storing. The cut-short fetch is not a failed one: nothing is known
+    to be wrong with the contract."""
+    clock = Clock(monkeypatch)
+    left_at_type_lookup = []
+
+    def slow_failure(request: httpx.Request) -> httpx.Response:
+        clock.advance(2399.9)
+        return httpx.Response(503)
+
+    server = _EsiServer(
+        item_pages={960001: [[_item_row(1, 587)]], 960002: [slow_failure], 960003: [[]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (960001, 960002, 960003)]},
+    )
+    before = _item_fetches_counted()
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        lookup = service.esi_client.get_universe_type
+
+        async def noting_lookup(type_id):
+            left_at_type_lookup.append(round(service.esi_client.deadline.remaining(), 1))
+            return await lookup(type_id)
+
+        service.esi_client.get_universe_type = noting_lookup
+        with caplog.at_level("INFO"):
+            await service.run_aggregation()
+
+    assert left_at_type_lookup == [300.1]
+    assert len(server.item_pages_requested(960002)) == 1
+    assert server.item_pages_requested(960003) == []
+    assert await _enrichment_state(db_session, 960001) == (
+        True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+    )
+    for cid in (960002, 960003):
+        assert await _enrichment_state(db_session, cid) == (False, "PENDING_ITEMS", 0)
+    assert _increases(before, _item_fetches_counted()) == {"complete": 1}
+    assert _info_lines(caplog, "Aggregation run finished") == [_run_line("success", complete=1)]
+    assert _failed_item_fetches(caplog) == (
+        [],
+        [
+            "ESI request to /v1/contracts/public/items/960002/?page=1 failed with status "
+            "503. Attempt 1/3.",
+            "Item fetching stopped with 2 contracts left for the next run: ESI request "
+            "failed with status 0: A wait of 0.5s would outlast the deadline",
+        ],
+    )
+
+
+async def test_a_short_interval_still_fetches_items(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """At 300 s the whole allowance is under the full reserve, which would leave item
+    fetching no time in any run, for ever."""
+    clock = Clock(monkeypatch)
+    ids = [960001, 960002, 960003]
+    server = _EsiServer(
+        item_pages={cid: [_slow_items(clock, 80, [_item_row(cid, 587)])] for cid in ids},
+        regions={10000002: [_ship_contract_dict(cid) for cid in ids]},
+    )
+    async with _ingestion_over(server, monkeypatch, interval=300) as (service, _):
+        await service.run_aggregation()
+
+    states = [(await _enrichment_state(db_session, cid))[1] for cid in ids]
+    assert states == ["COMPLETED", "COMPLETED", "PENDING_ITEMS"]
+
+
+async def test_a_sweep_that_runs_out_of_time_hides_nothing(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The first region uses up the run, so neither is read. Both keep every contract, the
+    run is a failure, and the next run is not held to the spent deadline."""
+    clock = Clock(monkeypatch)
+    regions = {
+        10000002: [_courier_contract_dict(960001)],
+        10000043: [_courier_contract_dict(960002)],
+    }
+    server = _EsiServer(regions=dict(regions))
+
+    def slow_failure(request: httpx.Request) -> httpx.Response:
+        clock.advance(2700)
+        return httpx.Response(503)
+
+    async with _ingestion_over(server, monkeypatch, regions=list(regions)) as (service, store):
+        await service.run_aggregation()
+        first = json.loads(store[INGEST_KEY])
+        rows = await _contract_and_item_rows(db_session)
+        assert await _visible_contracts(db_session) == {960001, 960002}
+        assert _loud_records(caplog) == []
+
+        server.regions[10000002] = slow_failure
+        server.requests.clear()
+        clock.advance(HOUR)
+        await service.run_aggregation()
+
+        assert server.regions_requested() == [10000002]
+        assert await _contract_and_item_rows(db_session) == rows
+        assert await _visible_contracts(db_session) == {960001, 960002}
+        record = json.loads(store[INGEST_KEY])
+        assert (record["outcome"], record["regions_ok"], record["regions_failed"]) == (
+            "failure", 0, 2,
+        )
+        assert record["last_success_at"] == first["last_success_at"]
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+
+        server.regions = dict(regions)
+        await service.run_aggregation()
+        assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+
+async def test_a_deadline_that_passes_during_a_write_does_not_undo_it(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Deadlines stop requests, never database work: the swept contracts are stored and
+    stamped, and only what still needed ESI is left for the next run."""
+    clock = Clock(monkeypatch)
+    write = bg_agg.bulk_upsert
+
+    async def slow_write(session, model, rows, **kwargs):
+        await write(session, model, rows, **kwargs)
+        clock.advance(2700)
+
+    monkeypatch.setattr(bg_agg, "bulk_upsert", slow_write)
+    server = _EsiServer(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        await service.run_aggregation()
+
+    assert await _visible_contracts(db_session) == {960001}
+    assert await _enrichment_state(db_session, 960001) == (False, "PENDING_ITEMS", 0)
+    assert server.item_pages_requested(960001) == []
+    assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Item fetching stopped with 1 contracts left for the next run: ESI request failed "
+        "with status 0: No time left to request /v1/contracts/public/items/960001/?page=1"
+    ]
+
+
+class _LookupRunsOut(_EsiServer):
+    """ESI that answers one static lookup too late, and only to say it failed."""
+
+    def __init__(self, clock: Clock, path: str, **kwargs):
+        super().__init__(**kwargs)
+        self.clock = clock
+        self.path = path
+        self.late = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.late and request.url.path == self.path:
+            self.requests.append(request)
+            self.clock.advance(2700)
+            return httpx.Response(503)
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize(
+    "path, kind",
+    [("/v3/universe/types/587/", "Type"), ("/v1/universe/groups/25/", "Group")],
+)
+async def test_a_type_lookup_that_runs_out_of_time_leaves_the_contract_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog, path, kind
+):
+    """Both contracts are fetched again after an enrichment fix, and time runs out while
+    one item's type or group is looked up. Writing that item without its type would blank the name
+    and category already stored, so its contract keeps its rows and its place in the
+    queue. The other contract's types were cached, so it is completed."""
+    clock = Clock(monkeypatch)
+    mineral, ship = 960001, 960002
+    server = _LookupRunsOut(
+        clock,
+        path,
+        item_pages={mineral: [[_item_row(1, 34)]], ship: [[_item_row(2, 587), _item_row(3, 34)]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (mineral, ship)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        await service.run_aggregation()
+        ship_items = await _stored_items(db_session, ship)
+        assert [item["type_name"] for item in ship_items] == ["Rifter", "Tritanium"]
+
+        current_version = bg_agg.ENRICHMENT_VERSION
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", current_version + 1)
+        for cached in ("/v3/universe/types/587/", "/v1/universe/groups/25/"):
+            del service.esi_client.redis_client.store[f"esi-object:{cached}"]
+        server.late = True
+        caplog.clear()
+        await service.run_aggregation()
+
+        assert await _stored_items(db_session, ship) == ship_items
+        assert await _enrichment_state(db_session, ship) == (True, "COMPLETED", current_version)
+        assert await _enrichment_state(db_session, mineral) == (
+            False, "COMPLETED", current_version + 1
+        )
+        assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            f"ESI request to {path} failed with status 503. Attempt 1/3.",
+            f"{kind} resolution stopped with 1 of 2 ids left.",
+            "The items of 1 contracts were not stored, because looking up their types was "
+            "stopped; they are tried again next run.",
+        ]
+
+        server.late = False
+        await service.run_aggregation()
+        assert await _enrichment_state(db_session, ship) == (
+            True, "COMPLETED", current_version + 1
+        )
+
+
+async def test_a_half_looked_up_contract_is_not_flagged_from_the_half_that_resolved(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """A flag without any stored items would put a contract on the ships page with nothing
+    to show for it."""
+    server = _LookupRunsOut(
+        Clock(monkeypatch),
+        "/v3/universe/types/34/",
+        item_pages={960001: [[_item_row(1, 587), _item_row(2, 34)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    server.late = True
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.esi_client.get_universe_type(587)
+        await service.esi_client.get_universe_group(25)
+        await service.run_aggregation()
+
+    assert await _enrichment_state(db_session, 960001) == (False, "PENDING_ITEMS", 0)
+    assert await _stored_items(db_session, 960001) == []
+
+
+# --- the shared error budget -------------------------------------------------
+# Item fetching and type lookups are the first to stop when ESI's error budget runs low.
+# Discovery must go on regardless, and a run held back must still end when its time is up.
+
+
+class _BudgetRunsLow(_EsiServer):
+    """ESI whose responses to `low_on` report `remain` errors left for the next 60 s."""
+
+    low_on: str | None = None
+    remain = 20
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        response = super().__call__(request)
+        if self.low_on and self.low_on in request.url.path:
+            response.headers["X-Esi-Error-Limit-Remain"] = str(self.remain)
+            response.headers["X-Esi-Error-Limit-Reset"] = "60"
+        return response
+
+
+def _govern(
+    service: ContractAggregationService, clock: Clock, after_errors_in: Iterable[Lane] = ()
+) -> None:
+    """A governor for the service, which has seen one error in each of the given lanes."""
+    service.esi_client.governor = EsiGovernor(lambda: clock.now)
+    for lane in after_errors_in:
+        service.esi_client.governor.observe(lane, "other", 404, {})
+
+
+async def test_item_loop_stops_when_the_enrichment_budget_is_spent(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The budget never recovers here, so the second contract gives up after three waits.
+    The rest are not tried, the first keeps what was fetched, and all are listed."""
+    listed = [960001, 960002, 960003]
+    server = _BudgetRunsLow(
+        item_pages={cid: [[_item_row(cid, 587)]] for cid in listed},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    clock = Clock(monkeypatch)
+    sleep = StandingStill()
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    before = _item_fetches_counted()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        for lookup in (
+            service.esi_client.get_universe_type(587),
+            service.esi_client.get_universe_group(25),
+            service.esi_client.get_universe_category(6),
+        ):
+            await lookup
+        _govern(service, clock, after_errors_in=[Lane.ENRICHMENT])
+        server.low_on = "/contracts/public/items/"
+        await service.run_aggregation()
+
+    assert [server.item_pages_requested(cid) for cid in listed] == [[1], [], []]
+    assert sleep.slept == [60] * 3
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Item fetching stopped with 2 contracts left for the next run: ESI request failed "
+        "with status 420: ESI's rate limits hold /v1/contracts/public/items/960002/?page=1 "
+        "back for another 60s"
+    ]
+    assert await _visible_contracts(db_session) == set(listed)
+    assert [(await _enrichment_state(db_session, cid))[1] for cid in listed] == [
+        "COMPLETED", "PENDING_ITEMS", "PENDING_ITEMS",
+    ]
+    assert _increases(before, _item_fetches_counted()) == {"complete": 1}
+    assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+
+async def test_errors_of_others_do_not_slow_a_healthy_run(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Our outbound address is shared, so others can leave none of the budget all hour."""
+    listed = list(range(960001, 960061))
+    server = _BudgetRunsLow(
+        item_pages={cid: [[_item_row(cid, 587)]] for cid in listed},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    server.low_on, server.remain = "/", 0
+    clock = Clock(monkeypatch)
+    sleep = AsyncMock()
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        _govern(service, clock)
+        await service.run_aggregation()
+
+    sleep.assert_not_awaited()
+    states = [(await _enrichment_state(db_session, cid))[1] for cid in listed]
+    assert states == ["COMPLETED"] * 60
+
+
+async def test_lookups_in_flight_cannot_take_what_discovery_needs():
+    """The worst case: every lookup that may run at once is sent on the last figure that
+    allows it, and all of them fail. Discovery must still be allowed to send afterwards."""
+    governor = EsiGovernor(lambda: 1000.0)
+    remaining = ERROR_BUDGET_FLOOR[Lane.ENRICHMENT] + 1
+    in_flight = 0
+    all_in_flight = asyncio.Event()
+
+    def headers() -> dict[str, str]:
+        return {"X-Esi-Error-Limit-Remain": str(remaining), "X-Esi-Error-Limit-Reset": "60"}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal remaining, in_flight
+        in_flight += 1
+        if in_flight == bg_agg.ENRICHMENT_CONCURRENCY:
+            all_in_flight.set()
+        await all_in_flight.wait()
+        remaining -= 1
+        return httpx.Response(404, headers=headers())
+
+    for lane in (Lane.DISCOVERY, Lane.ENRICHMENT):
+        governor.observe(lane, "other", 404, headers())
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net", transport=httpx.MockTransport(respond)
+    ) as http_client:
+        client = ESIClient(MagicMock(), http_client, _EsiCache(), governor=governor)
+        async with asyncio.timeout(5):
+            await bg_agg._resolve_esi_objects(
+                client.get_universe_type, range(bg_agg.ENRICHMENT_CONCURRENCY), "Type"
+            )
+
+    assert governor.wait_needed(Lane.ENRICHMENT, "universe_static") == 60
+    assert governor.wait_needed(Lane.DISCOVERY, "region_contracts") == 0
+
+
+async def test_a_type_lookup_the_budget_does_not_allow_leaves_the_contract_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Our own refusal to ask is no answer about the type, unlike a failed lookup."""
+    server = _BudgetRunsLow(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", StandingStill())
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        stored = await _stored_items(db_session, 960001)
+        old_version = bg_agg.ENRICHMENT_VERSION
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", old_version + 1)
+        _forget_static_data(service)
+        _govern(service, clock, after_errors_in=[Lane.ENRICHMENT])
+        server.low_on = "/contracts/public/items/"
+        caplog.clear()
+        await service.run_aggregation()
+
+    assert await _stored_items(db_session, 960001) == stored
+    assert await _enrichment_state(db_session, 960001) == (True, "COMPLETED", old_version)
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Type resolution stopped with 1 of 1 ids left.",
+        "The items of 1 contracts were not stored, because looking up their types was "
+        "stopped; they are tried again next run.",
+    ]
+
+
+async def test_a_run_held_back_every_minute_still_ends_on_time(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Others keep ESI's budget low all hour and every second contract fails, so each window
+    lets one item fetch succeed and one fail. The run stops asking at the time it always does
+    and stores what it has."""
+    listed = list(range(960001, 960101))
+    failing = listed[1::2]
+    item_pages: dict[int, list] = {cid: [[_item_row(cid, 587)]] for cid in listed}
+    server = _BudgetRunsLow(
+        item_pages=item_pages | {cid: [lambda request: httpx.Response(404)] for cid in failing},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    clock = Clock(monkeypatch)
+
+    async def sleep(seconds: float) -> None:
+        clock.advance(seconds)
+
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    server.low_on = "/contracts/public/items/"
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        _govern(service, clock)
+        started = clock.now
+        await service.run_aggregation()
+
+        asked = [cid for cid in listed if server.item_pages_requested(cid) == [1]]
+        assert asked == listed[:80]
+        assert clock.now - started <= 2700
+        *failed, stopped = [message for _, _, message in _loud_records(caplog)]
+        assert [message.split(":")[0] for message in failed] == [
+            f"Failed to fetch items for contract {cid}" for cid in asked if cid in failing
+        ]
+        assert stopped.startswith("Item fetching stopped with 20 contracts left for the next run")
+        assert await _visible_contracts(db_session) == set(listed)
+        states = {cid: (await _enrichment_state(db_session, cid))[1] for cid in listed}
+        fetched = [cid for cid in asked if cid not in failing]
+        assert states == dict.fromkeys(listed, "PENDING_ITEMS") | dict.fromkeys(fetched, "COMPLETED")
+        assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+        server.low_on = None
+        server.item_pages = item_pages
+        clock.advance(HOUR)
+        await service.run_aggregation()
+
+    states_after = [(await _enrichment_state(db_session, cid))[1] for cid in listed]
+    assert states_after == ["COMPLETED"] * 100
+
+
+# --- failed lookups ----------------------------------------------------------
+# ESI can fail to say what a type or a group is while everything else works. What an
+# earlier run learned about the item is still the best answer there is, and the contract's
+# items, once stored, do not have to be asked for again to try the lookup again.
+
+
+class _LookupFails(_EsiServer):
+    """ESI that answers the static lookups named in `failing` with an error status."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.failing: dict[str, int] = {}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if status := self.failing.get(request.url.path):
+            self.requests.append(request)
+            return httpx.Response(status)
+        return super().__call__(request)
+
+    def times_requested(self, path: str) -> int:
+        return sum(request.url.path == path for request in self.requests)
+
+
+RIFTER_TYPE = "/v3/universe/types/587/"
+FRIGATE_GROUP = "/v1/universe/groups/25/"
+
+
+def _forget_static_data(service: ContractAggregationService) -> None:
+    """Empty the client's cache, as its 24-hour lifetime does."""
+    service.esi_client.redis_client.store.clear()
+
+
+@pytest.mark.parametrize(
+    "path, status, attempts",
+    [(RIFTER_TYPE, 503, 3), (RIFTER_TYPE, 404, 1), (FRIGATE_GROUP, 503, 3), (FRIGATE_GROUP, 404, 1)],
+)
+async def test_a_failed_lookup_keeps_what_is_already_stored(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, path, status, attempts
+):
+    """Both contracts are fetched again after an enrichment fix, and ESI fails to say what
+    one item is. That item keeps its stored name, group and category, and its contract is
+    left incomplete, so the next run looks again without asking for the items again."""
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    mineral, ship = 960001, 960002
+    server = _LookupFails(
+        item_pages={mineral: [[_item_row(1, 34)]], ship: [[_item_row(2, 587), _item_row(3, 34)]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (mineral, ship)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        ship_items = await _stored_items(db_session, ship)
+        assert [
+            (i["type_name"], i["group_id"], i["market_group_id"], i["category_id"], i["category"])
+            for i in ship_items
+        ] == [("Rifter", 25, 64, 6, "ship"), ("Tritanium", 18, 1857, 4, None)]
+
+        old_version = bg_agg.ENRICHMENT_VERSION
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", old_version + 1)
+        _forget_static_data(service)
+        server.failing[path] = status
+        server.requests.clear()
+        await service.run_aggregation()
+
+        assert server.times_requested(path) == attempts
+        assert await _stored_items(db_session, ship) == ship_items
+        assert await _enrichment_state(db_session, ship) == (
+            True, "ENRICHMENT_INCOMPLETE", old_version
+        )
+        assert await _enrichment_state(db_session, mineral) == (
+            False, "COMPLETED", old_version + 1
+        )
+
+        server.failing.clear()
+        server.requests.clear()
+        await service.run_aggregation()
+
+        assert server.item_pages_requested(ship) == []
+        assert await _stored_items(db_session, ship) == ship_items
+        assert await _enrichment_state(db_session, ship) == (True, "COMPLETED", old_version + 1)
+
+
+async def test_a_record_of_another_type_keeps_nothing_of_the_stored_one(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """What is stored describes the type it was looked up for, not whatever has its record id."""
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        assert [i["type_name"] for i in await _stored_items(db_session, 960001)] == ["Rifter"]
+
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        server.item_pages[960001] = [[_item_row(1, 34)]]
+        server.failing["/v3/universe/types/34/"] = 404
+        await service.run_aggregation()
+
+    [item] = await _stored_items(db_session, 960001)
+    assert item["type_id"] == 34
+    looked_up = ("type_name", "group_id", "market_group_id", "category_id", "category")
+    assert [item[column] for column in looked_up] == [None] * 5
+    assert (await _enrichment_state(db_session, 960001))[1] == "ENRICHMENT_INCOMPLETE"
+
+
+async def test_a_type_that_never_resolves_does_not_refetch_its_contract(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The contract and its items are stored at once, without the name. Each later run costs
+    ESI one lookup of the type, however many contracts hold it, and no item fetch."""
+    first, second = 960001, 960002
+    server = _LookupFails(
+        item_pages={first: [[_item_row(1, 587)]], second: [[_item_row(2, 587)]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (first, second)]},
+    )
+    server.failing[RIFTER_TYPE] = 404
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        for run in range(1, 4):
+            await service.run_aggregation()
+            assert server.times_requested(RIFTER_TYPE) == run
+            for contract in (first, second):
+                assert server.item_pages_requested(contract) == [1]
+                assert await _enrichment_state(db_session, contract) == (
+                    False, "ENRICHMENT_INCOMPLETE", 0
+                )
+                items = await _stored_items(db_session, contract)
+                assert [(i["type_id"], i["type_name"]) for i in items] == [(587, None)]
+        assert await _visible_contracts(db_session) == {first, second}
+
+        # A contract fetched for the first time is written together with the stored ones.
+        server.failing.clear()
+        server.item_pages[960003] = [[_item_row(3, 34)]]
+        server.regions[10000002] = [
+            _ship_contract_dict(cid) for cid in (first, second, 960003)
+        ]
+        await service.run_aggregation()
+        assert server.times_requested(RIFTER_TYPE) == 4
+        assert (await _enrichment_state(db_session, 960003))[1] == "COMPLETED"
+
+        _forget_static_data(service)
+        await service.run_aggregation()
+        assert server.times_requested(RIFTER_TYPE) == 4
+
+    for contract in (first, second):
+        assert server.item_pages_requested(contract) == [1]
+        assert await _enrichment_state(db_session, contract) == (
+            True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+        )
+        assert (await _stored_items(db_session, contract))[0]["type_name"] == "Rifter"
+
+
+async def test_looking_again_keeps_every_other_item_field(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The second attempt starts from the stored rows, so nothing the item route sent may
+    be lost on the way through them."""
+    row = {
+        "record_id": 1, "type_id": 587, "quantity": 7, "is_included": True,
+        "is_singleton": True, "is_blueprint_copy": True, "raw_quantity": -2, "runs": 10,
+        "material_efficiency": 9, "time_efficiency": 18, "item_id": 1040000000001,
+    }
+    server = _LookupFails(
+        item_pages={960001: [[row]]}, regions={10000002: [_ship_contract_dict(960001)]}
+    )
+    server.failing[RIFTER_TYPE] = 404
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        server.failing.clear()
+        await service.run_aggregation()
+
+    stored = (await _stored_items(db_session, 960001))[0]
+    assert {name: stored[name] for name in row} == row
+    assert stored["type_name"] == "Rifter"
+
+
+async def test_a_lookup_that_succeeds_still_replaces_what_is_stored(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Only a lookup that failed falls back on the stored values. A type that left the
+    market and stopped being a ship must lose both."""
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        _forget_static_data(service)
+        server.TYPES = {587: {"name": "Rifter Wreck", "group_id": 18}}
+        await service.run_aggregation()
+
+    item = (await _stored_items(db_session, 960001))[0]
+    assert (item["type_name"], item["group_id"], item["market_group_id"]) == ("Rifter Wreck", 18, None)
+    assert (item["category_id"], item["category"]) == (4, None)
+    assert (await _enrichment_state(db_session, 960001))[0] is False
+
+
+async def test_the_category_of_a_former_group_is_not_kept(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The stored category describes the stored group. Once the type has moved to another
+    group, keeping it would file the item under a category it may not belong to."""
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        _forget_static_data(service)
+        server.TYPES = {587: {"name": "Rifter", "group_id": 18, "market_group_id": 64}}
+        server.failing["/v1/universe/groups/18/"] = 404
+        await service.run_aggregation()
+
+    item = (await _stored_items(db_session, 960001))[0]
+    assert (item["type_name"], item["group_id"]) == ("Rifter", 18)
+    assert (item["category_id"], item["category"]) == (None, None)
+    assert (await _enrichment_state(db_session, 960001))[1] == "ENRICHMENT_INCOMPLETE"
+
+
+async def test_a_type_answered_without_its_name_keeps_the_stored_one(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Half an answer is used for the half it holds. The group it names is current, so the
+    category looked up from that group must not be paired with the stored group."""
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        _forget_static_data(service)
+        server.TYPES = {587: {"group_id": 18, "market_group_id": 1857}}
+        await service.run_aggregation()
+
+    item = (await _stored_items(db_session, 960001))[0]
+    assert (item["type_name"], item["group_id"], item["market_group_id"]) == ("Rifter", 18, 1857)
+    assert (item["category_id"], item["category"]) == (4, None)
+    assert (await _enrichment_state(db_session, 960001))[1] == "ENRICHMENT_INCOMPLETE"
+
+
+async def test_a_run_that_misses_a_region_still_knows_its_items_are_stored(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """A region that fails to load says nothing about its contracts, so the next run to see
+    them must not fetch items it already holds."""
+    other = 10000043
+    listed = {10000002: [_ship_contract_dict(960001)], other: [_ship_contract_dict(960002)]}
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 34)]], 960002: [[_item_row(2, 587)]]},
+        regions=dict(listed),
+    )
+    server.failing[RIFTER_TYPE] = 404
+    async with _ingestion_over(server, monkeypatch, regions=[10000002, other]) as (service, _):
+        await service.run_aggregation()
+        server.regions[other] = lambda request: httpx.Response(403)
+        await service.run_aggregation()
+        server.regions[other] = listed[other]
+        await service.run_aggregation()
+
+    assert server.times_requested(RIFTER_TYPE) == 2
+    assert server.item_pages_requested(960002) == [1]
+
+
+async def test_items_a_failed_run_did_not_store_are_fetched_again(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """What a run fetched counts as stored only once its commit has finished. Here the
+    stored rows are an earlier enrichment's, which the current one must not build on."""
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        _forget_static_data(service)
+        server.failing[RIFTER_TYPE] = 404
+        with patch.object(
+            AsyncSession, "commit", AsyncMock(side_effect=RuntimeError("commit refused"))
+        ):
+            await service.run_aggregation()
+        assert server.item_pages_requested(960001) == [1, 1]
+
+        await service.run_aggregation()
+        assert server.item_pages_requested(960001) == [1, 1, 1]
+        await service.run_aggregation()
+        assert server.item_pages_requested(960001) == [1, 1, 1]
+
+
+# --- cancellation ------------------------------------------------------------
+# A deploy stops the scheduler, which cancels the run wherever it happens to be waiting.
+# Everything a run writes is one transaction, so either all of it lands or none does, and
+# the record must say which. No deadline of ours cancels anything but an HTTP request.
+
+
+class _Hold:
+    """A point in the run that is reached and then never left."""
+
+    def __init__(self):
+        self.reached = asyncio.Event()
+
+    async def __call__(self, *args, **kwargs):
+        self.reached.set()
+        await asyncio.Event().wait()
+
+
+async def _cancel_once_held(service: ContractAggregationService, hold: _Hold) -> None:
+    run = asyncio.create_task(service.run_aggregation())
+    async with asyncio.timeout(10):
+        await hold.reached.wait()
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+
+def _hold_request(monkeypatch, server, service, hold, path_pattern: str) -> None:
+    """Never answer the first request whose path matches."""
+    transport_get = service.esi_client.http_client.get
+
+    async def get(path, **kwargs):
+        if re.match(path_pattern, path):
+            await hold()
+        return await transport_get(path, **kwargs)
+
+    monkeypatch.setattr(service.esi_client.http_client, "get", get)
+
+
+def _hold_after_write(monkeypatch, hold, model) -> None:
+    """Stop straight after the first write to `model`'s table, before the commit."""
+    write = bg_agg.bulk_upsert
+
+    async def bulk_upsert(session, written_model, rows, **kwargs):
+        await write(session, written_model, rows, **kwargs)
+        if written_model is model:
+            await hold()
+
+    monkeypatch.setattr(bg_agg, "bulk_upsert", bulk_upsert)
+
+
+STAGE_HOLDS = {
+    "sweep": lambda *args: _hold_request(*args, r"/v1/contracts/public/\d+/"),
+    "persist_contracts": lambda mp, server, service, hold: _hold_after_write(mp, hold, Contract),
+    "fetch_items": lambda *args: _hold_request(*args, r"/v1/contracts/public/items/960003/"),
+    "enrich": lambda *args: _hold_request(*args, r"/v3/universe/types/587/"),
+    "persist_items": lambda mp, server, service, hold: _hold_after_write(mp, hold, ContractItem),
+}
+
+
+def _changed_region() -> dict[int, list[dict]]:
+    """960001 at another price, 960002 gone, 960003 listed since the seeding run."""
+    return {
+        10000002: [
+            {**_ship_contract_dict(960001), "price": 5.0},
+            _ship_contract_dict(960003),
+        ]
+    }
+
+
+def _region_server() -> _EsiServer:
+    return _EsiServer(
+        item_pages={cid: [[_item_row(cid, 34)]] for cid in (960001, 960002)}
+        | {960003: [[_item_row(960003, 587)]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (960001, 960002)]},
+    )
+
+
+@pytest.mark.parametrize("stage", STAGES)
+async def test_cancelling_a_run_at_any_stage_leaves_stored_data_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog, stage
+):
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        await service.run_aggregation()
+        seeded = json.loads(store[INGEST_KEY])
+        rows = await _contract_and_item_rows(db_session)
+        assert (len(rows[0]), len(rows[1])) == (2, 2)
+
+        server.regions = _changed_region()
+        before = _runs_observed()
+        hold = _Hold()
+        with monkeypatch.context() as patched, caplog.at_level("INFO"):
+            STAGE_HOLDS[stage](patched, server, service, hold)
+            caplog.clear()
+            await _cancel_once_held(service, hold)
+
+        assert await _contract_and_item_rows(db_session) == rows
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+        record = json.loads(store[INGEST_KEY])
+        assert (record["outcome"], record["last_success_at"]) == (
+            "failure", seeded["last_success_at"],
+        )
+        assert _increases(before, _runs_observed()) == {"failure": 1}
+        assert [line.split(" duration")[0] for line in _info_lines(caplog, "Aggregation run f")] == [
+            "Aggregation run finished: outcome=failure"
+        ]
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            "Aggregation run cancelled; commit of its database changes: not started."
+        ]
+
+        # Nothing the cancelled run held blocks the next one.
+        await service.run_aggregation()
+        assert await _visible_contracts(db_session) == {960001, 960003}
+
+
+@asynccontextmanager
+async def _slow_commits_on_contracts():
+    """Make PostgreSQL itself spend a long time inside COMMIT."""
+    statements = [
+        """CREATE OR REPLACE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM pg_sleep(5); RETURN NULL; END $$""",
+        """CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT OR UPDATE ON contracts
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()""",
+    ]
+    async with bg_agg.AsyncSessionLocal() as session:
+        for statement in statements:
+            await session.execute(text(statement))
+        await session.commit()
+    try:
+        yield
+    finally:
+        async with bg_agg.AsyncSessionLocal() as session:
+            await session.execute(text("DROP FUNCTION hold_commit() CASCADE"))
+            await session.commit()
+
+
+async def _until_committing() -> None:
+    """Wait for another connection to be inside COMMIT."""
+    committing = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+        "AND state = 'active' AND query ILIKE 'commit%'"
+    )
+    async with asyncio.timeout(10), bg_agg.AsyncSessionLocal() as session:
+        while not await session.scalar(committing):
+            await session.rollback()  # a transaction keeps seeing its first answer
+            await asyncio.sleep(0.01)
+
+
+async def _committed_rows() -> tuple[list, list]:
+    """Read in a session of its own, so that no open transaction blocks the trigger."""
+    async with bg_agg.AsyncSessionLocal() as session:
+        return await _contract_and_item_rows(session)
+
+
+async def test_cancelling_a_run_inside_its_commit_leaves_stored_data_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The server is already executing COMMIT. The driver cancels that too, and the
+    transaction ends whole: this one rolled back."""
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        await service.run_aggregation()
+        rows = await _committed_rows()
+
+        server.regions = _changed_region()
+        async with _slow_commits_on_contracts():
+            run = asyncio.create_task(service.run_aggregation())
+            await _until_committing()
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                async with asyncio.timeout(10):
+                    await run
+
+        assert await _committed_rows() == rows
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+        assert json.loads(store[INGEST_KEY])["outcome"] == "failure"
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            "Aggregation run cancelled; commit of its database changes: interrupted."
+        ]
+
+        await service.run_aggregation()
+        assert await _visible_contracts(db_session) == {960001, 960003}
+
+
+async def test_a_cancelled_run_that_stored_none_of_its_contracts_is_a_failure(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Its commit finished, but every contract had been rejected, so it stored nothing."""
+    server = _EsiServer(
+        regions={10000002: [{**_ship_contract_dict(960001), "date_expired": "unreadable"}]}
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        hold = _Hold()
+        with monkeypatch.context() as patched:
+            patched.setattr(ESIClient, "__aexit__", lambda self, *exc: hold())
+            await _cancel_once_held(service, hold)
+
+    record = json.loads(store[INGEST_KEY])
+    assert (record["outcome"], record["last_success_at"]) == ("failure", None)
+
+
+async def test_a_run_cancelled_after_its_commit_is_recorded_as_the_success_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The contracts are on the site, freshly stamped. A failure record would have /ready
+    report them as stale."""
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        hold = _Hold()
+        before = _runs_observed()
+        with monkeypatch.context() as patched:
+            patched.setattr(ESIClient, "__aexit__", lambda self, *exc: hold())
+            await _cancel_once_held(service, hold)
+
+        assert await _visible_contracts(db_session) == {960001, 960002}
+        assert bg_agg.AGGREGATION_LOCK_KEY not in store
+        record = json.loads(store[INGEST_KEY])
+        assert (record["outcome"], record["last_success_at"]) == ("success", record["finished_at"])
+        assert _increases(before, _runs_observed()) == {"success": 1}
+        assert [message for _, _, message in _loud_records(caplog)] == [
+            "Aggregation run cancelled; commit of its database changes: done."
+        ]
+
+
+async def test_a_run_cancelled_while_recording_its_outcome_reports_it_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The run is over and counted by then. Handling the cancellation must not count it a
+    second time, as a failure."""
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        hold = _Hold()
+        before = _runs_observed()
+        with monkeypatch.context() as patched:
+            patched.setattr(_FakeLockRedis, "get", hold)
+            await _cancel_once_held(service, hold)
+
+    assert _increases(before, _runs_observed()) == {"success": 1}
+    assert bg_agg.AGGREGATION_LOCK_KEY not in store
+    assert INGEST_KEY not in store
+
+
+async def test_a_cancelled_run_leaves_a_lock_it_no_longer_holds(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Its lock expired and another runner took it. Cleaning up must not free theirs."""
+    server = _region_server()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        hold = _Hold()
+        _hold_request(monkeypatch, server, service, hold, r"/v1/contracts/public/\d+/")
+        run = asyncio.create_task(service.run_aggregation())
+        await hold.reached.wait()
+        store[bg_agg.AGGREGATION_LOCK_KEY] = "another-runner"
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+    assert store[bg_agg.AGGREGATION_LOCK_KEY] == "another-runner"
+
+
+@pytest.mark.parametrize("holder", [None, "another-runner"])
+async def test_a_run_cancelled_while_taking_the_lock_does_not_leave_it_taken(holder):
+    """Valkey can grant the lock just as the run is cancelled, before the reply is read.
+    Left behind, it would stop ingestion until it expired, for over an hour."""
+    store = {bg_agg.AGGREGATION_LOCK_KEY: holder} if holder else {}
+    hold = _Hold()
+
+    class _ReplyNeverRead(_FakeLockRedis):
+        async def set(self, *args, **kwargs):
+            await super().set(*args, **kwargs)
+            await hold()
+
+    redis = _ReplyNeverRead(store)
+    with patch.object(bg_agg.aioredis, "from_url", return_value=redis):
+        await _cancel_once_held(_freshness_service([10000002]), hold)
+
+    assert store.get(bg_agg.AGGREGATION_LOCK_KEY) == holder
+    assert redis.ops[-1] == "aclose"
