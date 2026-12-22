@@ -407,6 +407,32 @@ async def test_callback_owner_hash_transfer(auth_client, configured_sso, httpx_m
 
 # ---------- state single-use ([TIMING]) ----------
 @pytest.mark.asyncio
+async def test_seller_session_ends_when_the_buyer_signs_in(auth_client, configured_sso, httpx_mock, rsa_keypair, monkeypatch):
+    """A character transfer keeps the users row, so the seller's cookie still points at a
+    live account. Once the buyer has signed in, that cookie must stop opening it."""
+    priv, pub = rsa_keypair
+    _inject_jwks(monkeypatch, pub)
+
+    async def sign_in(state, owner):
+        httpx_mock.add_response(url=TOKEN_URL, json={"access_token": _sign_access_token(priv, owner=owner), "expires_in": 1200, "token_type": "Bearer"})
+        await _seed_state(auth_client, state=state)
+        auth_client.cookies.set("hb_sso_state", state)
+        resp = await auth_client.get("/auth/sso/callback", params={"state": state, "code": "C"}, follow_redirects=False)
+        return resp.cookies[settings.SESSION_COOKIE_NAME]
+
+    async def saved_searches_status(sid):
+        auth_client.cookies.clear()  # the callback's own cookie would otherwise be sent as well
+        auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
+        return (await auth_client.get("/me/saved-searches/")).status_code
+
+    seller = await sign_in("s1", "OWN1")
+    assert await saved_searches_status(seller) == 200
+    buyer = await sign_in("s2", "OWN2")
+    assert await saved_searches_status(seller) == 401
+    assert await saved_searches_status(buyer) == 200
+
+
+@pytest.mark.asyncio
 async def test_state_is_single_use(auth_client, configured_sso):
     await _seed_state(auth_client, state="ONCE")
     # First callback: binding MISMATCH → hard 400 — but the GETDEL has already consumed
@@ -454,7 +480,7 @@ async def test_logout_is_idempotent_204_and_expires_cookie(auth_client, configur
 
 @pytest.mark.asyncio
 async def test_logout_deletes_existing_session(auth_client, configured_sso):
-    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="X")
+    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="X", owner_hash="OWN1")
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     resp = await auth_client.post("/auth/sso/logout")
     assert resp.status_code == 204
@@ -470,7 +496,7 @@ async def test_me_401_when_anonymous(auth_client, configured_sso):
 
 @pytest.mark.asyncio
 async def test_me_200_from_session_payload(auth_client, configured_sso):
-    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="Sesta Hound")
+    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="Sesta Hound", owner_hash="OWN1")
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     resp = await auth_client.get("/me")
     assert resp.status_code == 200
@@ -503,7 +529,7 @@ async def test_logout_works_when_sso_not_configured(auth_client, monkeypatch):
     from pydantic import SecretStr
     monkeypatch.setattr(settings, "ESI_CLIENT_ID", "")
     monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr(""))
-    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="X")
+    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="X", owner_hash="OWN1")
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     resp = await auth_client.post("/auth/sso/logout")
     assert resp.status_code == 204
@@ -517,7 +543,7 @@ async def test_me_works_when_sso_not_configured(auth_client, monkeypatch):
     from pydantic import SecretStr
     monkeypatch.setattr(settings, "ESI_CLIENT_ID", "")
     monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr(""))
-    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="Sesta Hound")
+    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="Sesta Hound", owner_hash="OWN1")
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     resp = await auth_client.get("/me")
     assert resp.status_code == 200

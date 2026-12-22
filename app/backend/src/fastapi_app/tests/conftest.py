@@ -243,6 +243,7 @@ async def login_as(auth_client, db_session, *, character_id, character_name, own
     sid = await sess.create_session(
         auth_client.fake_redis,
         user_id=user.id, character_id=user.character_id, character_name=user.character_name,
+        owner_hash=user.owner_hash,
     )
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     return user

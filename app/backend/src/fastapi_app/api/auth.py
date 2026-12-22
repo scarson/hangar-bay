@@ -174,7 +174,8 @@ async def _finalize_login(db: AsyncSession, redis: Redis, identity, tokens: dict
     try:
         user = await auth_service.upsert_user(db, identity, tokens)
         return await create_session(
-            redis, user_id=user.id, character_id=identity.character_id, character_name=identity.character_name
+            redis, user_id=user.id, character_id=identity.character_id,
+            character_name=identity.character_name, owner_hash=identity.owner_hash,
         )
     except Exception:
         await db.rollback()
