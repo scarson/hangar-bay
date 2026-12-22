@@ -42,6 +42,9 @@ describe('WatchButton', () => {
   it('adds by type_id on click for an authed user', async () => {
     const calls = stubFetch((url) => {
       if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (new URL(url).pathname === '/api/v1/me/notifications/') {
+        return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
+      }
       if (/\/me\/watchlist-items\//.test(url)) return jsonResponse({ id: 1, type_id: 587, type_name: 'Rifter', max_price: null, notes: null, created_at: 'x', updated_at: 'x' }, 201)
       return jsonResponse(CONTRACT)
     })
@@ -56,6 +59,9 @@ describe('WatchButton', () => {
   it('shows "already watching" on a 409', async () => {
     stubFetch((url) => {
       if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (new URL(url).pathname === '/api/v1/me/notifications/') {
+        return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
+      }
       if (/\/me\/watchlist-items\//.test(url)) return jsonResponse({ detail: 'dup' }, 409)
       return jsonResponse(CONTRACT)
     })
@@ -67,6 +73,9 @@ describe('WatchButton', () => {
   it('surfaces a brief failure message on a non-409 error (500)', async () => {
     stubFetch((url) => {
       if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (new URL(url).pathname === '/api/v1/me/notifications/') {
+        return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
+      }
       if (/\/me\/watchlist-items\//.test(url)) return jsonResponse({ detail: 'boom' }, 500)
       return jsonResponse(CONTRACT)
     })

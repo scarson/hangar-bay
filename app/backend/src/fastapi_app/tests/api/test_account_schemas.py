@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from fastapi_app.schemas.account import (
     SavedSearchCreate,
+    SavedSearchCreateParameters,
     SavedSearchParameters,
     SavedSearchUpdate,
     WatchlistItemCreate,
@@ -27,6 +28,8 @@ def _build_with_price(model_field, value):
 PRICE_FIELDS = [
     (SavedSearchParameters, "min_price"),
     (SavedSearchParameters, "max_price"),
+    (SavedSearchCreateParameters, "min_price"),
+    (SavedSearchCreateParameters, "max_price"),
     (WatchlistItemCreate, "max_price"),
     (WatchlistItemUpdate, "max_price"),
 ]
@@ -94,6 +97,49 @@ def test_parameters_accept_absent_runs_sentinel():
 def test_parameters_reject_invalid(bad):
     with pytest.raises(ValidationError):
         SavedSearchParameters(**bad)
+
+
+# ---------- creation narrows text; stored reads stay permissive ----------
+
+ROCKET = "\U0001F680"  # one code point, two UTF-16 units
+
+
+@pytest.mark.parametrize(
+    "accepted",
+    ["x" * 3, "x" * 100, ROCKET * 3, ROCKET * 100, " " + "x" * 98 + " "],
+    ids=["3-ascii", "100-ascii", "3-astral", "100-astral", "100-with-padding"],
+)
+def test_creation_accepts_text_the_contract_list_accepts(accepted):
+    created = SavedSearchCreate(name="S", search_parameters={"search": accepted})
+    assert created.search_parameters.search == accepted  # verbatim: no server-side trimming
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    ["x" * 2, "x" * 101, ROCKET * 2, ROCKET * 101, " " + "x" * 99 + " "],
+    ids=["2-ascii", "101-ascii", "2-astral", "101-astral", "101-with-padding"],
+)
+def test_creation_rejects_text_the_contract_list_rejects(rejected):
+    """The bounds count code points of the raw value, so padding counts too."""
+    with pytest.raises(ValidationError) as caught:
+        SavedSearchCreate(name="S", search_parameters={"search": rejected})
+    assert [error["loc"] for error in caught.value.errors()] == [("search_parameters", "search")]
+
+
+def test_creation_keeps_absent_text_and_every_other_stored_rule():
+    assert SavedSearchCreate(name="S", search_parameters={}).search_parameters.search is None
+    assert SavedSearchCreate(name="S", search_parameters={"search": None}).search_parameters.search is None
+    with pytest.raises(ValidationError):
+        SavedSearchCreate(name="S", search_parameters={"page": 2})
+    with pytest.raises(ValidationError):
+        SavedSearchCreate(name="S", search_parameters={"max_price": PRICE_BOUNDARY + 1})
+    at_ceiling = SavedSearchCreate(name="S", search_parameters={"max_price": PRICE_BOUNDARY})
+    assert at_ceiling.search_parameters.max_price == PRICE_BOUNDARY
+
+
+def test_stored_parameters_accept_text_longer_than_creation_allows():
+    """Rows saved before the creation bound existed must stay readable."""
+    assert SavedSearchParameters(search="x" * 101).search == "x" * 101
 
 
 def test_create_trims_name_and_rejects_blank():

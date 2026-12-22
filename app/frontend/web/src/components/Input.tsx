@@ -1,4 +1,4 @@
-import type { InputHTMLAttributes } from 'react'
+import type { ComponentPropsWithRef } from 'react'
 
 // Tailwind v4 resolves same-specificity utility clashes by source order in the
 // compiled stylesheet, not by className/DOM order — `.text-sm` is emitted
@@ -9,7 +9,7 @@ import type { InputHTMLAttributes } from 'react'
 // one font-size utility ever lands on the element (§9.6 M1 nit).
 const TEXT_SIZE_CLASS = /(?:^|\s)text-(?:data|xs|sm|base|lg|xl)(?:\s|$)/
 
-export function Input({ className = '', ...props }: InputHTMLAttributes<HTMLInputElement>) {
+export function Input({ className = '', ...props }: ComponentPropsWithRef<'input'>) {
   const size = TEXT_SIZE_CLASS.test(className) ? '' : 'text-sm'
   return (
     <input
