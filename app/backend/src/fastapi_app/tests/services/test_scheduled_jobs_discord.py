@@ -68,6 +68,8 @@ def test_the_job_is_registered_even_while_the_feature_is_off():
 async def test_the_lifespan_schedules_delivery_with_the_pause_the_api_uses(monkeypatch):
     import fastapi_app.main as main
 
+    # An unset ENVIRONMENT means production, where startup refuses an incomplete SSO setup.
+    monkeypatch.setattr(main.settings, "ENVIRONMENT", "test")
     registered = []
     for name in ("init_cache", "close_cache", "close_http_client", "create_db_tables"):
         monkeypatch.setattr(main, name, AsyncMock())
