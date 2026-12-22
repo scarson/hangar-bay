@@ -106,8 +106,8 @@ notes and commit messages.
 
 | Phase | Status | Ship SHA(s) | Notes |
 | --- | --- | --- | --- |
-| 1 — Restore trustworthy fixtures | 🚧 IN PROGRESS | — | O1 |
-| 2 — Keep results attached to their requests | ⬜ NOT STARTED | — | B1, B3 |
+| 1 — Restore trustworthy fixtures | 🚧 IN PROGRESS | `5e5c764` (on branch) | O1 |
+| 2 — Keep results attached to their requests | 🚧 IN PROGRESS | — | B1, B3 |
 | 3 — Validate saved-search boundaries | ⬜ NOT STARTED | — | B2, B6; approved stored-text policy |
 | 4 — Explain saved-row operations and criteria | ⬜ NOT STARTED | — | B4, B5 |
 | 5 — Order displayed headlines | ⬜ NOT STARTED | — | Approved Name-sort semantics |
@@ -148,7 +148,9 @@ The backend fixture in `src/fastapi_app/tests/conftest.py` **drops/recreates all
 
 ## Phase 1 — Restore trustworthy fixtures
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:43Z on `claude/contract-search-remediation`
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:43Z on `claude/contract-search-remediation`. Tasks complete in `5e5c764`; becomes SHIPPED when reachable on `origin/dev`.
+
+**Evidence:** before the change, the two files passed 149 tests with six `Query data cannot be undefined` stderr warnings. After it they pass 149 tests with no stderr. No behavioral assertion changed.
 
 ### Task 1.1 — Give authenticated component tests real response shapes
 
@@ -156,8 +158,8 @@ The backend fixture in `src/fastapi_app/tests/conftest.py` **drops/recreates all
 
 **Modify:** `app/frontend/web/src/features/watchlists/components/WatchButton.test.tsx`, `app/frontend/web/src/features/contracts/components/pages.test.tsx`. **Read:** `src/features/notifications/hooks/useNotifications.ts` (exports `useUnreadCount`), `src/test/http.ts`, and the notification responder in `SavedSearchesPage.test.tsx` (all frontend-relative).
 
-- [ ] Read testing pitfalls §1/§7 and TEST-5/TEST-8. Run `npm.cmd test -- src/features/watchlists/components/WatchButton.test.tsx src/features/contracts/components/pages.test.tsx --reporter=dot`. Reproduce the six `Query data cannot be undefined` warnings before editing.
-- [ ] In the three authenticated watch-button tests and three detail watch-button gate tests, route notification requests before their broad contract response. Use the actual notification envelope. Preserve the endpoint/method assertions and all existing behavioral assertions:
+- [x] Read testing pitfalls §1/§7 and TEST-5/TEST-8. Run `npm.cmd test -- src/features/watchlists/components/WatchButton.test.tsx src/features/contracts/components/pages.test.tsx --reporter=dot`. Reproduce the six `Query data cannot be undefined` warnings before editing.
+- [x] In the three authenticated watch-button tests and three detail watch-button gate tests, route notification requests before their broad contract response. Use the actual notification envelope. Preserve the endpoint/method assertions and all existing behavioral assertions:
 
 ```ts
 if (new URL(url).pathname === '/api/v1/me/notifications/') {
@@ -165,12 +167,12 @@ if (new URL(url).pathname === '/api/v1/me/notifications/') {
 }
 ```
 
-- [ ] Keep unexpected endpoints visible. Do not install a global console suppression. Do not change production notification logic. Rerun both files. Require no unexpected stderr. Review against testing pitfalls before completion.
-- [ ] Commit: `test(web): preserve watch-button assertions with valid notification fixtures`.
+- [x] Keep unexpected endpoints visible. Do not install a global console suppression. Do not change production notification logic. Rerun both files. Require no unexpected stderr. Review against testing pitfalls before completion.
+- [x] Commit: `test(web): preserve watch-button assertions with valid notification fixtures`.
 
 ## Phase 2 — Keep results attached to their requests
 
-**Execution Status:** ⬜ NOT STARTED
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:22:11Z on `claude/contract-search-remediation`
 
 ### Task 2.1 — Protect page correction and readiness transitions
 
