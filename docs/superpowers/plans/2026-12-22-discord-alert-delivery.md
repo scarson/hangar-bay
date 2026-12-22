@@ -222,7 +222,7 @@ class DiscordDeliveryService:
     async def _record(self, db, claim: Claim, result: SendResult) -> None: ...
 ```
 
-Behaviour is in §7. Check for any pending row first, so an idle tick costs one indexed query and never evaluates the listing watermark. A credential that fails to decrypt is recorded as `undecryptable` without calling the sender. Claim at most 2,000 rows at a time. When `lease_token` no longer matches, `_record` marks rows on success and ignores every other outcome.
+Behaviour is in §7. Check for any pending row first, so an idle tick costs one indexed query and never evaluates the listing watermark. A credential that fails to decrypt is recorded as `undecryptable` without calling the sender. Claim at most 2,000 rows at a time, read one more to learn whether others were left out, and never split a contract. When `lease_token` no longer matches, `_record` marks rows on success and ignores every other outcome.
 
 **Tests first**
 - One case per outcome row: states, `next_attempt_at`, `last_failure`, disabled fields.
@@ -234,6 +234,7 @@ Behaviour is in §7. Check for any pending row first, so an idle tick costs one 
 - Two concurrent claims take different webhooks. Use two real connections, because the savepoint fixture cannot show this.
 - **(M)** Every path that changes several notifications locks them from the lowest id up, and recording a success while the user marks all as read does not deadlock. A deadlock while recording is retried once without another POST.
 - 27 contracts: one POST, 10 embeds, 10 `delivered`, 17 `summarized`, nothing next tick.
+- **(M)** A claim is capped, and a message that leaves alerts out says "2000+", not "2000".
 - Two watched hulls in one contract: one embed naming both, and both rows `delivered`.
 - **(M)** A contract with an item where `is_included` is false is posted with "plus requested items"; one with only included items is not.
 - A contract that is unlisted while pending is not sent. It is sent if it returns, and dropped after 24 hours or at expiry if not. A webhook with only such rows is never claimed.

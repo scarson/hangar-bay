@@ -1,6 +1,7 @@
 # ABOUTME: Tests for the Discord delivery run: outcomes, crash points, races, queue tidying and pausing.
 # ABOUTME: Everything commits for real, because the guarantees are about what survives a commit boundary.
 import asyncio
+import json
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -72,6 +73,51 @@ async def test_twenty_seven_contracts_make_one_message(world):
     assert Counter(await world.states(user)) == {"delivered": 10, "summarized": 17}
     await world.tick()
     assert len(world.posts) == 1
+
+
+async def test_a_claim_is_capped_and_its_message_does_not_claim_to_be_complete(
+    world, monkeypatch
+):
+    assert delivery.MAX_ALERTS_PER_CLAIM == 2000
+    monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 12)
+    user = await world.user()
+    for contract_id in range(1, 15):
+        await world.alert(user, contract_id)
+    await world.tick()
+    content = json.loads(world.posts[-1].content)["content"]
+    assert content.startswith("12+ new watchlist matches\nShowing the 10 newest. All 12+: <")
+    # The two oldest were not in the claim, and are announced next.
+    assert Counter(await world.states(user)) == {
+        "pending": 2, "delivered": 10, "summarized": 2,
+    }
+    assert [n.discord_attempts for n in await world.notifications(user)] == [0] * 2 + [1] * 12
+
+    await world.tick()
+    content = json.loads(world.posts[-1].content)["content"]
+    assert content == "2 new watchlist matches"
+    assert "pending" not in await world.states(user)
+
+
+async def test_exactly_a_full_claim_is_reported_as_complete(world, monkeypatch):
+    monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 12)
+    user = await world.user()
+    for contract_id in range(1, 13):
+        await world.alert(user, contract_id)
+    await world.tick()
+    assert "All 12: <" in json.loads(world.posts[-1].content)["content"]
+
+
+async def test_a_claim_never_splits_the_alerts_of_one_contract(world, monkeypatch):
+    """Half a contract would be announced now, and the same contract again a minute later."""
+    monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 2)
+    user = await world.user()
+    await world.alert(user, 1, type_ids=(621, 587))
+    await world.alert(user, 2)
+    await world.tick()
+    assert json.loads(world.posts[-1].content)["content"] == "1+ new watchlist matches"
+    assert await world.states(user) == ["pending", "pending", "delivered"]
+    await world.tick()
+    assert await world.states(user) == ["delivered"] * 3
 
 
 async def test_two_watched_hulls_in_one_contract_make_one_embed(world):

@@ -67,6 +67,7 @@ class Claim:
     tick_started_at: datetime
     ciphertext: str = field(repr=False)
     rows: Sequence[Row] = field(repr=False)  # one per alert, newest contract first
+    has_more: bool = False  # further alerts were waiting beyond the limit of one claim
 
 
 class DiscordDeliveryService:
@@ -296,6 +297,7 @@ class DiscordDeliveryService:
             webhook.next_attempt_at = tick_started_at + timedelta(seconds=1)
             await db.flush()
             return await self._claim_next(db, tick_started_at)
+        rows, has_more = _limit_to_one_claim(rows)
         webhook.lease_token = uuid.uuid4()
         webhook.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
         await db.flush()
@@ -312,6 +314,7 @@ class DiscordDeliveryService:
             tick_started_at=tick_started_at,
             ciphertext=webhook.credential_ciphertext,
             rows=rows,
+            has_more=has_more,
         )
 
     # ---------- send ----------
@@ -325,7 +328,10 @@ class DiscordDeliveryService:
             return SendResult(SendOutcome.UNDECRYPTABLE)
         alerts = _group_by_contract(claim.rows)
         payload = build_alert_message(
-            alerts[:MAX_EMBEDS], len(alerts), self.settings.FRONTEND_ORIGIN
+            alerts[:MAX_EMBEDS],
+            len(alerts),
+            self.settings.FRONTEND_ORIGIN,
+            has_more=claim.has_more,
         )
         return await sender.send(credential, payload)
 
@@ -462,8 +468,22 @@ def _sendable_alerts(user_id: int):
         .order_by(
             Contract.date_issued.desc(), Contract.contract_id.desc(), Notification.id
         )
-        .limit(MAX_ALERTS_PER_CLAIM)
+        .limit(MAX_ALERTS_PER_CLAIM + 1)  # one extra, to learn whether there are more
     )
+
+
+def _limit_to_one_claim(rows: Sequence[Row]) -> tuple[Sequence[Row], bool]:
+    """At most MAX_ALERTS_PER_CLAIM rows, and whether others were left out.
+
+    A contract is never split: its remaining alerts would announce it a second time.
+    """
+    if len(rows) <= MAX_ALERTS_PER_CLAIM:
+        return rows, False
+    kept = rows[:MAX_ALERTS_PER_CLAIM]
+    first_left_out = rows[MAX_ALERTS_PER_CLAIM].contract_id
+    whole = [row for row in kept if row.contract_id != first_left_out]
+    # Empty only if one contract fills the whole claim; splitting it beats never sending it.
+    return whole or kept, True
 
 
 def _group_by_contract(rows: Sequence[Row]) -> list[ContractAlert]:

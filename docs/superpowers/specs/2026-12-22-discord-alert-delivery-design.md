@@ -25,7 +25,7 @@ Each default is what the plan builds unless you say otherwise, and each can be r
 
 | # | Question | Recommendation and default | Why | To reverse |
 |---|---|---|---|---|
-| 1 | When a character is sold (owner hash changes), does the webhook follow the character? | **No: delete it in the login transaction** | The M2 rule is "Hangar Bay data follows the character". Applied here, the new owner's watchlist alerts would go to the previous owner's channel. This is an exception to an approved rule | Remove one statement from `upsert_user` |
+| 1 | When a character is sold (owner hash changes), does the webhook follow the character? | **No: delete it in the login transaction** | The M2 rule is "Hangar Bay data follows the character". Applied here, the new owner's watchlist alerts would go to the previous owner's channel. This is an exception to an approved rule | Remove one statement from `upsert_user`, and the owner-hash checks (§6) |
 | 2 | Show the contract title in the embed? | **No** | Titles are free text written by strangers; showing them lets anyone put scam text in a corp's channel by listing a cheap hull | Add one sanitised field |
 | 3 | Can a webhook be saved while Discord is down? | **No: saving needs a successful test message** | Every saved webhook is then known to have worked once | Save as unverified on timeout |
 | 4 | How much can one webhook receive? | **One message a minute, showing up to 10 contracts, plus a count of the rest** | One message means one commit, and a burst cannot flood the channel | Raise the per-tick message count |
@@ -215,7 +215,7 @@ Duplicates are the accepted cost: delivery is at-least-once, as the clean-sheet 
 
 ## 8. The message
 
-`content` is what a phone notification shows: `3 new watchlist matches`. When there are more than 10 contracts it adds `Showing the 10 newest. All 27: <{FRONTEND_ORIGIN}/notifications>`; the angle brackets stop Discord unfurling the link.
+`content` is what a phone notification shows: `3 new watchlist matches`. When there are more than 10 contracts it adds `Showing the 10 newest. All 27: <{FRONTEND_ORIGIN}/notifications>`; the angle brackets stop Discord unfurling the link. One claim reads at most 2,000 alerts and never splits a contract. If more were waiting, both numbers get a plus sign (`2000+ new watchlist matches`, `All 2000+:`), and the rest follow in the next message.
 
 **One embed per contract, not per notification.** A contract holding two watched hulls creates two notifications with one URL, and Discord would silently hide the second embed. Newest `date_issued` first, contract id as the tiebreak.
 
