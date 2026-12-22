@@ -78,8 +78,7 @@ class Contract(Base):
     start_location_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     start_location_system_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     # NULL where the destination is a player structure (no tokenless resolution
-    # route) — measured ~5% of Forge couriers. Written by ingestion for the
-    # reward-per-jump follow-on; nothing in F008 reads it.
+    # route) — measured ~5% of Forge couriers. The jump counts below need it.
     end_location_system_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     start_location_region_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     end_location_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # Optional for courier contracts
@@ -95,6 +94,13 @@ class Contract(Base):
     buyout: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     # Courier-only: contracted days to deliver once accepted.
     days_to_complete: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Courier-only: stargate jumps from start to end, by the shortest route and by the
+    # shortest one that never leaves high-sec. Zero is a real distance (both ends in one
+    # system); NULL is not a distance. high_sec_jumps alone is NULL when no all-high-sec
+    # route exists. Both are NULL when the count is unknown: an end never resolved to a
+    # system, no stargates join the two, or there is no solar-system map to count over.
+    shortest_jumps: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    high_sec_jumps: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     # Denormalized data for search performance
     start_location_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
