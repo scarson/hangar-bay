@@ -4,7 +4,7 @@
 # Discord alert delivery: design
 
 **Date:** 2026-12-22
-**Status:** Awaiting Sam's review. Nothing here is implemented.
+**Status:** Awaiting Sam's review. Implementation progress is in the plan's status table.
 **Plan:** [`2026-12-22-discord-alert-delivery.md`](../plans/2026-12-22-discord-alert-delivery.md) (tasks, files, tests, commit names)
 
 **Builds on, and does not restate:**
@@ -69,13 +69,13 @@ The webhook URL is both a **credential** (anyone holding it can post to the chan
 | **Redirect to an internal host** | `follow_redirects=False` set explicitly; any 3xx is a failure |
 | **Tampered database row** | The decrypted value is matched against the same id/token pattern before every send, so another column's ciphertext cannot become a target |
 | **Slow or huge response** | One 5 s deadline around the whole request (httpx's own timeout is per read, so a drip-feed would pass it). The body is never read. Only the status and rate-limit headers are used |
-| **Token in logs** | **Live today:** httpx logs every request URL at INFO, our production level; confirmed locally. Two layers: a filter that drops httpx's Discord lines, and a formatter that redacts `/webhooks/{id}/…` from every rendered line, tracebacks included. It must also wrap uvicorn's own handlers: they bypass the root logger, and our catch-all exception handler logs through them |
+| **Token in logs** | **Live today:** httpx logs every request URL at INFO, our production level; confirmed locally. Two layers: a filter that drops httpx's Discord lines, and a formatter that redacts the token after `/webhooks/{id}/`, and in the bare stored form `{id}/{token}`, from every rendered line, tracebacks included. It must also wrap uvicorn's own handlers: they bypass the root logger, and our catch-all exception handler logs through them |
 | **Token in exceptions** | `HTTPStatusError` puts the URL in its message; `Request` does in its repr. The sender never calls `raise_for_status`, catches everything, and returns an outcome with no exception attached |
-| **Token in API responses** | No response model has the URL. **Also live:** our 422 handler echoes the request body, so a mistyped field name returns the pasted URL; confirmed locally. The webhook routes strip `input` and `ctx` from validation errors |
+| **Token in API responses** | No response model has the URL. **Also live:** our 422 handler echoes the request body, so a mistyped field name returns the pasted URL; confirmed locally. The webhook routes keep only `type`, `loc` and `msg` of each validation error |
 | **Token in the browser** | Input is cleared on success and never prefilled; the URL is not put in a query key, storage or route |
 | **Our contact email reaching Discord** | `ESI_USER_AGENT` contains one and the shared HTTP client sends it. Discord gets its own client and user agent |
 | **Mention, link and markdown injection** | `allowed_mentions: {"parse": []}` on every message, no contract title (Decision 2), and hull and location names are escaped (§8) |
-| **Test endpoint used to check stolen tokens or burn our IP reputation** | 5 test posts per user per 10 minutes and 60 across all users, saves and tests combined, counted before the request. About a dozen accounts could use up the shared allowance; that blocks new saves for a while, never deliveries |
+| **Test endpoint used to check stolen tokens or burn our IP reputation** | 5 test posts per user per 10 minutes and 60 across all users, saves and tests combined, counted before the request. A user over their own limit does not use up the shared one. About a dozen accounts could use up the shared allowance; that blocks new saves for a while, never deliveries |
 | **Relaying to a leaked webhook** | The holder can already post there directly. We add at most one fixed-format message a minute, and its footer says how to stop it |
 | **Reading someone else's webhook** | Every query is scoped to the session's user; no route takes a webhook id |
 | **CSRF** | Session cookie is `SameSite=Lax`; all mutations are PUT, POST or DELETE |
@@ -108,7 +108,7 @@ One Alembic migration, off the single current head (`a7c44d19e582` today; rechec
 | `id_hint` varchar(4) | Last four digits of the webhook id, which is not secret, so a user can tell webhooks apart |
 | `status` varchar(16) | `active` or `disabled` (CHECK) |
 | `disabled_reason`, `disabled_at` | `gone`, `unauthorized` or `rejected`; null while active |
-| `consecutive_failures` int | drives backoff |
+| `consecutive_failures` int | drives backoff, and counts refusals in a row: it restarts at 1 when failures change between `rejected` and any other kind |
 | `last_failure` varchar(16) | outcome name from §7; null after a success |
 | `next_attempt_at` | the per-webhook limiter; in Postgres because Valkey may evict it (DEPLOY-3) |
 | `lease_token` uuid, `lease_expires_at` | claim held during a send |
@@ -144,20 +144,22 @@ All routes are under `/me/discord-webhook`, need a session, and return the same 
 | `POST /test` | Send a test message to the saved webhook. Success also re-enables a disabled one. 404 if none is saved |
 | `DELETE` | Remove the row and drop its pending alerts. 204, and idempotent |
 
-Failures leave the saved webhook unchanged, with one exception: a 401 or 404 on `/test` disables it, as it would during delivery.
+Failures leave the saved webhook unchanged, with one exception: a 401 or 404 on `/test` disables it, as it would during delivery. `/test` applies its result only if the stored ciphertext is still the one it tested, so a late reply about a replaced webhook changes nothing.
+
+`PUT` encrypts before it sends, so a broken key fails the request without posting a message that says "connected". When saving, it locks the user row and checks that the owner hash is still the one it started with. Login locks the same row before deleting the webhook (Decision 1). Without both locks, a save by the previous owner that overlaps the new owner's login could be written after the deletion and survive it.
 
 | Status | When |
 |---|---|
 | 400 | URL refused; Discord does not recognise the webhook (404, 401); Discord refused the message (other 4xx) |
 | 429 | Our own test-message limit |
 | 502 | Discord timed out, errored, blocked or rate limited us. "Nothing was saved." |
-| 503 | `PUT` and `/test` only: feature off, cipher not configured, or delivery currently paused (§7). `GET` and `DELETE` always work |
+| 503 | `PUT` and `/test` only: feature off, cipher not configured, delivery currently paused (§7), or (`/test`) the stored value cannot be decrypted. `GET` and `DELETE` always work |
 
 The handler commits before calling Discord, so a slow reply does not hold one of the ten database connections.
 
 ## 7. Delivery
 
-A scheduled job runs every 60 s (`DISCORD_DELIVERY_INTERVAL_SECONDS`, `max_instances=1`). It is separate from the matcher and ingestion, so a Discord outage cannot delay either. Each tick has a 45 s budget and handles webhooks one at a time, longest-waiting first.
+A scheduled job runs every 60 s (`DISCORD_DELIVERY_INTERVAL_SECONDS`, `max_instances=1`). It is separate from the matcher and ingestion, so a Discord outage cannot delay either. Each tick has a 45 s budget and handles webhooks one at a time, longest-waiting first. A webhook is due when its `next_attempt_at` is no later than the start of the tick, so no webhook is claimed twice in one tick.
 
 **Tidy up.** Mark `pending` rows `dropped` if the webhook is missing or disabled, the user turned alerts off, attempts have reached 12, the row is over 24 hours old, or the contract has expired.
 
@@ -191,17 +193,18 @@ Duplicates are the accepted cost: delivery is at-least-once, as the clean-sheet 
 
 | Outcome | Trigger | Alerts | Webhook |
 |---|---|---|---|
-| `delivered` | 2xx | `delivered` or `summarized` | Failures reset; next send in 60 s, or later if the headers ask |
-| `rate_limited` | 429 | stay pending | Wait `Retry-After`. If the limit is global, or the reply has no `X-RateLimit-Scope`, pause **all** delivery for that long |
+| `delivered` | 2xx | `delivered` or `summarized` | Failures reset; next send at the next tick, or later if the headers ask |
+| `rate_limited` | 429 | stay pending | Wait for `Retry-After` or the backoff, whichever is longer; never disabled. If the limit is global, or the reply has no `X-RateLimit-Scope`, pause **all** delivery for that long |
 | `gone`, `unauthorized` | 404, 401 | dropped | Disabled at once |
 | `rejected` | 3xx, any other 4xx | this batch dropped | Backoff; disabled after three in a row |
 | `blocked` | 403 | stay pending | Backoff; never disabled |
 | `unavailable` | 5xx, timeout, connection or TLS error | stay pending | Backoff; never disabled |
 | `undecryptable` | stored value fails to decrypt or match | stay pending | Backoff; never disabled, because the usual cause is a missing key on our side. Logged as an error |
 
-- **Backoff** is 1, 2, 4, 8, 16, then 30 minutes.
+- **Backoff** is 1, 2, 4, 8, 16, then 30 minutes. It applies to every failure, 429 included: with `Retry-After` alone, a run of one-second waits would use up the 12 attempts in minutes instead of 3.5 hours.
+- **Our own waits are measured from the start of the tick, less 5 s.** Measured from the end of the send, a 60 s wait always ends just after the next tick, so every webhook would be served every second tick. `Retry-After` is measured from the reply and never shortened.
 - **Retry-After** must be a finite number and is clamped to between 1 s and 24 h; anything else counts as 60 s.
-- **Pausing.** If three *different* webhooks in a row end in `blocked` or `unavailable`, all delivery pauses for 5 minutes. Requiring three different ones stops one broken webhook from pausing everyone. The pause is held in memory, so a restart clears it.
+- **Pausing.** If three *different* webhooks in a row end in `blocked` or `unavailable`, all delivery pauses for 5 minutes. Requiring three different ones stops one broken webhook from pausing everyone. The pause is held in memory, so a restart clears it. Saves and tests respect the pause and can start one through a global 429, but their other failures do not count towards the three: users must not be able to pause everyone's delivery.
 - **Disabling keeps the ciphertext**, so "Re-enable" needs no new paste.
 
 ## 8. The message
@@ -321,6 +324,17 @@ No test contacts Discord. Before turning the flag on, Sam or an agent does one m
 - The failing message blamed Discord even when our own key was missing.
 
 **Final reread.** Changed: a late 404 for a replaced URL would have dropped alerts the new webhook should get; removing a webhook was refused while the flag was off; and the flag was a literal in `render.yaml`, so a blueprint sync could have undone an emergency switch-off.
+
+**Reread against the code, before implementation.** Changed:
+
+- Waits were measured from the end of a send, which halved the delivery rate.
+- A short `Retry-After` allowed one webhook to be claimed repeatedly in a tick, so its alerts could be dropped at 12 attempts within seconds.
+- `consecutive_failures` alone could not tell "three refusals in a row" from two timeouts and one refusal.
+- A save overlapping the new owner's login could outlive the deletion that login performs.
+- `/test` had no guard against replacement while its request was in progress; delivery had one.
+- `PUT` encrypted after sending, so a bad key would have announced a connection that was never saved.
+- `/test` had no defined answer for a stored value that cannot be decrypted.
+- Failures of user-triggered tests could have counted towards the global pause.
 
 ### Still uncertain
 

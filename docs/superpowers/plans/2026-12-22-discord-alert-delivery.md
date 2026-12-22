@@ -7,7 +7,20 @@
 
 **Spec:** [`2026-12-22-discord-alert-delivery-design.md`](../specs/2026-12-22-discord-alert-delivery-design.md). It is authoritative for behaviour; section numbers below (§) refer to it. This plan covers files, interfaces, tests and order only.
 
-**Status:** Not started. Blocked on Sam's review of the spec, including its decision table (§2).
+**Status:** Tasks 1–9 (backend) are being built on the defaults in the spec's decision table (§2). Sam has not reviewed the spec yet, so merging still waits for that review.
+
+| Task | Status |
+|---|---|
+| 1. Parse webhook URLs | Not started |
+| 2. Keep webhook tokens out of logs | Not started |
+| 3. Schema | Not started |
+| 4. Send safely | Not started |
+| 5. Build the message | Not started |
+| 6. Webhook API | Not started |
+| 7. Queue new matches, drop webhooks on transfer | Not started |
+| 8. Delivery run | Not started |
+| 9. Schedule and measure | Not started |
+| 10–13. UI, end-to-end specs, documentation, rollout | Not started; separate branch |
 
 ## Ground rules
 
@@ -61,7 +74,7 @@ def parse_stored_credential(raw: str) -> WebhookCredential: ...    # same id and
 
 **Files:** modify `core/logging.py`, `tests/core/test_logging.py`
 
-- `RedactingFormatter(logging.Formatter)`: wraps another formatter and runs on its **final rendered string**, so tracebacks are covered; replaces the token after `/webhooks/{digits}/` with `[redacted]`. `setup_logging` applies it to its own handlers **and to the existing handlers on `uvicorn` and `uvicorn.access`**, which never reach the root logger.
+- `RedactingFormatter(logging.Formatter)`: wraps another formatter and runs on its **final rendered string**, so tracebacks are covered; replaces the token after `/webhooks/{digits}/`, and in a bare `{id}/{token}`, with `[redacted]`. `setup_logging` applies it to its own handlers **and to the existing handlers on `uvicorn` and `uvicorn.access`**, which never reach the root logger.
 - `DiscordRequestFilter(logging.Filter)`: drops records from the `httpx` logger whose URL host is Discord's. `install_discord_request_filter()` is idempotent; Task 4's sender module calls it at import, so it does not depend on `setup_logging` having run.
 
 **Tests first**
@@ -84,6 +97,7 @@ Columns, checks and the partial index are in §6. This is the feature's **only**
 - Upgrade leaves existing notifications with `discord_state` null and `discord_attempts` 0.
 - Deleting a user deletes the webhook; a second webhook for one user fails; unknown states fail their CHECK.
 - Upgrade, downgrade, upgrade succeeds. Restore the shared fixture afterwards (TEST-23).
+- The CHECK tests also run against the **migrated** database: Alembic's metadata comparison ignores CHECK constraints, so the equivalence test cannot see a missing one.
 
 **Commit:** `feat(api): add discord webhook storage and delivery state`
 
@@ -156,8 +170,8 @@ Pure functions, no I/O. Content rules are in §8.
 - Settings: `DISCORD_DELIVERY_ENABLED: bool = False`, `DISCORD_DELIVERY_INTERVAL_SECONDS: int = 60`.
 - `DiscordPause` in `services/discord_pause.py`: in-memory pause state, one instance on `app.state`, shared with Task 8.
 - The request model is `url: SecretStr`, so its repr hides the value.
-- `SecretBodyRoute(APIRoute)`: re-raises `RequestValidationError` with `input` and `ctx` removed from each error. Used as `route_class` on this router only.
-- Order inside `PUT`: flag, cipher, URL, pause, rate limit, commit, send, upsert. Upsert on `user_id`, clearing the lease, failures and disabled fields.
+- `SecretBodyRoute(APIRoute)`: re-raises `RequestValidationError` with only `type`, `loc` and `msg` kept from each error. Used as `route_class` on this router only.
+- Order inside `PUT`: flag, cipher, URL, encrypt, pause, rate limit, commit, send, lock the user row and recheck its owner hash, upsert, commit. Upsert on `user_id`, clearing the lease, failures and disabled fields.
 
 **Tests first** (through the HTTP client, per TEST-1)
 - Each route returns 401 without a session. One user's calls never affect another's webhook.
@@ -165,7 +179,8 @@ Pure functions, no I/O. Content rules are in §8.
 - The stored column does not contain the token, and decrypts to it.
 - Each status in §6's table; after a failed `PUT`, the previous webhook still works.
 - The sixth test post in ten minutes is refused without contacting Discord, and deleting the webhook does not reset the count.
-- `POST /test` on a disabled webhook re-enables it; a 404 on `/test` disables an active one.
+- `POST /test` on a disabled webhook re-enables it; a 404 on `/test` disables an active one, unless the webhook was replaced while the test was in progress.
+- A character transfer that commits while a `PUT` is sending leaves no webhook behind.
 - **(M)** No database connection is checked out while the send is in progress.
 - `DELETE` twice returns 204 both times and drops pending rows. `GET` and `DELETE` work with the flag off; `PUT` and `/test` return 503.
 
@@ -177,7 +192,7 @@ Pure functions, no I/O. Content rules are in §8.
 
 - `_match_and_notify`: left-join the user's active webhook and set `discord_state` to `pending` or null in the insert payload. The `ON CONFLICT DO NOTHING` clause stays as it is.
 - Extract the "outstanding contract" conditions, currently written out in both `_match_and_notify` and `_prune`, into one function. Task 8 uses it to choose which rows can be sent.
-- `upsert_user`: before the upsert and in the same transaction, delete the webhook and drop pending rows if the stored `owner_hash` differs (Decision 1).
+- `upsert_user`: before the upsert and in the same transaction, lock the user row (`FOR NO KEY UPDATE`, so the matcher's foreign-key checks do not wait), then delete the webhook and drop pending rows if the stored `owner_hash` differs (Decision 1).
 
 **Tests first**
 - An active webhook gives `pending`; none, or a disabled one, gives null.
@@ -206,6 +221,8 @@ Behaviour is in §7. Check for any pending row first, so an idle tick costs one 
 
 **Tests first**
 - One case per outcome row: states, `next_attempt_at`, `last_failure`, disabled fields.
+- A webhook served in one tick is due again in the next one 60 s later, and a one-second `Retry-After` does not get it claimed twice in one tick.
+- Two timeouts and then one refusal do not disable a webhook; three refusals do.
 - **(M)** Each crash point in §7, by raising at that point and running a second tick. Exactly the two marked cases send twice, and none loses an alert.
 - **(M)** The webhook is replaced while a send is in progress and the old URL returns 404: the new webhook stays active and the rows stay pending. If the old URL succeeds instead, the rows are `delivered`.
 - Two concurrent claims take different webhooks. Use two real connections, because the savepoint fixture cannot show this.
