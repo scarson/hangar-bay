@@ -43,7 +43,7 @@ from fastapi_app.core.esi_client_class import (
     esi_outcome_label,
     esi_route_label,
 )
-from fastapi_app.core.esi_governor import EsiGovernor
+from fastapi_app.core.esi_governor import EsiGovernor, Lane
 from fastapi_app.core.exceptions import (
     ESIBudgetExhaustedError,
     ESIDeadlineExceededError,
@@ -2135,7 +2135,7 @@ async def test_a_client_waits_for_the_window_to_end_before_its_next_request(gove
 
     def respond(request: httpx.Request) -> httpx.Response:
         sent_at.append(governed.clock.now)
-        return _one_item_page(**_limit_headers(50, 20))
+        return _one_item_page(**_limit_headers(20, 20))
 
     waited = _governor_waited()
     async with _client_over(respond, governor=governed.governor) as client:
@@ -2152,8 +2152,48 @@ async def test_a_client_waits_for_the_window_to_end_before_its_next_request(gove
     ]
 
 
+async def test_our_own_errors_stop_enrichment_even_when_esi_reports_nothing(governed):
+    """The fifty-first request waits until a minute has passed since the first error."""
+    sent_at = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_at.append(governed.clock.now)
+        governed.clock.advance(1)
+        return httpx.Response(404)
+
+    async with _client_over(respond, governor=governed.governor) as client:
+        for _ in range(51):
+            with pytest.raises(ESIRequestFailedError):
+                await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    # The first response arrived one second after its request was sent.
+    assert sent_at == [*range(1000, 1050), 1061]
+    assert governed.slept == [11]
+
+
+async def test_errors_of_user_requests_do_not_stop_enrichment(governed):
+    async with _client_over(
+        lambda request: httpx.Response(404), governor=governed.governor, caller="request"
+    ) as client:
+        for _ in range(60):
+            with pytest.raises(httpx.HTTPStatusError):
+                await client.get_universe_type(587)
+
+    assert governed.governor.wait_needed(Lane.ENRICHMENT, "universe_static") == 0
+
+
+async def test_requests_that_get_no_response_cost_no_budget(governed):
+    """ESI cannot have counted what it never answered."""
+    async with _client_over(_refuse_connection, governor=governed.governor) as client:
+        for _ in range(20):
+            with pytest.raises(ESIRequestFailedError):
+                await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    assert governed.slept == [0.5, 1.0] * 20
+
+
 async def test_discovery_goes_on_while_enrichment_is_held(governed):
-    governed.governor.observe("contract_items", 404, _limit_headers(50, 20))
+    governed.governor.observe(Lane.ENRICHMENT, "contract_items", 404, _limit_headers(20, 20))
 
     async with _client_over(
         lambda request: _contract_page([1], 1), governor=governed.governor
@@ -2173,7 +2213,7 @@ async def test_discovery_goes_on_while_enrichment_is_held(governed):
 )
 async def test_a_request_client_fails_fast_when_the_budget_is_spent(governed, call):
     """A user is told at once, instead of waiting out ingestion's errors."""
-    governed.governor.observe("contract_items", 404, _limit_headers(5, 20))
+    governed.governor.observe(Lane.ENRICHMENT, "contract_items", 404, _limit_headers(5, 20))
     requests = []
 
     async with _client_over(
@@ -2187,7 +2227,7 @@ async def test_a_request_client_fails_fast_when_the_budget_is_spent(governed, ca
 
 
 async def test_a_user_is_served_from_the_budget_ingestion_may_not_touch(governed):
-    governed.governor.observe("contract_items", 404, _limit_headers(6, 20))
+    governed.governor.observe(Lane.ENRICHMENT, "contract_items", 404, _limit_headers(6, 20))
 
     async with _client_over(
         lambda request: httpx.Response(200, json=TYPE_PAYLOAD),
@@ -2246,7 +2286,7 @@ async def test_waits_are_bounded_when_the_budget_never_recovers(governed, monkey
         slept.append(seconds)
 
     monkeypatch.setattr(ESI_SLEEP, sleep_through_a_clock_that_stands_still)
-    governed.governor.observe("contract_items", 404, _limit_headers(0, 20))
+    governed.governor.observe(Lane.ENRICHMENT, "contract_items", 404, _limit_headers(0, 20))
     requests = []
 
     async with _client_over(requests.append, governor=governed.governor) as client:
@@ -2265,7 +2305,7 @@ async def test_the_third_wait_may_be_the_one_that_helps(governed, monkeypatch):
             governed.clock.advance(seconds)
 
     monkeypatch.setattr(ESI_SLEEP, sleep)
-    governed.governor.observe("contract_items", 404, _limit_headers(0, 20))
+    governed.governor.observe(Lane.ENRICHMENT, "contract_items", 404, _limit_headers(0, 20))
 
     async with _client_over(
         lambda request: _one_item_page(), governor=governed.governor
@@ -2277,7 +2317,7 @@ async def test_the_third_wait_may_be_the_one_that_helps(governed, monkeypatch):
 
 @pytest.mark.parametrize("seconds_left", [20, 5])
 async def test_a_governor_wait_is_clipped_by_the_run_deadline(governed, seconds_left):
-    governed.governor.observe("contract_items", 404, _limit_headers(0, 20))
+    governed.governor.observe(Lane.ENRICHMENT, "contract_items", 404, _limit_headers(0, 20))
     waited = _governor_waited()
     requests = []
 
@@ -2298,7 +2338,7 @@ async def test_a_deadline_passed_while_waiting_stops_the_request(governed, monke
         governed.clock.advance(seconds + 5)
 
     monkeypatch.setattr(ESI_SLEEP, oversleep)
-    governed.governor.observe("contract_items", 404, _limit_headers(0, 20))
+    governed.governor.observe(Lane.ENRICHMENT, "contract_items", 404, _limit_headers(0, 20))
     requests = []
 
     async with _client_over(
@@ -2311,7 +2351,7 @@ async def test_a_deadline_passed_while_waiting_stops_the_request(governed, monke
 
 
 async def test_a_cached_object_needs_no_budget(governed):
-    governed.governor.observe("contract_items", 420, {})
+    governed.governor.observe(Lane.ENRICHMENT, "contract_items", 420, {})
     async with _client_over(
         lambda request: httpx.Response(500), governor=governed.governor
     ) as client:

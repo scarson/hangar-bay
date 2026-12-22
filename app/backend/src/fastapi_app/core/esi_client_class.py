@@ -679,7 +679,9 @@ class ESIClient:
             route, self.caller, esi_outcome_label(response.status_code)
         ).inc()
         if self.governor is not None:
-            self.governor.observe(route, response.status_code, response.headers)
+            self.governor.observe(
+                lane_for(route, self.caller), route, response.status_code, response.headers
+            )
         return response
 
     async def _get_with_transient_retry(

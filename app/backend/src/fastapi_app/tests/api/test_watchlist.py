@@ -11,7 +11,7 @@ from sqlalchemy import select
 from fastapi_app.main import app as real_app
 from fastapi_app.models import WatchlistItem
 from fastapi_app.core.config import settings
-from fastapi_app.core.esi_governor import EsiGovernor
+from fastapi_app.core.esi_governor import EsiGovernor, Lane
 from fastapi_app.tests.clock_double import Clock
 
 
@@ -204,7 +204,7 @@ async def test_add_while_the_error_budget_is_spent_is_502_without_asking_esi(
     """One more request would only be refused, and count against everyone's budget."""
     user, client = authed_user
     governor = EsiGovernor()
-    governor.observe("contract_items", 420, {})
+    governor.observe(Lane.ENRICHMENT, "contract_items", 420, {})
     monkeypatch.setattr(real_app.state, "esi_governor", governor, raising=False)
 
     resp = await client.post("/me/watchlist-items/", json=identifier)

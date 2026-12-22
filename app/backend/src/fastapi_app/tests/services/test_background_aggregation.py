@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import fastapi_app.services.background_aggregation as bg_agg
 from fastapi_app.core.esi_client_class import ESIClient, esi_route_label
-from fastapi_app.core.esi_governor import EsiGovernor
+from fastapi_app.core.esi_governor import ERROR_BUDGET_FLOOR, EsiGovernor, Lane
 from fastapi_app.core.exceptions import ESIRequestFailedError
 from fastapi_app.models.contracts import Contract, ContractItem, EsiTaxonomyCache
 from fastapi_app.schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
@@ -5280,14 +5280,15 @@ async def test_a_half_looked_up_contract_is_not_flagged_from_the_half_that_resol
 
 
 class _BudgetRunsLow(_EsiServer):
-    """ESI whose responses to `low_on` leave enrichment no budget for the next 60 s."""
+    """ESI whose responses to `low_on` report `remain` errors left for the next 60 s."""
 
     low_on: str | None = None
+    remain = 20
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         response = super().__call__(request)
         if self.low_on and self.low_on in request.url.path:
-            response.headers["X-Esi-Error-Limit-Remain"] = "50"
+            response.headers["X-Esi-Error-Limit-Remain"] = str(self.remain)
             response.headers["X-Esi-Error-Limit-Reset"] = "60"
         return response
 
@@ -5334,6 +5335,62 @@ async def test_item_loop_stops_when_the_enrichment_budget_is_spent(
     ]
     assert _increases(before, _item_fetches_counted()) == {"complete": 1}
     assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+
+async def test_errors_of_others_do_not_slow_a_healthy_run(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Our outbound address is shared, so others can hold the figure at 40 all hour."""
+    listed = list(range(960001, 960061))
+    server = _BudgetRunsLow(
+        item_pages={cid: [[_item_row(cid, 587)]] for cid in listed},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    server.low_on, server.remain = "/", 40
+    clock = Clock(monkeypatch)
+    sleep = AsyncMock()
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        _govern(service, clock)
+        await service.run_aggregation()
+
+    sleep.assert_not_awaited()
+    states = [(await _enrichment_state(db_session, cid))[1] for cid in listed]
+    assert states == ["COMPLETED"] * 60
+
+
+async def test_lookups_in_flight_cannot_take_what_discovery_needs():
+    """The worst case: every lookup that may run at once is sent on the last figure that
+    allows it, and all of them fail. Discovery must still be allowed to send afterwards."""
+    governor = EsiGovernor(lambda: 1000.0)
+    remaining = ERROR_BUDGET_FLOOR[Lane.ENRICHMENT] + 1
+    in_flight = 0
+    all_in_flight = asyncio.Event()
+
+    def headers() -> dict[str, str]:
+        return {"X-Esi-Error-Limit-Remain": str(remaining), "X-Esi-Error-Limit-Reset": "60"}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal remaining, in_flight
+        in_flight += 1
+        if in_flight == bg_agg.ENRICHMENT_CONCURRENCY:
+            all_in_flight.set()
+        await all_in_flight.wait()
+        remaining -= 1
+        return httpx.Response(404, headers=headers())
+
+    governor.observe(Lane.DISCOVERY, "region_contracts", 200, headers())
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net", transport=httpx.MockTransport(respond)
+    ) as http_client:
+        client = ESIClient(MagicMock(), http_client, _EsiCache(), governor=governor)
+        async with asyncio.timeout(5):
+            await bg_agg._resolve_esi_objects(
+                client.get_universe_type, range(bg_agg.ENRICHMENT_CONCURRENCY), "Type"
+            )
+
+    assert governor.wait_needed(Lane.ENRICHMENT, "universe_static") == 60
+    assert governor.wait_needed(Lane.DISCOVERY, "region_contracts") == 0
 
 
 async def test_a_type_lookup_the_budget_does_not_allow_leaves_the_contract_as_it_was(

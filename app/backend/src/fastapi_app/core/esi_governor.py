@@ -25,7 +25,16 @@ for _lane in Lane:
 
 
 # A lane stops sending once ESI reports this many errors or fewer left in the window.
-ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 50}
+# Enrichment's floor covers its lookups in flight, at most 8 (ENRICHMENT_CONCURRENCY). The
+# last of them may be sent with 21 left. If all 8 then fail, 21 - 8 = 13 remain, and
+# discovery needs more than 10. A floor of 18 would do; 2 are spare for user requests that
+# fail meanwhile.
+ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20}
+
+# Enrichment also stops once its own requests have caused this many errors in a window.
+# Those of others are left to the floor: our outbound address is shared, and a request
+# that succeeds costs no budget, so holding healthy ones back would protect nothing.
+ENRICHMENT_ERROR_ALLOWANCE = 50
 
 # ESI counts errors per minute, so no block it reports can last longer.
 ERROR_WINDOW_SECONDS = 60.0
@@ -58,9 +67,9 @@ class EsiGovernor:
     It never sleeps and never raises. A client asks wait_needed before each request,
     waits as it sees fit, and passes every response to observe.
 
-    ESI allows 100 errors a minute and then refuses every route with 420. The figure it
-    reports is used rather than a count of our own errors, because other clients may share
-    our outbound address. Without usable headers nothing is held back.
+    ESI allows 100 errors a minute and then refuses every route with 420. How many are left
+    is taken from its headers, because other clients share our outbound address. Without
+    usable headers only a 420 and enrichment's count of its own errors hold anything back.
 
     The state lives in this process, which is correct only while one worker and one
     instance run (pitfall DEPLOY-2). A second process would need it in Valkey.
@@ -70,6 +79,8 @@ class EsiGovernor:
         self._clock = clock
         self._remaining = 0
         self._window_ends = clock()
+        self._enrichment_errors = 0
+        self._enrichment_window_ends = clock()
         self._all_blocked_until = clock()
         self._route_blocked_until: dict[str, float] = {}
         self._token_bucket_routes: set[str] = set()
@@ -79,9 +90,16 @@ class EsiGovernor:
         blocks = [self._all_blocked_until, self._route_blocked_until.get(route, 0.0)]
         if self._remaining <= ERROR_BUDGET_FLOOR[lane]:
             blocks.append(self._window_ends)
+        if (
+            lane is Lane.ENRICHMENT
+            and self._enrichment_errors >= ENRICHMENT_ERROR_ALLOWANCE
+        ):
+            blocks.append(self._enrichment_window_ends)
         return max(0.0, max(blocks) - self._clock())
 
-    def observe(self, route: str, status: int, headers: Mapping[str, str]) -> None:
+    def observe(
+        self, lane: Lane, route: str, status: int, headers: Mapping[str, str]
+    ) -> None:
         """Take in what a response says about ESI's limits."""
         now = self._clock()
         remaining = _whole_number(headers.get("X-Esi-Error-Limit-Remain"))
@@ -91,6 +109,12 @@ class EsiGovernor:
         )
         if remaining is not None and reset is not None:
             self._note_error_budget(remaining, now + until_reset)
+        # ESI counts every response that is neither 2xx nor 3xx.
+        if lane is Lane.ENRICHMENT and status not in range(200, 400):
+            if now >= self._enrichment_window_ends:
+                self._enrichment_errors = 0
+                self._enrichment_window_ends = now + until_reset
+            self._enrichment_errors += 1
         if status == 420:
             self._all_blocked_until = now + until_reset
         if status == 429:
