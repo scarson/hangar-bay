@@ -12,3 +12,20 @@ class Clock:
 
     def advance(self, seconds: float) -> None:
         self.now += seconds
+
+
+class StandingStill:
+    """An asyncio.sleep that returns at once and moves no clock, so its caller must wait again.
+
+    It fails after `limit` sleeps. Code that waits without limit would otherwise never return
+    to the event loop, where a timeout could end it.
+    """
+
+    def __init__(self, limit: int = 10):
+        self.limit = limit
+        self.slept: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        if len(self.slept) > self.limit:
+            raise AssertionError(f"still waiting after {self.limit} sleeps")

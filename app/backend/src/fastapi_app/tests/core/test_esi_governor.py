@@ -3,6 +3,7 @@
 import logging
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -48,6 +49,18 @@ def _waits(governor: EsiGovernor, route: str = "contract_items") -> dict[str, fl
 NO_WAITS = {"interactive": 0.0, "discovery": 0.0, "enrichment": 0.0}
 
 
+def _fail(
+    governor: EsiGovernor,
+    times: int,
+    headers: dict,
+    status: int = 404,
+    lanes: Iterable[Lane] = (Lane.ENRICHMENT,),
+) -> None:
+    for lane in lanes:
+        for _ in range(times):
+            governor.observe(lane, "contract_items", status, headers)
+
+
 @pytest.mark.parametrize(
     "route, caller, lane",
     [
@@ -90,8 +103,8 @@ def test_absent_headers_never_block(governor: EsiGovernor):
 )
 def test_non_string_and_garbage_headers_are_ignored(governor: EsiGovernor, unusable):
     """A mock converts to the integer 1, which would read as a nearly spent budget."""
-    governor.observe(Lane.ENRICHMENT, "contract_items", 200, _budget(unusable, "30"))
-    governor.observe(Lane.ENRICHMENT, "contract_items", 200, _budget("0", unusable))
+    governor.observe(Lane.ENRICHMENT, "contract_items", 404, _budget(unusable, "30"))
+    governor.observe(Lane.ENRICHMENT, "contract_items", 404, _budget("0", unusable))
     governor.observe(Lane.ENRICHMENT, "contract_items", 429, {"Retry-After": unusable})
     assert _waits(governor) == NO_WAITS
 
@@ -115,22 +128,36 @@ def test_a_mock_response_never_blocks(governor: EsiGovernor):
     ],
 )
 def test_enrichment_yields_before_discovery(governor: EsiGovernor, remain, held):
-    """Each lane stops at its own floor, so what is left goes to the lanes that matter more."""
-    governor.observe(Lane.ENRICHMENT, "contract_items", 404, _budget(str(remain), "30"))
+    """Of lanes that all have errors, each stops at its own floor, so what is left goes to
+    the ones that matter more."""
+    _fail(governor, 1, _budget(str(remain), "30"), lanes=Lane)
     assert _waits(governor) == NO_WAITS | dict.fromkeys(held, 30.0)
     assert _waits(governor, "region_contracts") == _waits(governor)
 
 
-def _fail(governor: EsiGovernor, times: int, headers: dict, status: int = 404) -> None:
-    for _ in range(times):
-        governor.observe(Lane.ENRICHMENT, "contract_items", status, headers)
-
-
-def test_errors_of_others_leave_healthy_enrichment_alone(governor: EsiGovernor):
+@pytest.mark.parametrize("remain", ["40", "0"])
+def test_errors_of_others_leave_healthy_lanes_alone(governor: EsiGovernor, remain):
     """A request that succeeds costs no budget, so holding it back would protect nothing."""
-    for _ in range(200):
-        governor.observe(Lane.ENRICHMENT, "contract_items", 200, _budget("40", "30"))
-        assert _waits(governor) == NO_WAITS
+    for lane in Lane:
+        for _ in range(200):
+            governor.observe(lane, "contract_items", 200, _budget(remain, "30"))
+            assert _waits(governor) == NO_WAITS
+
+
+@pytest.mark.parametrize("lane", list(Lane))
+def test_one_error_puts_only_its_own_lane_under_the_floor(governor: EsiGovernor, lane):
+    governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("5", "30"))
+    _fail(governor, 1, {}, lanes=[lane])
+    assert _waits(governor) == NO_WAITS | {lane.value: 30.0}
+
+
+def test_an_error_of_an_earlier_window_does_not_put_its_lane_under_the_floor(
+    governor: EsiGovernor, clock: _Seconds
+):
+    _fail(governor, 1, _budget("50", "30"), lanes=Lane)
+    clock.now += 30
+    governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("0", "60"))
+    assert _waits(governor) == NO_WAITS
 
 
 @pytest.mark.parametrize(
@@ -141,14 +168,14 @@ def test_errors_of_others_leave_healthy_enrichment_alone(governor: EsiGovernor):
         ({"X-Esi-Error-Limit-Reset": "soon"}, {}, 60),
     ],
 )
-def test_enrichment_stops_after_fifty_errors_of_its_own(
+def test_enrichment_stops_after_twenty_errors_of_its_own(
     governor: EsiGovernor, clock: _Seconds, first, later, seconds
 ):
     """Counted here, so it holds whether or not ESI reports a figure, and until the window
     ends: the reported one, or else a minute from the first error."""
     _fail(governor, 1, first)
     clock.now += 10
-    _fail(governor, 48, later)
+    _fail(governor, 18, later)
     assert _waits(governor) == NO_WAITS
     _fail(governor, 1, later)
     held = {"enrichment": float(seconds - 10)}
@@ -159,10 +186,10 @@ def test_enrichment_stops_after_fifty_errors_of_its_own(
 def test_the_count_of_our_own_errors_starts_again_with_the_window(
     governor: EsiGovernor, clock: _Seconds
 ):
-    _fail(governor, 50, {})
+    _fail(governor, 20, {})
     clock.now += 60
     assert _waits(governor) == NO_WAITS
-    _fail(governor, 49, {})
+    _fail(governor, 19, {})
     assert _waits(governor) == NO_WAITS
     _fail(governor, 1, {})
     assert _waits(governor) == NO_WAITS | {"enrichment": 60.0}
@@ -185,7 +212,7 @@ def test_the_count_of_our_own_errors_starts_again_with_the_window(
 )
 def test_an_error_is_whatever_esi_counts_as_one(governor: EsiGovernor, status, counts):
     """CCP's rule is any response that is neither 2xx nor 3xx."""
-    _fail(governor, 50, {}, status)
+    _fail(governor, 20, {}, status)
     assert (_waits(governor)["enrichment"] > 0) is counts
 
 
@@ -199,7 +226,7 @@ def test_errors_of_other_lanes_are_not_held_against_enrichment(governor: EsiGove
 def test_the_budget_reopens_when_the_window_ends(
     governor: EsiGovernor, clock: _Seconds
 ):
-    governor.observe(Lane.ENRICHMENT, "contract_items", 404, _budget("0", "30"))
+    _fail(governor, 1, _budget("0", "30"), lanes=Lane)
     clock.now += 29
     assert _waits(governor) == dict.fromkeys(NO_WAITS, 1.0)
     clock.now += 1
@@ -212,7 +239,7 @@ def test_the_lowest_figure_of_a_window_is_the_one_kept(
     """Responses disagree about what is left, so one can still report 100 when another has
     said that ESI is about to refuse. Both figures belong to one window, though the seconds they
     give for its end differ slightly."""
-    governor.observe(Lane.ENRICHMENT, "contract_items", 404, _budget("15", "30"))
+    _fail(governor, 1, _budget("15", "30"), lanes=Lane)
     clock.now += 0.4
     governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("100", "30"))
     assert governor.wait_needed(Lane.ENRICHMENT, "contract_items") > 0
@@ -220,26 +247,32 @@ def test_the_lowest_figure_of_a_window_is_the_one_kept(
     assert governor.wait_needed(Lane.INTERACTIVE, "contract_items") > 0
 
 
-def test_a_new_window_starts_from_its_own_figure(
-    governor: EsiGovernor, clock: _Seconds
+@pytest.mark.parametrize(
+    "later_reset, held",
+    [("60", False), ("59", True), ("30", True), ("1", True)],
+)
+def test_a_figure_ending_half_a_window_later_opens_the_next_window(
+    governor: EsiGovernor, clock: _Seconds, later_reset, held
 ):
-    """Our estimate of the old window's end can be up to a second late. A response from the
-    new window arriving in between must replace the old figure, not be compared with it.
-    """
-    governor.observe(Lane.ENRICHMENT, "contract_items", 404, _budget("0", "30"))
-    clock.now += 29.5
-    governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("100", "60"))
-    assert _waits(governor) == NO_WAITS
+    """Our estimate of a window's end can be late, so a response from the next one can arrive
+    before it. Its figure must replace the old one, not be compared with it."""
+    _fail(governor, 1, {}, lanes=Lane)
+    governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("0", "31"))
+    clock.now += 1
+    governor.observe(
+        Lane.DISCOVERY, "region_contracts", 200, _budget("100", later_reset)
+    )
+    assert all(_waits(governor).values()) is held
 
 
 def test_the_first_figure_is_taken_as_it_is(governor: EsiGovernor):
     """However little of its window is left, nothing earlier exists to compare it with."""
-    governor.observe(Lane.ENRICHMENT, "contract_items", 200, _budget("100", "5"))
+    _fail(governor, 1, _budget("100", "5"), lanes=Lane)
     assert _waits(governor) == NO_WAITS
 
 
 def test_a_window_is_never_believed_to_be_longer_than_a_minute(governor: EsiGovernor):
-    governor.observe(Lane.ENRICHMENT, "contract_items", 404, _budget("0", "99999"))
+    _fail(governor, 1, _budget("0", "99999"), lanes=Lane)
     assert _waits(governor) == dict.fromkeys(NO_WAITS, 60.0)
 
 
@@ -296,6 +329,7 @@ def test_the_longest_of_several_waits_applies(governor: EsiGovernor):
         429,
         {"Retry-After": "12", **_budget("0", "40")},
     )
+    _fail(governor, 1, {}, lanes=[Lane.DISCOVERY])
     assert governor.wait_needed(Lane.DISCOVERY, "contract_items") == 40
     governor.observe(Lane.ENRICHMENT, "contract_items", 429, {"Retry-After": "55"})
     assert governor.wait_needed(Lane.DISCOVERY, "contract_items") == 55
