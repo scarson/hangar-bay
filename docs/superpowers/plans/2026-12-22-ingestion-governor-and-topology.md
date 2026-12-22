@@ -19,7 +19,7 @@
 | 1 | Ingestion metrics | Routine | 🚧 in review, code complete on `claude/ingestion-metrics` (stacked on the item-fetch branch) | [PR #218](https://github.com/scarson/hangar-bay/pull/218) |
 | 2 | Complete, consistent region sweeps | Review (data integrity) | 🚧 in review, code complete on `claude/consistent-region-sweeps` (stacked on Slice 1) | [PR #222](https://github.com/scarson/hangar-bay/pull/222) |
 | 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-deadlines` (stacked on Slice 2) | [PR #225](https://github.com/scarson/hangar-bay/pull/225) |
-| 4 | Shared rate-limit governor | Routine | 🚧 claimed 2026-12-22T16:36Z on `claude/ingestion-governor`, stacked on Slice 3 | none |
+| 4 | Shared rate-limit governor | Routine | 🚧 claimed 2026-12-22T16:36Z on `claude/ingestion-governor`, stacked on Slice 3; code complete, no PR yet | none |
 | 5a | Extract enrichment and lock code, no behaviour change | Routine | ⬜ after 4 and decision 8 | none |
 | 5b-schema | Retry columns only: migration and model fields | Review (schema) | ⬜ after 5a | none |
 | 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | ⬜ after 5b-schema | none |
@@ -51,9 +51,26 @@
   - Stamping `enrichment_version` on incomplete rows survives restarts, but existing tests deliberately pin that column as "enriched at this version".
   - Marking the contract `COMPLETED` after a 404 stops the retries, but the item stays nameless if CCP later serves the type.
   - A retry limit needs the columns of Slice 5b-schema. Slice 5b should replace the in-memory set with them.
+- **Slice 4, the lowest reported figure is kept, not the latest:** ESI's servers count errors separately. Live responses in one window said 98, 99 and 100 left, in no order, so the latest figure could hide a server about to refuse (pitfall ESI-10). A new window replaces the old figure.
+- **Slice 4, a 420 or 429 is waited out once:** the client's own backoff is skipped when the governor already holds the next attempt back. It still applies to a 429 with no usable `Retry-After`.
+- **Slice 4, small additions:** `Reset` is capped at 60 s like `Retry-After`. The budget gauge reads `NaN` until ESI reports a figure, because 0 would look like a spent budget. Each wait is logged at INFO, since production has no scraper to show the wait counter. The two log lines about a stop during type lookups no longer say that time ran out, because the budget can now be the cause.
 
 ### Discoveries
 
+- **What the governor costs and saves in the item stage.** Simulated with the real client and governor against a model of ESI's limit: 0.3 s a request, one budget per clock minute, 2400 s for the stage. These are not production timings.
+
+  | Case | Stage without | Stage with | Effect |
+  |---|---|---|---|
+  | 230 new contracts, healthy | 69 s | 69 s | None |
+  | 8,000 queued, healthy | 2400 s | 2400 s | None |
+  | 100 contracts answering 404 ahead of 230 healthy | 126 s, 38 refusals | 190 s, no refusals | All 230 fetched instead of 218 |
+  | All 230 answering 503 | 552 s | 812 s | At most 50 errors a minute instead of 75 |
+  | 700 always answering 503 ahead of 300 healthy | 1770 s, all 300 fetched | 2381 s, none fetched | Starved |
+  | Other users of our address spend 60 errors a minute, 230 new | 69 s | 2040 s, 35 fetched | One fetch a minute |
+
+- **The governor makes starvation by failing contracts slightly worse, except for timeouts.** A timeout brings no response, so it spends no budget and is never held back. A contract that quickly answers 5xx spends 3 errors a run, so about 660 of them at the front fill the item stage. Slice 5b's retry times fix this too.
+- **While one job does both, every governor wait delays discovery.** New contracts are committed only after the item stage, so a low error budget can delay them by up to 2400 s. That is an argument for the split in decision 8. Without the split, committing discovery before fetching items would remove it. In a healthy hour neither matters.
+- **ESI's error windows are clock minutes.** `Reset` was 60 less the current second in every response read, so it is rounded up and needs no margin.
 - **Worst-case times after Slice 3, at the hourly interval.** "Without the run's deadline" means with the 60 s attempt limit alone.
 
   | Work | Without the run's deadline | With it |
@@ -390,7 +407,7 @@ class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_cod
 **Behaviour**
 
 - The governor never sleeps. The client asks `wait_needed` before each attempt and sleeps through `_sleep`, so the Slice 3 deadline clips every governor wait in one place.
-- `observe` stores the reported `Remain` and `now + Reset`. It trusts ESI's figure over a local count, because other clients may share our outbound address. State expires with the window.
+- `observe` stores the reported `Remain` and `now + Reset`. Within one window it keeps the lowest `Remain`. It trusts ESI's figure over a local count, because other clients may share our outbound address. State expires with the window.
 - 420 stops **all** lanes until `Reset`, or for 60 s if the header is missing. 429 stops **that route** for `Retry-After`, capped at 60 s.
 - Missing or unreadable headers change nothing: the governor fails open.
 - Floors are the discovery reservation: enrichment stops at 50 remaining, so it cannot spend what discovery needs.
@@ -613,7 +630,7 @@ class Settings:
 ## What I am uncertain about
 
 - **How production behaves today.** I did not query it. Corpus size, churn and run duration are July figures; Slice 1 replaces them.
-- **Whether other clients share our outbound address on Render.** The governor assumes they might. If they use much of the error budget, enrichment will slow for reasons outside our logs; the wait counter would show it.
+- **Whether other clients share our outbound address on Render.** The governor assumes they might. If they use half of it, enrichment falls to about one request a minute for reasons outside our logs. The wait counter and the "Holding enrichment requests" log line would show it.
 - **The floors (5, 10, 50) and job budgets** are reasoned, not measured.
 - **A restart sweeps before expiry.** Any deploy refetches lists ESI already served us. This is rare, and those pages come from CCP's cache, but strictly it is an early fetch.
 - **Whether `Last-Modified` equality always holds.** CCP documents it, and 64 Forge page reads agreed except across an expiry. If healthy sweeps are rejected, Slice 2's three attempts will turn into region failures; watch `partial` and `failure` counts after that deploy.

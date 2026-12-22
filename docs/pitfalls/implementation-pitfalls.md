@@ -29,7 +29,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-7, ESI-9 | §4.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-7, ESI-9, ESI-10 | §4.C |
 | 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8 | §5.C |
 | 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
@@ -451,6 +451,21 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Bit Us:** Found by review while planning the ingestion governor on 2026-12-22, and reproduced against a local server that sent one byte every 50 ms: with a 0.5 s httpx timeout the request ended only when the deadline cut it off. No production incident has been traced to it.
 
+### ESI-10: Each ESI response reports only its own server's error count
+
+**The Flaw:** `X-Esi-Error-Limit-Remain` looks like one number for our address, but ESI's servers count separately. Code that keeps the latest value lets a server that saw no errors hide another that is about to refuse.
+
+**Why It Matters:** Past 100 errors in a minute ESI answers 420, by its documentation on every route, and persistent offenders can be banned. The error budget is shared by ingestion and user requests, so ingestion can make a watchlist add fail.
+
+**The Fix:**
+*   Keep the **lowest** figure reported within one window. `EsiGovernor` (`core/esi_governor.py`) does this; do not read the headers anywhere else.
+*   Tell windows apart by when they end. They are fixed clock minutes and `X-Esi-Error-Limit-Reset` counts down to the next one, rounded up to whole seconds.
+*   Send every request through `ESIClient._send`, so that it is both counted and held back.
+*   A 420 has no `Retry-After`. Wait for `X-Esi-Error-Limit-Reset`; retrying sooner is refused again.
+*   Treat `ESIBudgetExhaustedError` as "not asked", like a deadline: it says nothing about the contract or type.
+
+**Where It Bit Us:** Found while building the governor on 2026-12-22, before release. Within 10 seconds of one window, live responses reported 98, 99 and 100 left, in no order. The plan had said to store the latest figure.
+
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
 **The Flaw:** `Number('   ')` is `0`. A junk filter written as `typeof v === 'string' && v !== '' ? Number(v) : NaN` therefore lets a whitespace-only value through as a legitimate zero. Where 0 is itself a valid value for the field — every numeric query param here: `min_price`, `max_price`, `min_runs`, `min_me`, `min_te` and their maxima — nothing downstream can tell the accident from a deliberate zero.
@@ -478,6 +493,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
 - [ ] **A multi-page ESI read returns one whole generation or raises** — pages matched by `Last-Modified` and `X-Pages`, no repeated id, and no empty, 404, 204 or 304 page read as the end — wherever absence from the list means something (ESI-7)
 - [ ] **Every new ESI call and wait goes through `ESIClient._send` and `_sleep`**, and a call stopped by its deadline leaves stored data as it was (ESI-9)
+- [ ] **ESI's error-limit headers are read only by `EsiGovernor`**, which keeps the lowest figure of each window (ESI-10)
 
 ---
 
@@ -678,6 +694,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 
 # Appendix A: Historical Changelog
 
+## 2026-12-22 — ESI-10 added: each response reports only its own server's error count
+
+- Added ESI-10. Found by reading the live headers while building the ingestion governor, which avoids it from the start.
+
 ## 2026-12-22 — DEPLOY-8 added: a deploy kills a job before it can clean up
 
 - Added DEPLOY-8. An independent review of the ingestion deadlines stopped a real server mid-run with SIGTERM. Eight times out of eight the lock stayed held and nothing was recorded, although every cancellation test passed: they awaited the cancelled task, which production never did.
@@ -849,6 +869,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
 | ESI-7 | A paged ESI list can change between two of its pages | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-9 | An httpx timeout limits each read, not the whole call | HIGH | VALIDATED | External Integrations (ESI) |
+| ESI-10 | Each ESI response reports only its own server's error count | MEDIUM | VALIDATED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |
