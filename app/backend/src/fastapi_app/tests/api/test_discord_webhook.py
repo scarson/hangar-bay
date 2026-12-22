@@ -436,6 +436,22 @@ async def test_a_global_limit_pauses_delivery_but_other_failures_do_not(api, htt
     assert app.state.discord_pause.is_active()
 
 
+@pytest.mark.parametrize("method, path", [("PUT", ""), ("POST", "/test")])
+async def test_a_test_post_cannot_pause_delivery_for_more_than_an_hour(
+    api, httpx_mock, method, path
+):
+    now = {"t": 0.0}
+    app.state.discord_pause = DiscordPause(lambda: now["t"])
+    httpx_mock.add_response(status_code=429, headers={"Retry-After": "86400"})
+    await api.store_webhook(await api.login())
+    body = {"json": {"url": OTHER_URL}} if method == "PUT" else {}
+    assert (await api.http.request(method, PATH + path, **body)).status_code == 502
+    now["t"] = 3599
+    assert app.state.discord_pause.is_active()
+    now["t"] = 3600
+    assert not app.state.discord_pause.is_active()
+
+
 # ---------- testing a saved webhook ----------
 
 async def test_a_successful_test_re_enables_a_disabled_webhook(api, httpx_mock):

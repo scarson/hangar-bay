@@ -112,7 +112,7 @@ class SendOutcome(StrEnum):
 @dataclass(frozen=True)
 class SendResult:
     outcome: SendOutcome
-    retry_after: float | None = None    # finite, clamped to 1..86400
+    retry_after: float | None = None    # finite, clamped to 1..86400, or 1..3600 if global
     is_global: bool = False
 
 class DiscordSender:                    # async context manager; owns its own client
@@ -127,6 +127,7 @@ The client sets `follow_redirects=False`, `trust_env=False` and `User-Agent: Dis
 - **(M)** A server sending one byte a second ends as `unavailable` in about 5 s.
 - A 50 MB body is not read.
 - `Retry-After` of `65`, `0.5`, `-1`, `nan`, `inf`, `1e99`, a date, or missing.
+- **(M)** A wait that covers every webhook is at most an hour, whether delivery or a test post received it.
 - 429 with `X-RateLimit-Global`, with scope `user`, `shared` and `global`, and with no scope header.
 - `X-RateLimit-Remaining: 0` with `Reset-After` on a 200 sets `retry_after`.
 - The outgoing user agent is not `ESI_USER_AGENT`.

@@ -194,7 +194,7 @@ Duplicates are the accepted cost: delivery is at-least-once, as the clean-sheet 
 | Outcome | Trigger | Alerts | Webhook |
 |---|---|---|---|
 | `delivered` | 2xx | `delivered` or `summarized` | Failures reset; next send at the next tick, or later if the headers ask |
-| `rate_limited` | 429 | stay pending | Wait for `Retry-After` or the backoff, whichever is longer; never disabled. If the limit is global, or the reply has no `X-RateLimit-Scope`, pause **all** delivery for that long |
+| `rate_limited` | 429 | stay pending | Wait for `Retry-After` or the backoff, whichever is longer; never disabled. If the limit is global, or the reply has no `X-RateLimit-Scope`, pause **all** delivery for that long, at most 1 h |
 | `gone`, `unauthorized` | 404, 401 | dropped | Disabled at once |
 | `rejected` | 3xx, any other 4xx | this batch dropped | Backoff; disabled after three in a row |
 | `blocked` | 403 | stay pending | Backoff; never disabled |
@@ -203,7 +203,7 @@ Duplicates are the accepted cost: delivery is at-least-once, as the clean-sheet 
 
 - **Backoff** is 1, 2, 4, 8, 16, then 30 minutes. It applies to every failure, 429 included: with `Retry-After` alone, a run of one-second waits would use up the 12 attempts in minutes instead of 3.5 hours.
 - **Our own waits are measured from the start of the tick, less 5 s.** Measured from the end of the send, a 60 s wait always ends just after the next tick, so every webhook would be served every second tick. `Retry-After` is measured from the reply and never shortened.
-- **Retry-After** must be a finite number and is clamped to between 1 s and 24 h; anything else counts as 60 s.
+- **Retry-After** must be a finite number and is clamped to between 1 s and 24 h; anything else counts as 60 s. **A limit that covers every webhook is clamped to 1 h.** Any user can provoke one with a test post, and alerts are given up after 24 hours, so a day-long pause would lose everyone's. If the limit still holds after an hour, the next send learns that and pauses again.
 - **Pausing.** If three *different* webhooks in a row end in `blocked` or `unavailable`, all delivery pauses for 5 minutes. Requiring three different ones stops one broken webhook from pausing everyone. The pause is held in memory, so a restart clears it. Saves and tests respect the pause and can start one through a global 429, but their other failures do not count towards the three: users must not be able to pause everyone's delivery.
 - **Disabling keeps the ciphertext**, so "Re-enable" needs no new paste.
 

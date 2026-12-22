@@ -97,6 +97,15 @@ async def test_retry_after_is_finite_and_clamped(header, seconds):
     assert (await _send_answered_with(429, headers)).retry_after == seconds
 
 
+@pytest.mark.parametrize("scope", [{}, {"X-RateLimit-Scope": "global"}])
+async def test_a_wait_that_applies_to_every_webhook_is_at_most_an_hour(scope):
+    """One answer, which any user can provoke with a test post, must not stop delivery for a day."""
+    result = await _send_answered_with(429, scope | {"Retry-After": "86400"})
+    assert (result.is_global, result.retry_after) == (True, 3600)
+    result = await _send_answered_with(429, scope | {"Retry-After": "90"})
+    assert result.retry_after == 90
+
+
 @pytest.mark.parametrize(
     "headers, is_global",
     [
