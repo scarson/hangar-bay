@@ -128,7 +128,7 @@ async def setup_contracts(db_session: AsyncSession):
     Every column set below is one ingestion writes, so a test built on this fixture
     exercises the feature rather than only the query binding (TEST-18). ``runs`` in
     particular comes from ESI's public contract-items route and is written by
-    ``background_aggregation._fetch_item_rows``; the neighbouring ``raw_quantity``
+    ``contract_enrichment.fetch_item_rows``; the neighbouring ``raw_quantity``
     belongs to the authenticated character/corporation routes, stays NULL under
     public ingestion, and is therefore read by nothing here.
 

@@ -8,16 +8,15 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import fastapi_app.services.job_lock as job_lock
 import fastapi_app.services.watchlist_matcher as wm
 from fastapi_app.models import Contract, ContractItem, Notification, User, WatchlistItem
 from fastapi_app.schemas.contracts import (
     ITEM_BEARING_CONTRACT_TYPES,
     ITEMLESS_CONTRACT_TYPES,
 )
-from fastapi_app.services.watchlist_matcher import (
-    ConcurrencyLockError,
-    WatchlistMatcherService,
-)
+from fastapi_app.services.job_lock import ConcurrencyLockError
+from fastapi_app.services.watchlist_matcher import WatchlistMatcherService
 from fastapi_app.tests.lock_double import FakeLockRedis
 
 pytestmark = pytest.mark.asyncio
@@ -408,14 +407,14 @@ async def test_prune_keeps_recent(db_session: AsyncSession):
 
 async def test_run_matching_skips_when_lock_held():
     store = {wm.WATCHLIST_MATCH_LOCK_KEY: "other-runner-token"}
-    with patch.object(wm.aioredis, "from_url", return_value=FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=FakeLockRedis(store)):
         await _service().run_matching()   # lock held -> ConcurrencyLockError caught -> returns
     assert store[wm.WATCHLIST_MATCH_LOCK_KEY] == "other-runner-token"   # untouched, no engine built
 
 
 async def test_lock_release_declines_on_token_mismatch(caplog):
     store: dict = {}
-    with patch.object(wm.aioredis, "from_url", return_value=FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=FakeLockRedis(store)):
         svc = _service()
         with caplog.at_level("WARNING"):
             async with svc._concurrency_lock():
@@ -426,7 +425,7 @@ async def test_lock_release_declines_on_token_mismatch(caplog):
 
 async def test_concurrency_lock_raises_when_held():
     store = {wm.WATCHLIST_MATCH_LOCK_KEY: "held"}
-    with patch.object(wm.aioredis, "from_url", return_value=FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=FakeLockRedis(store)):
         svc = _service()
         with pytest.raises(ConcurrencyLockError):
             async with svc._concurrency_lock():
@@ -443,7 +442,7 @@ async def test_lock_ttl_exceeds_the_match_interval():
     an unset attribute compares truthy and the assertion would pass vacuously."""
     store: dict = {}
     fake = FakeLockRedis(store)
-    with patch.object(wm.aioredis, "from_url", return_value=fake):
+    with patch.object(job_lock.aioredis, "from_url", return_value=fake):
         svc = _service()
         svc.settings.WATCHLIST_MATCH_INTERVAL_SECONDS = 900
         async with svc._concurrency_lock():
@@ -456,7 +455,7 @@ async def test_lock_ttl_follows_a_reconfigured_interval():
     above today's interval silently re-opens the gap when the interval grows."""
     store: dict = {}
     fake = FakeLockRedis(store)
-    with patch.object(wm.aioredis, "from_url", return_value=fake):
+    with patch.object(job_lock.aioredis, "from_url", return_value=fake):
         svc = _service()
         svc.settings.WATCHLIST_MATCH_INTERVAL_SECONDS = 3600
         async with svc._concurrency_lock():
@@ -495,7 +494,7 @@ async def test_run_matching_reuses_app_session_factory(monkeypatch: pytest.Monke
     monkeypatch.setattr(wm.WatchlistMatcherService, "_prune", _no_prune)
 
     store: dict = {}
-    with patch.object(wm.aioredis, "from_url", return_value=FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=FakeLockRedis(store)):
         await service.run_matching()
 
     assert entered["count"] == 1, (
@@ -561,7 +560,7 @@ async def test_run_matching_swallows_a_failure_at_the_job_boundary(
     monkeypatch.setattr(wm, "AsyncSessionLocal", session_factory, raising=False)
 
     store: dict = {}
-    with patch.object(wm.aioredis, "from_url", return_value=FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=FakeLockRedis(store)):
         with caplog.at_level("ERROR"):
             await _service().run_matching()  # must not raise
     await engine.dispose()
@@ -866,7 +865,7 @@ async def test_run_matching_drives_a_real_match_through_to_a_committed_notificat
 
     store: dict = {}
     try:
-        with patch.object(wm.aioredis, "from_url", return_value=FakeLockRedis(store)):
+        with patch.object(job_lock.aioredis, "from_url", return_value=FakeLockRedis(store)):
             await _service().run_matching()
 
         async with maker() as check:

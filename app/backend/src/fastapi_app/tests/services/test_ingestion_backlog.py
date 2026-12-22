@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from fastapi_app.models.contracts import Contract
 from fastapi_app.services import ingestion_backlog
-from fastapi_app.services.background_aggregation import ENRICHMENT_VERSION
+from fastapi_app.services.enrichment_version import ENRICHMENT_VERSION
 from fastapi_app.services.ingestion_backlog import (
     measure_enrichment_backlog,
     publish_enrichment_backlog,
