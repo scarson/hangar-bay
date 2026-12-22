@@ -1924,6 +1924,33 @@ async def test_a_sweep_does_not_wait_for_an_expiry_past_its_deadline(monkeypatch
     assert requests == ["1"]
 
 
+async def test_every_attempt_of_a_sweep_and_its_waits_share_one_deadline(monkeypatch):
+    """Each attempt waits 12 s for an expiry and reads three pages of 5 s, and each is torn.
+    Restarts must not renew the allowance: a rate-limited region could otherwise hold the
+    run for hours, past the next one and past the lock."""
+    clock = Clock(monkeypatch)
+    pages, waits = [], []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        clock.advance(5)
+        page = int(request.url.params["page"])
+        pages.append(page)
+        return _contract_page(
+            [page], 2, fresh_for=10, last_modified=GENERATION_1 if page == 1 else GENERATION_2
+        )
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.advance(seconds)
+
+    async with _client_over(respond, deadline=Deadline.after(60)) as client:
+        with patch(ESI_SLEEP, new=sleep), pytest.raises(ESIDeadlineExceededError):
+            await client.get_public_contracts(SWEEP_REGION)
+
+    assert pages == [1, 1, 2] * 2 + [1]
+    assert waits == [12, 12]
+
+
 async def test_a_response_that_never_finishes_is_cut_off_and_retried(monkeypatch, caplog):
     monkeypatch.setattr("fastapi_app.core.esi_client_class.ESI_ATTEMPT_TIMEOUT_SECONDS", 0.01)
     before = _request_counts()
