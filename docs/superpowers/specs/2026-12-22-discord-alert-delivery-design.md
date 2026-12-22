@@ -136,7 +136,7 @@ All routes are under `/me/discord-webhook`, need a session, and return the same 
   failing, last_delivered_at, created_at }
 ```
 
-`available` is false when the feature flag is off. `failing` is true when the last attempt failed. **There is no URL, token or full id in any response.**
+`available` is false when the feature flag is off, or when `TOKEN_CIPHER_KEYS` is missing or malformed: every save would fail then, so the page must not offer the form. Reading and removing still work. `failing` is true when the last attempt failed. **There is no URL, token or full id in any response.**
 
 | Route | Behaviour |
 |---|---|
@@ -241,7 +241,7 @@ There is no account page. Alert settings live on the Notifications page, so a "D
 
 | State | Shows |
 |---|---|
-| Flag off | Nothing, unless a webhook exists: then "Discord delivery is paused" and **Remove** |
+| `available` is false | Nothing, unless a webhook exists: then "Discord delivery is paused" and **Remove** |
 | Not configured | Labelled URL field, one line on where to find it in Discord, **Save and send test** |
 | Active | "Sending to webhook …5344", last delivery time, **Send test**, **Replace**, **Remove** |
 | Active, failing | The same, plus "Delivery is failing right now. We'll keep trying." (the fault may be ours) |

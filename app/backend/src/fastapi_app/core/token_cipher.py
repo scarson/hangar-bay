@@ -26,6 +26,15 @@ def _build_cipher() -> MultiFernet:
     return MultiFernet([Fernet(k) for k in keys])
 
 
+def is_token_cipher_usable() -> bool:
+    """Whether encryption works: a malformed key counts as configured, but not as usable."""
+    try:
+        _build_cipher()
+    except (RuntimeError, ValueError):
+        return False
+    return True
+
+
 def encrypt_token(plaintext: str) -> str:
     return _build_cipher().encrypt(plaintext.encode()).decode()
 

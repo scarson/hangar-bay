@@ -411,6 +411,25 @@ async def test_reading_and_removing_work_while_the_feature_is_off(api, httpx_moc
     assert httpx_mock.get_requests() == []
 
 
+@pytest.mark.parametrize("keys", ["", " , ", "not-a-fernet-key"])
+async def test_without_a_working_cipher_the_feature_is_unavailable_but_can_be_removed(
+    api, monkeypatch, keys
+):
+    """Otherwise the page offers a form on which every save fails."""
+    user = await api.login()
+    monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr(keys))
+    assert (await api.http.get(PATH)).json() == NOT_CONFIGURED | {"available": False}
+
+    monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr(Fernet.generate_key().decode()))
+    await api.store_webhook(user)
+    monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr(keys))
+    status = (await api.http.get(PATH)).json()
+    assert (status["available"], status["state"]) == (False, "active")
+    assert (await api.http.post(PATH + "/test")).status_code == 503
+    assert (await api.http.delete(PATH)).status_code == 204
+    assert await api.webhook(user) is None
+
+
 async def test_the_feature_is_off_by_default():
     fields = type(settings).model_fields
     assert fields["DISCORD_DELIVERY_ENABLED"].default is False

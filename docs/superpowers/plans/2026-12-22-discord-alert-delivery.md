@@ -187,7 +187,7 @@ Pure functions, no I/O. Content rules are in §8.
 - A character transfer that commits while a `PUT` is sending leaves no webhook behind.
 - **(M)** A webhook whose `owner_hash` no longer matches the user's is invisible to `GET`, and is deleted by `/test` and by the delivery job, never used.
 - **(M)** No database connection is checked out while the send is in progress.
-- `DELETE` twice returns 204 both times and drops pending rows. `GET` and `DELETE` work with the flag off; `PUT` and `/test` return 503.
+- `DELETE` twice returns 204 both times and drops pending rows. `GET` and `DELETE` work with the flag off or without a working cipher, and `available` is then false; `PUT` and `/test` return 503.
 
 **Commits:** `feat(api): add discord webhook settings endpoints`, then `chore(web): regenerate api client for discord webhook endpoints`
 

@@ -46,7 +46,7 @@ def user_test_post_key(user_id: int) -> str:
 
 
 async def get_status(db: AsyncSession, user_id: int) -> DiscordWebhookStatusSchema:
-    available = get_settings().DISCORD_DELIVERY_ENABLED
+    available = _is_feature_available()
     webhook = await _load(db, user_id)
     if webhook is None:
         return DiscordWebhookStatusSchema(available=available, state="not_configured")
@@ -70,7 +70,7 @@ async def save_webhook(
     except InvalidWebhookUrl as refused:
         raise HTTPException(status_code=400, detail=refused.detail) from None
     # Encrypted before sending: a broken key must not leave a channel told that it is connected.
-    ciphertext = _encrypt(credential)
+    ciphertext = token_cipher.encrypt_token(credential.serialize())
     _require_running(pause)
     await _count_test_post(redis, user.id)
 
@@ -202,11 +202,15 @@ def read_credential(ciphertext: str) -> Optional[WebhookCredential]:
         return None
 
 
+def _is_feature_available() -> bool:
+    return (
+        get_settings().DISCORD_DELIVERY_ENABLED
+        and token_cipher.is_token_cipher_usable()
+    )
+
+
 def _require_feature_available() -> None:
-    if (
-        not get_settings().DISCORD_DELIVERY_ENABLED
-        or not token_cipher.is_token_cipher_configured()
-    ):
+    if not _is_feature_available():
         raise HTTPException(status_code=503, detail="Discord delivery is not available")
 
 
@@ -216,16 +220,6 @@ def _require_running(pause: DiscordPause) -> None:
             status_code=503,
             detail="Discord delivery is paused. Try again in a few minutes.",
         )
-
-
-def _encrypt(credential: WebhookCredential) -> str:
-    try:
-        return token_cipher.encrypt_token(credential.serialize())
-    except ValueError:
-        logger.error("discord_webhook_encryption_failed")
-        raise HTTPException(
-            status_code=503, detail="Discord delivery is not available"
-        ) from None
 
 
 async def _count_test_post(redis: Redis, user_id: int) -> None:
