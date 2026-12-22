@@ -14,6 +14,7 @@ export type SavedSearch = components['schemas']['SavedSearchSchema']
 export type WatchlistItem = components['schemas']['WatchlistItemSchema']
 export type Notification = components['schemas']['NotificationSchema']
 export type NotificationSettings = components['schemas']['NotificationSettingsSchema']
+export type DiscordWebhookStatus = components['schemas']['DiscordWebhookStatusSchema']
 export type PaginatedNotifications = components['schemas']['PaginatedResponse_NotificationSchema_']
 
 export class ApiError extends Error {

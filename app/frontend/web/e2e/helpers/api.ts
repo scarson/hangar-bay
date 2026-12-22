@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test'
 import { taxonomy, type WireContractDetail, type WirePage, type WireTaxonomy } from '../fixtures/contracts'
 import type { WireCurrentUser } from '../fixtures/auth'
-import { makeSavedSearch, type WireSavedSearch } from '../fixtures/account'
+import { makeDiscordWebhook, makeSavedSearch, type WireDiscordWebhook, type WireSavedSearch } from '../fixtures/account'
 import type { WireWatchlistItem } from '../fixtures/account'
 
 /**
@@ -193,6 +193,15 @@ export async function stubPortraits(page: Page): Promise<void> {
   )
 }
 
+/** A promise plus its resolver, so a route handler can block until released. */
+export function gate() {
+  let release!: () => void
+  const opened = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { opened, release }
+}
+
 export interface AccountCall {
   url: URL
   method: string
@@ -245,6 +254,53 @@ export async function interceptNotifications(
     const pageNum = Number(url.searchParams.get('page') ?? '1')
     const size = Number(url.searchParams.get('size') ?? '20')
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ total: items.length, page: pageNum, size, items }) })
+  })
+  return calls
+}
+
+export interface DiscordWebhookAnswers {
+  /** Answers PUT. Default: saved and active, with the last four digits of the submitted webhook id. */
+  save?: DiscordWebhookRefusal
+  /** Answers POST /test. Default: active again. */
+  test?: DiscordWebhookRefusal
+  /** Answers DELETE. Default: removed. */
+  remove?: DiscordWebhookRefusal
+}
+
+/** `leaves` is what a status request finds after the refusal. Default: the status is unchanged. */
+type DiscordWebhookRefusal = ErrorResponse & { leaves?: WireDiscordWebhook }
+
+/** Intercept /me/discord-webhook, keeping the status across calls as the backend does. Every spec that
+ * opens /notifications as a signed-in user needs this: the page always asks for the status, and an
+ * unrouted request would leave the fixture lane (the same trap as GET /me, testing-pitfalls TEST-9).
+ * The default is the feature switched off, which shows no card. */
+export async function interceptDiscordWebhook(
+  page: Page,
+  initial: WireDiscordWebhook = makeDiscordWebhook({ available: false }),
+  answers: DiscordWebhookAnswers = {},
+): Promise<AccountCall[]> {
+  const calls: AccountCall[] = []
+  let status = initial
+  await page.route(/\/api\/v1\/me\/discord-webhook(\/test)?$/, async (route) => {
+    const req = route.request()
+    const method = req.method()
+    const body = method === 'PUT' ? readBody(route) : undefined
+    calls.push({ url: new URL(req.url()), method, body })
+    const refusal = { PUT: answers.save, POST: answers.test, DELETE: answers.remove }[method]
+    if (refusal) {
+      status = refusal.leaves ?? status
+      return route.fulfill({ status: refusal.status, contentType: 'application/json', body: JSON.stringify(refusal.body ?? { detail: 'error' }) })
+    }
+    if (method === 'DELETE') {
+      status = makeDiscordWebhook({ available: status.available })
+      return route.fulfill({ status: 204, body: '' })
+    }
+    if (method === 'PUT') {
+      const webhookId = /webhooks\/(\d+)\//.exec((body as { url: string }).url)?.[1] ?? ''
+      status = makeDiscordWebhook({ state: 'active', id_hint: webhookId.slice(-4) })
+    }
+    if (method === 'POST') status = { ...status, state: 'active', disabled_reason: null, failing: false }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(status) })
   })
   return calls
 }

@@ -8,18 +8,25 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 import redis.asyncio as aioredis
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings
 from ..db import AsyncSessionLocal
 from ..core.logging import get_logger, log_key_event
-from ..models.account import Notification, WatchlistItem
+from ..models.account import (
+    DiscordAlertState,
+    DiscordWebhook,
+    Notification,
+    WatchlistItem,
+    WebhookStatus,
+)
 from ..models.contracts import Contract, ContractItem
 from ..models.user import User
 from ..schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
-from .contract_service import still_listed_by_esi
+from .contract_service import outstanding_contract
+from .notification_locks import locked_notification_ids
 
 logger = logging.getLogger(__name__)
 slog = get_logger(__name__)
@@ -32,7 +39,7 @@ WATCHLIST_MATCH_LOCK_KEY = "hangar-bay:watchlist-match:lock"
 # through that tick's acquisition attempt.
 WATCHLIST_MATCH_LOCK_TTL_MARGIN_SECONDS = 300
 
-# asyncpg caps a statement at 32767 bind params; ~7 params/row keeps 1000 comfortably safe.
+# asyncpg caps a statement at 32767 bind params; ~8 params/row keeps 1000 comfortably safe.
 NOTIFICATION_INSERT_CHUNK = 1000
 
 # Compare-and-delete: release only if THIS runner still holds the token (guards TTL-expiry-then-reacquire).
@@ -57,7 +64,31 @@ class ConcurrencyLockError(Exception):
     """Raised when the watchlist-match lock cannot be acquired (another run holds it)."""
 
 
-def _render_message(type_name: str, contract_type: str, price, location: Optional[str]) -> str:
+def _requests_items():
+    """Correlated EXISTS: does this contract ask for items as well as its price?
+
+    An EXISTS rather than a second join to the items table, which would multiply the
+    match by the number of requested rows.
+    """
+    return (
+        select(ContractItem.record_id)
+        .where(
+            ContractItem.contract_id == Contract.contract_id,
+            ContractItem.is_included.is_(False),
+        )
+        .correlate(Contract)
+        .exists()
+    )
+
+
+def _render_message(
+    type_name: str,
+    contract_type: str,
+    price,
+    location: Optional[str],
+    *,
+    requests_items: bool,
+) -> str:
     # Price-honest: name the CONTRACT as the priced thing (bundle price), not the ship (design §4.4).
     # The fallback is defense in depth, not a live branch: the query gates on
     # ITEM_BEARING_CONTRACT_TYPES and the label table is asserted equal to it, so a type
@@ -70,6 +101,10 @@ def _render_message(type_name: str, contract_type: str, price, location: Optiona
     # unknown-price rendering the list surface uses, with no ISK suffix — a
     # dash is not an amount of ISK.
     priced = f"{price:,.0f} ISK" if price is not None else "—"
+    # The price is not the whole cost of a contract that also requests items: an Orca at
+    # 1 ISK plus 494 PLEX, reported as "priced 1 ISK", is a trap relayed as a bargain.
+    if requests_items:
+        priced += " plus requested items"
     return f"{type_name} available in {label} priced {priced} in {where}"
 
 
@@ -160,16 +195,27 @@ class WatchlistMatcherService:
                 Contract.price,
                 Contract.type,
                 Contract.start_location_name,
+                _requests_items().label("requests_items"),
+                # Queued for Discord only if the user has a working webhook right now. Set at
+                # insert and never afterwards, so a webhook saved later receives no old matches.
+                case((DiscordWebhook.id.is_not(None), DiscordAlertState.PENDING.value)).label(
+                    "discord_state"
+                ),
             )
             .join(User, User.id == WatchlistItem.user_id)
+            .outerjoin(
+                DiscordWebhook,
+                and_(
+                    DiscordWebhook.user_id == User.id,
+                    DiscordWebhook.status == WebhookStatus.ACTIVE,
+                ),
+            )
             .join(ContractItem, ContractItem.type_id == WatchlistItem.type_id)
             .join(Contract, Contract.contract_id == ContractItem.contract_id)
             .where(
                 User.watchlist_alerts_enabled.is_(True),
                 ContractItem.is_included.is_(True),
                 Contract.type.in_(sorted(ITEM_BEARING_CONTRACT_TYPES)),
-                Contract.date_expired > func.now(),
-                Contract.date_completed.is_(None),
                 # "Outstanding" is the same question the contracts list asks, so it gets
                 # the same answer: expiry catches only contracts that ran out of time,
                 # while a contract someone ACCEPTED vanishes from ESI's public list still
@@ -180,9 +226,9 @@ class WatchlistMatcherService:
                 # momentarily drops out of an ESI page reads as gone, so an alert for it can
                 # be missed. One missed opportunity beats a fortnight of alerts nobody can act
                 # on, which is what teaches a reader to ignore the feature entirely.
-                # date_completed above is inert against public-route data (ESI never sends
+                # The date_completed check is inert against public-route data (ESI never sends
                 # it) and is kept for character/corp contracts, which do carry it.
-                still_listed_by_esi(),
+                outstanding_contract(),
                 or_(WatchlistItem.max_price.is_(None), Contract.price <= WatchlistItem.max_price),
             )
             .distinct()
@@ -195,11 +241,18 @@ class WatchlistMatcherService:
             {
                 "user_id": r.user_id,
                 "type": "watchlist_match",
-                "message": _render_message(r.type_name, r.type, r.price, r.start_location_name),
+                "message": _render_message(
+                    r.type_name,
+                    r.type,
+                    r.price,
+                    r.start_location_name,
+                    requests_items=r.requests_items,
+                ),
                 "contract_id": r.contract_id,
                 "watch_type_id": r.type_id,
                 "price": r.price,
                 "is_read": False,
+                "discord_state": r.discord_state,
             }
             for r in rows
         ]
@@ -231,14 +284,12 @@ class WatchlistMatcherService:
         # deletes aged notifications the very next match run recreates.
         outstanding = select(Contract.contract_id).where(
             Contract.contract_id == Notification.contract_id,
-            Contract.date_expired > func.now(),
-            Contract.date_completed.is_(None),
-            still_listed_by_esi(),
+            outstanding_contract(),
         )
         # Delete only aged rows whose target contract is no longer outstanding (no-resurrection guard).
-        stmt = delete(Notification).where(
-            Notification.created_at < cutoff,
-            ~outstanding.exists(),
+        aged = locked_notification_ids(
+            Notification.created_at < cutoff, ~outstanding.exists(), for_delete=True
         )
+        stmt = delete(Notification).where(Notification.id.in_(aged))
         result = await db_session.execute(stmt)
         return result.rowcount

@@ -170,6 +170,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/me/discord-webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Discord Webhook */
+        get: operations["get_discord_webhook_me_discord_webhook_get"];
+        /** Save Discord Webhook */
+        put: operations["save_discord_webhook_me_discord_webhook_put"];
+        post?: never;
+        /** Delete Discord Webhook */
+        delete: operations["delete_discord_webhook_me_discord_webhook_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/me/discord-webhook/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retest Discord Webhook */
+        post: operations["retest_discord_webhook_me_discord_webhook_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me/notification-settings": {
         parameters: {
             query?: never;
@@ -436,6 +472,8 @@ export interface components {
             price?: number | null;
             /** Primary Label */
             primary_label: string;
+            /** Requested Item Row Count */
+            requested_item_row_count?: number | null;
             /** Reward */
             reward?: number | null;
             /** Reward Per Volume */
@@ -553,6 +591,8 @@ export interface components {
             price?: number | null;
             /** Primary Label */
             primary_label: string;
+            /** Requested Item Row Count */
+            requested_item_row_count?: number | null;
             /** Reward */
             reward?: number | null;
             /** Reward Per Volume */
@@ -656,6 +696,50 @@ export interface components {
             character_name: string;
         };
         /**
+         * DiscordWebhookStatusSchema
+         * @description What the settings page may know. There is deliberately no URL, token or full id here.
+         */
+        DiscordWebhookStatusSchema: {
+            /**
+             * Available
+             * @description False while Discord delivery is switched off or not fully configured.
+             */
+            available: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Disabled Reason */
+            disabled_reason?: ("gone" | "unauthorized" | "rejected") | null;
+            /**
+             * Failing
+             * @description True when the most recent attempt failed.
+             * @default false
+             */
+            failing: boolean;
+            /**
+             * Id Hint
+             * @description Last four digits of the webhook id.
+             */
+            id_hint?: string | null;
+            /** Last Delivered At */
+            last_delivered_at?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "not_configured" | "active" | "disabled";
+        };
+        /**
+         * DiscordWebhookUpdate
+         * @description The URL is a credential: SecretStr keeps it out of the model's repr.
+         */
+        DiscordWebhookUpdate: {
+            /**
+             * Url
+             * Format: password
+             */
+            url: string;
+        };
+        /**
          * ErrorDetail
          * @description The FastAPI HTTPException / JSONResponse error body shape ({"detail": ...}),
          *     declared so the login/callback 400 and 503 responses carry their real JSON
@@ -724,15 +808,68 @@ export interface components {
         SavedSearchCreate: {
             /** Name */
             name: string;
-            search_parameters: components["schemas"]["SavedSearchParameters"];
+            search_parameters: components["schemas"]["SavedSearchCreateParameters"];
+        };
+        /**
+         * SavedSearchCreateParameters
+         * @description What a creation request may hold: the stored shape plus ContractFilters' limits on text and
+         *     integers, so a search the contract list would reject is never saved. The limits live here
+         *     rather than on the stored model because that model validates every read: one row beyond them
+         *     would fail serialization and take its owner's whole list down with it (FASTAPI-3).
+         */
+        SavedSearchCreateParameters: {
+            /** Category Id */
+            category_id?: number[] | null;
+            /** Contract Type */
+            contract_type?: components["schemas"]["ContractType"][] | null;
+            /** Group Id */
+            group_id?: number[] | null;
+            /** Is Bpc */
+            is_bpc?: boolean | null;
+            /** Max Me */
+            max_me?: number | null;
+            /** Max Price */
+            max_price?: number | null;
+            /** Max Runs */
+            max_runs?: number | null;
+            /** Max Te */
+            max_te?: number | null;
+            /** Min Me */
+            min_me?: number | null;
+            /** Min Price */
+            min_price?: number | null;
+            /** Min Runs */
+            min_runs?: number | null;
+            /** Min Te */
+            min_te?: number | null;
+            /** Region Ids */
+            region_ids?: number[] | null;
+            /** Search */
+            search?: string | null;
+            /**
+             * Ships Only
+             * @default true
+             */
+            ships_only: boolean;
+            /**
+             * Size
+             * @default 50
+             */
+            size: number;
+            /** @default date_issued */
+            sort_by: components["schemas"]["SortableContractFields"];
+            /** @default desc */
+            sort_direction: components["schemas"]["SortDirection"];
         };
         /**
          * SavedSearchParameters
          * @description Server-side validation model for a saved search's stored filter blob. Mirrors the
          *     frontend ContractSearch shape minus `page`; extra="forbid" rejects the wire-only
          *     `is_ship_contract`, `page`, and arbitrary junk (design §4.5). The type, taxonomy, and
-         *     blueprint-attribute filters are held here because the contracts query honours them; their
-         *     bounds match ContractFilters so a saved blob can never replay into a 422.
+         *     blueprint-attribute filters are held here because the contracts query honours them, and their
+         *     lower bounds match ContractFilters. Its upper bounds, and its ban on NUL in `search`, are
+         *     absent here because this model also reads stored rows; SavedSearchCreateParameters applies
+         *     them to what may be written.
          */
         SavedSearchParameters: {
             /** Category Id */
@@ -1231,6 +1368,214 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CurrentUserSchema"];
+                };
+            };
+        };
+    };
+    get_discord_webhook_me_discord_webhook_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscordWebhookStatusSchema"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+        };
+    };
+    save_discord_webhook_me_discord_webhook_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscordWebhookUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscordWebhookStatusSchema"];
+                };
+            };
+            /** @description The URL was refused, or Discord refused the webhook */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many test messages */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Discord did not accept the test message for a reason that may pass */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Discord delivery is off, paused or not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+        };
+    };
+    delete_discord_webhook_me_discord_webhook_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+        };
+    };
+    retest_discord_webhook_me_discord_webhook_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscordWebhookStatusSchema"];
+                };
+            };
+            /** @description The URL was refused, or Discord refused the webhook */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description No webhook is saved */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Too many test messages */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Discord did not accept the test message for a reason that may pass */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Discord delivery is off, paused or not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
                 };
             };
         };

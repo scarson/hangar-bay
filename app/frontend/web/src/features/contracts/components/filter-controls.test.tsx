@@ -1,6 +1,6 @@
 // ABOUTME: Exercises contract filter controls through the real router and query layer.
 // ABOUTME: Pins filter URL state and request parameters at the fetch boundary.
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -44,6 +44,29 @@ function queryOf(url: string) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('FilterRail URL filters', () => {
+  it('keeps over-long search text whole and describes the limit on the field', async () => {
+    stubFetch(readyEmptyPage())
+    const tooLong = 'a'.repeat(101)
+
+    const { router } = renderApp('/contracts?search=rifter')
+    const field = await screen.findByRole('searchbox', { name: 'Search' })
+    expect(field).not.toHaveAttribute('aria-invalid')
+    expect(field).toHaveAccessibleDescription('Searches from 3 characters')
+
+    fireEvent.change(field, { target: { value: tooLong } })
+
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ search: tooLong }))
+    expect(field).toHaveValue(tooLong)
+    // A maxlength would truncate a paste without saying so.
+    expect(field).not.toHaveAttribute('maxlength')
+    expect(field).toHaveAttribute('aria-invalid', 'true')
+    expect(field).toHaveAccessibleDescription('Search must be 100 characters or fewer.')
+
+    fireEvent.change(field, { target: { value: 'a'.repeat(100) } })
+    await waitFor(() => expect(field).not.toHaveAttribute('aria-invalid'))
+    expect(field).toHaveAccessibleDescription('Searches from 3 characters')
+  })
+
   it('says when the region type-ahead has no matches', async () => {
     const user = userEvent.setup()
     stubFetch(readyEmptyPage())

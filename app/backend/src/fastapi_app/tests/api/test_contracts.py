@@ -251,6 +251,17 @@ async def test_a_search_above_max_length_is_rejected_at_the_wire(client: AsyncCl
     assert at_cap.status_code == 200
 
 
+@pytest.mark.parametrize(
+    "length, expected_status",
+    [(2, 422), (3, 200), (100, 200), (101, 422)],
+)
+async def test_search_length_counts_code_points_at_the_wire(client: AsyncClient, length, expected_status):
+    """An astral character is one code point here and two UTF-16 units in the
+    browser, so a client counting units would disagree with both bounds."""
+    response = await client.get("/contracts/", params={"search": "\U0001F680" * length})
+    assert response.status_code == expected_status
+
+
 # --- The detail path's own guardrails (coverage register C-1..C-3) ---
 
 async def test_detail_serves_404_for_an_absent_contract(client: AsyncClient, db_session: AsyncSession):
@@ -522,3 +533,135 @@ async def test_detail_returns_its_items_in_record_id_order(
         450002,
         450003,
     ]
+
+
+def _trade_contract(
+    contract_id: int,
+    *,
+    title: str = "Trade",
+    price: float = 1,
+    contract_type: str = "item_exchange",
+    item_processing_status: str = "COMPLETED",
+) -> Contract:
+    return Contract(
+        contract_id=contract_id, title=title, price=price, collateral=0.0,
+        is_ship_contract=True, type=contract_type, status="unknown",
+        issuer_id=48, issuer_corporation_id=48, for_corporation=False,
+        date_issued=datetime.fromisoformat("2025-01-01T00:00:00Z"),
+        date_expired=LIVE_EXPIRY, start_location_id=60003760,
+        item_processing_status=item_processing_status,
+    )
+
+
+def _trade_item(
+    contract_id: int,
+    record_id: int,
+    type_name: str | None,
+    *,
+    offered: bool,
+    type_id: int = 28606,
+    quantity: int = 1,
+) -> ContractItem:
+    return ContractItem(
+        record_id=record_id, contract_id=contract_id, type_id=type_id,
+        type_name=type_name, quantity=quantity, is_included=offered,
+        is_singleton=False, category_id=6 if type_name else None,
+    )
+
+
+async def test_requested_item_rows_are_counted_on_the_list_row_and_the_detail(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """A price is only half of what an item exchange asks for when it also requests items.
+
+    The first contract is the shape that prompted the field: an Orca at 1 ISK plus
+    494 PLEX, which is the cheapest row on the page until the other half is stated.
+    It is ONE item row whatever the quantity, the unit composition counts in. Both
+    directions are pinned: a sale that requests nothing says zero, and offered rows
+    never enter the figure.
+    """
+    db_session.add_all([
+        _trade_contract(481),
+        _trade_item(481, 4811, "Orca", offered=True),
+        _trade_item(481, 4812, "PLEX", offered=False, type_id=44992, quantity=494),
+        _trade_contract(482, price=2),
+        _trade_item(482, 4821, "Orca", offered=True),
+        _trade_item(482, 4822, "PLEX", offered=False, type_id=44992),
+        _trade_item(482, 4823, "Tritanium", offered=False, type_id=34),
+        _trade_contract(483, price=3),
+        _trade_item(483, 4831, "Orca", offered=True),
+        _trade_item(483, 4832, "Tritanium", offered=True, type_id=34),
+    ])
+    await db_session.flush()
+
+    listed = await client.get("/contracts/?sort_by=price&sort_direction=asc")
+    assert listed.status_code == 200
+    assert {
+        row["contract_id"]: row["requested_item_row_count"]
+        for row in listed.json()["items"]
+    } == {481: 1, 482: 2, 483: 0}
+
+    detail = await client.get("/contracts/481")
+    assert detail.status_code == 200
+    assert detail.json()["requested_item_row_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["search=Orca", "type_ids=28606", "category_id=6", "sort_by=ship_name&sort_direction=asc"],
+)
+async def test_requested_item_rows_are_counted_whatever_items_the_query_matched(
+    client: AsyncClient, db_session: AsyncSession, query: str
+):
+    """The count describes the contract, not the item rows a filter or sort joined.
+
+    Every query here selects the contract through its OFFERED hull, so a count taken
+    from the matched rows would report zero requested items on the page a buyer
+    searching for that hull is reading (SQLA-3).
+    """
+    db_session.add_all([
+        _trade_contract(484),
+        _trade_item(484, 4841, "Orca", offered=True),
+        _trade_item(484, 4842, "PLEX", offered=False, type_id=44992, quantity=494),
+        _trade_item(484, 4843, "Tritanium", offered=False, type_id=34),
+    ])
+    await db_session.flush()
+
+    response = await client.get(f"/contracts/?{query}")
+    assert response.status_code == 200
+    assert [
+        (row["contract_id"], row["requested_item_row_count"])
+        for row in response.json()["items"]
+    ] == [(484, 2)]
+
+
+async def test_requested_item_rows_are_null_until_the_items_are_held(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """Zero is a claim that nothing is requested, so it needs item rows behind it.
+
+    A contract whose items ingestion has not fetched yet, and a courier, whose items
+    ESI never returns, both hold no rows: NULL says "not known". ENRICHMENT_INCOMPLETE
+    is a different state — the item rows were fetched whole and only a name or a
+    category is unresolved — so which side of the trade each row sits on is known and
+    the count is stated.
+    """
+    db_session.add_all([
+        _trade_contract(485, item_processing_status="PENDING_ITEMS"),
+        _trade_contract(
+            486, contract_type="courier", item_processing_status="PENDING_ITEMS"
+        ),
+        _trade_contract(487, item_processing_status="ENRICHMENT_INCOMPLETE"),
+        _trade_item(487, 4871, None, offered=True),
+        _trade_item(487, 4872, None, offered=False, type_id=44992),
+        _trade_contract(488, item_processing_status="ENRICHMENT_INCOMPLETE"),
+        _trade_item(488, 4881, None, offered=True),
+    ])
+    await db_session.flush()
+
+    response = await client.get("/contracts/")
+    assert response.status_code == 200
+    assert {
+        row["contract_id"]: row["requested_item_row_count"]
+        for row in response.json()["items"]
+    } == {485: None, 486: None, 487: 1, 488: 0}

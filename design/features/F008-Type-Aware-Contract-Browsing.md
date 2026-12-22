@@ -2,7 +2,7 @@
 
 **Feature ID:** F008
 **Creation Date:** 2026-08-01
-**Last Updated:** 2026-08-08 (§3.1/§16.3 range-family branch semantics ratified)
+**Last Updated:** 2026-12-22 (requested items disclosed beside the price: Criterion 6.3, §17.1)
 **Status:** Draft
 
 ## 0. Authoritative ESI & EVE SSO References (Required Reading for ESI/SSO Integration)
@@ -81,7 +81,7 @@ The motivating analysis, including competitive evidence and the measured composi
 **Story 6 — multi-item composition**
 *   Criterion 6.1: A contract with more than one item displays, in place of a single item name: **a per-dogma-category breakdown** (e.g. `3 modules · 1 blueprint · 2 other`) and total volume. The breakdown counts the number of distinct item **rows** per category — not distinct type IDs, and not summed quantities. These produce materially different summaries and the ambiguity must not survive into implementation: a contract of 100 identical drones in one row reads as `1 drone`, not `100 drones`. If summed quantity is wanted it is a separate, separately-labelled figure. A bare `4 items · 12,000 m³` does **not** satisfy this criterion — the category breakdown is the point, because it is what lets a reader judge a mixed lot without opening it.
 *   Criterion 6.2: Single-item contracts continue to lead with the item.
-*   Criterion 6.3: Composition counts are computed over **offered** items only. Requested items (`is_included = false`) are summarized separately and never merged into the same figure, consistent with Criterion 8.1.
+*   Criterion 6.3: Composition counts are computed over **offered** items only. Requested items (`is_included = false`) are summarized separately and never merged into the same figure, consistent with Criterion 8.1. Every view that states a contract's price says so in words when the contract also requests items (`+ items` in the list, "plus requested items" on the detail page and in watchlist alerts): the ISK figure alone sorts an Orca at 1 ISK plus 494 PLEX to the top as the best bargain.
 *   Criterion 6.4: The list response stops inlining full item lists, and the detail response bounds its own worst case. Live production contains a single contract row measuring **55.7 KB** serialized, with multi-item contracts of 244 and 143 items in the corpus — a tail two orders of magnitude past the typical row.
 
     **This is a breaking change to shipped behavior, not a description of it.** Items are eager-loaded on both list paths (`contract_service.py:272` in `_fetch_page_grouped`, `:294` in `_fetch_page_simple`) and on the detail path (`api/contracts.py:52`), and the frontend list row genuinely depends on them: `contractIsBpc` iterates `contract.items` (`ContractTable.tsx:36`) and `primaryLabel` reads `items[].type_name` / `category` / `is_included` (`format.ts:78`). Dropping `items` from the list response requires the two replacement fields named in §4.1 plus the composition summary of 6.1, landed before or with the removal, with the client chain regenerated.
@@ -486,6 +486,7 @@ Criterion 6.4 splits the single `ContractSchema` that today serves both endpoint
 | `primary_label` | `str` | Server-computed; see §17.4. |
 | `composition` | `CompositionSummary \| None` | NULL for single-item and item-less contracts; see §17.2. |
 | `blueprint_summary` | `BlueprintSummary \| None` | NULL unless exactly one offered BPC; see §17.3. |
+| `requested_item_row_count` | `int \| None` | Requested item **rows** (`is_included = false`), the unit composition counts in, not summed quantity. NULL when no item rows are held for the contract, because 0 claims that nothing is requested. |
 
 **`ContractDetailSchema`** — everything in `ContractListItemSchema`, plus `items: list[ContractItemSchema]`. `ContractItemSchema` gains `runs`, `material_efficiency`, `time_efficiency`, `category_id`, `group_id` (all optional).
 

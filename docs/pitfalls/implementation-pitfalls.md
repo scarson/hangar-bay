@@ -26,12 +26,12 @@ This document serves three audiences. Start here, then go directly to the sectio
 
 | § | Section | You're working on... | Entries | Checklist |
 |---|---------|---------------------|---------|-----------|
-| 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
-| 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
+| 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, FASTAPI-4, PROXY-1 | §1.C |
+| 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5, SQLA-6 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5 | §4.C |
-| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6 | §5.C |
-| 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift — or any outbound request whose URL holds a secret | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-6, ESI-7, ESI-9, ESI-10, HTTPX-1 | §4.C |
+| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8 | §5.C |
+| 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, what the screen claims while they disagree, and where a submitted secret stays behind | WEB-1, WEB-2, WEB-3 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
 | A | [Historical Changelog](#appendix-a-historical-changelog) | Provenance, validation dates, review process meta-observations | — | — |
 | B | [Unified Summary Table](#appendix-b-unified-summary-table) | All pitfalls at a glance, with severity and status | — | — |
@@ -89,12 +89,25 @@ This document serves three audiences. Start here, then go directly to the sectio
 
 ---
 
+### FASTAPI-4: Our 422 responses echo the request body
+
+**The Flaw:** `validation_exception_handler` in `main.py` returns `exc.errors()`, as FastAPI does by default, and every Pydantic error entry carries the rejected `input`. For a missing or misnamed field, that input is the **whole body**.
+
+**Why It Matters:** An endpoint that accepts a credential sends it straight back when the client gets a field name wrong. From there it reaches browser consoles, error trackers and proxy logs. `SecretStr` does not help: validation failed before the value was wrapped.
+
+**The Fix:** A router that accepts a credential uses a `route_class` that re-raises `RequestValidationError` with only `type`, `loc` and `msg` of each error. `SecretBodyRoute` in `api/discord_webhook.py` does this. Test with a wrong field name, a wrong type and malformed JSON, and assert on the whole response text.
+
+**Where It Bit Us:** Found and confirmed locally while designing Discord alert delivery (2026-12-22), before any endpoint accepted a secret. Pinned by `tests/api/test_discord_webhook.py`.
+
+---
+
 ### §1.C — Review Checklist
 
 - [ ] **Query-param models use `Annotated[Model, Query()]`, not `Depends(Model)`** — confirm non-scalar fields (e.g. `List[int]`) bind to query params, not the GET body (FASTAPI-1)
 - [ ] **Every filter param the schema accepts is actually applied by the service layer** — known-inert params are explicitly marked in the schema description (FASTAPI-2)
 - [ ] **Clients call schema paths verbatim, including trailing slashes** — the openapi-fetch `baseUrl` owns the `/api/v1` prefix; no bare-path request 307-escapes the proxy (PROXY-1)
 - [ ] **Response-schema optionality is at least as permissive as the column, which is at least as permissive as the upstream `required` array** — a stricter response field 500s the entire page a NULL lands on, not just its row (FASTAPI-3)
+- [ ] **A router that accepts a credential strips `input` from its validation errors** — the app's 422 handler echoes the request body (FASTAPI-4)
 
 ---
 
@@ -196,6 +209,20 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 ---
 
+### SQLA-6: Two statements that each change several rows of one table can deadlock
+
+**The Flaw:** Writing `UPDATE ... WHERE user_id = :id` in one place and `UPDATE ... WHERE id IN (...)` in another, and assuming that single statements cannot deadlock. PostgreSQL locks rows in whatever order the query plan reads them. Two statements with different plans, or one transaction that updates the same rows in two groups, take the locks in different orders.
+
+**Why It Matters:** Each ends up holding a row the other needs, and after a second PostgreSQL kills one of them. The victim is arbitrary: here it was usually a user's request, which returned a 500, and sometimes a background job's record of work it had already done outside the database, which it would then have done again. Tests pass, because they run one statement at a time and small tables are read in insertion order, which looks like id order.
+
+**The Fix:** Lock first, in one order. For `notifications`, use `locked_notification_ids(...)` from `services/notification_locks.py` inside the statement: `Notification.id.in_(locked_notification_ids(<conditions>))` selects the rows `ORDER BY id FOR NO KEY UPDATE`. A transaction with several such statements must lock the union of their rows before the first. Across tables, keep one order too; for Discord delivery it is user, webhook, notifications.
+
+Test the order, not the absence of a deadlock: give rows ids that run against their order on disk, hold a lock on the middle one from a second connection, start the statement, and check with `SKIP LOCKED` that only the higher ids are still free (`tests/services/test_notification_locks.py`). That fails every time when the order is wrong, while a race fails now and then.
+
+**Where It Bit Us:** "Mark all read" against the recording of Discord deliveries (2026-12-22). Found by a security review before release, which got 22 deadlocks in 400 forced rounds.
+
+---
+
 ### §2.C — Review Checklist
 
 - [ ] **Pagination over a one-to-many join paginates distinct parent IDs, not duplicated joined rows** — grouped subquery with aggregate-based ordering; page entities re-loaded and restored to the ID order (SQLA-1)
@@ -203,6 +230,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **`ON CONFLICT` against a partial unique index restates the index predicate** — `index_where=` matches the index's `WHERE`, and every indexed column is non-NULL on insert (Postgres NULLs never conflict) (SQLA-2)
 - [ ] **No log site renders a SQLAlchemy exception with an unscrubbed `str()`** — the engine sets `hide_parameters=True`, and any redaction claim is tested against the whole record with a real `StatementError` carrying the value as a bind (SQLA-4)
 - [ ] **Every enrichment-derived column in an upsert row decides what NULL means on conflict** — maintained-elsewhere columns are absent from the row, re-derived-each-run columns are in `preserve_on_null` (COALESCE keeps the stored value), and only genuinely clearable columns keep plain copy semantics (SQLA-5)
+- [ ] **A statement that changes several rows other code also changes takes its locks in one order** — `locked_notification_ids` for `notifications`; a transaction with several such statements locks the union first (SQLA-6)
 
 ---
 
@@ -422,6 +450,65 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Stands:** **Open, not urgent.** We send `2026-07-21`, where every route is still served. CCP has published no end date for older compatibility dates; its [versioning post](https://developers.eveonline.com/blog/changing-versions-v42-was-getting-out-of-hand) of 2025-07-10 says only that "we will aim to maintain at least one year's backwards compatibility", with exceptions announced separately. The monitor's snapshot records the six affected endpoints as absent in its newest view only, and `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a date bump ever carries that absence into the view we depend on.
 
+### ESI-6: A contract's `price` is not what it costs when the contract also requests items
+
+**The Flaw:** An item exchange can ask for items as well as ISK. ESI reports the ISK in `price` on the contract and the items as rows of the separate items route with `is_included: false`, so nothing on the contract itself says the price is partial. Code that reads `price` alone, or that correctly restricts itself to offered items and stops there, states half of the cost as if it were all of it.
+
+**Why It Matters:** The error favours the trap. A contract offering an Orca for 1 ISK plus 494 PLEX is the cheapest Orca on a price sort and passes every max-price check, so the worst offer on the market is presented as the best one, in the list and in a watcher's alert.
+
+**The Fix:**
+*   Wherever a contract's price is shown or sent, say when it also requests items. API clients read `requested_item_row_count`; backend code uses a correlated EXISTS on `is_included = false` (`watchlist_matcher._requests_items`), not a second join, which would multiply rows (SQLA-3).
+*   State the fact, not the count: one row can hold 494 PLEX, so "+ 1 item" understates it.
+*   Keep "none requested" apart from "not known". A contract whose items are not fetched has no rows of either kind, and `requested_item_row_count` is NULL for it rather than 0.
+*   Treat a price comparison as a separate decision. Sorting, max-price filters and watchlist bounds still compare the ISK figure only.
+
+**Where It Bit Us:** The contract list and the watchlist alerts, found on a live contract on 2026-12-22. F008 Criterion 6.3 already required requested items to be summarized separately, but only the "never merged" half was built: every derived field excluded them and none reported them.
+
+### ESI-7: A paged ESI list can change between two of its pages
+
+**The Flaw:** ESI replaces a paged list as a whole when it expires. A client that is part-way through then reads the remaining pages from a different list. Every page still answers 200, and `X-Pages` usually does not change. Reading an empty page, a 404 or a 204 as "the end" has the same effect: a short list that looks complete.
+
+**Why It Matters:** Ingestion treats absence as information: `still_listed_by_esi()` takes a contract missing from its region's newest sweep as delisted and hides it. The public contract list is ordered by `contract_id`, so when a contract on an early page sells, everything after it moves up one place, and the first contract of the next page moves onto a page already read. It is skipped, and a live listing leaves the site with no error anywhere. Expiry comes every 1800 s and scheduled runs every 3600 s, so a process that starts at a bad moment can meet the same expiry every hour.
+
+**The Fix:**
+*   Return the whole list or raise. Match every page's `Last-Modified` and `X-Pages` to page 1, and start again on a mismatch. A page that page 1 promised and that is empty, 404, 204 or 304 is a mismatch, not the end.
+*   Do not begin a multi-page read just before expiry; wait it out. Take the time left from the response's own headers (ESI-2), never from the local clock.
+*   Fail the region, not the check, when the pages never agree. A failed region is not restamped, so its contracts stay visible, and the run is recorded as partial or failed.
+*   Treat a repeated `contract_id` as a mismatch, never as a copy to drop. If a page is served twice, every header agrees and the repeats are the only sign that another page is missing.
+*   Do not stand in for a missing `Last-Modified` with a comparison of `Date` and expiry. A lifetime shorter than the read, or an `Age` counted twice, fails a healthy list every time. `ESIClient.get_public_contracts` logs a warning on every multi-page sweep without the header. A refresh during such a sweep can go unnoticed.
+
+**Where It Bit Us:** Found by review on 2026-12-22, before anyone traced a missing contract to it. Two live reads across an expiry that day both mixed generations. In The Forge, pages 1 to 20 came from one and 21 to 32 from the next. In a four-page region, pages 1 and 2 came from 15:05:44 and pages 3 and 4 from 15:35:44, with `X-Pages: 4` throughout. The new list was served on every page tried within three seconds of expiry. Fixed in `core/esi_client_class.py` (`_sweep_region`).
+
+### ESI-9: An httpx timeout limits each read, not the whole call
+
+**The Flaw:** `httpx.AsyncClient(timeout=20)` allows 20 s for each connect, read and write. A server that sends one byte every 19 s never meets it, so one request can run for hours. The retries, backoff and `Retry-After` waits built on top add to that, and none of them knows how long the caller can wait.
+
+**Why It Matters:** Ingestion is one job behind one lock. A single trickling response holds it past the lock's TTL and past the next scheduled run, while the site serves stale contracts. For a user request the same response holds the connection open for as long as ESI likes.
+
+**The Fix:**
+*   Give the work a `Deadline` (`core/deadline.py`) and let `ESIClient` apply it. `_send` puts `asyncio.timeout` around the whole attempt, and `_sleep` refuses a wait that would end too late. Do not call `asyncio.sleep` or the HTTP client directly in that class.
+*   Treat `ESIDeadlineExceededError` as "nothing learned", never as a failed or empty answer. Leave what was stored for that contract alone, and do not write a half-looked-up row over it.
+*   Keep time back for the steps that make earlier work worth storing. Items are useless without their type lookups, so item fetching stops first.
+*   Database and Valkey calls are outside the deadline. Give them their own limits if they need one.
+
+**Where It Bit Us:** Found by review while planning the ingestion governor on 2026-12-22, and reproduced against a local server that sent one byte every 50 ms: with a 0.5 s httpx timeout the request ended only when the deadline cut it off. No production incident has been traced to it.
+
+### ESI-10: ESI's responses disagree about how many errors are left
+
+**The Flaw:** `X-Esi-Error-Limit-Remain` looks like one number for our address, but consecutive responses disagree about it, as if ESI's servers counted separately. Code that keeps the latest value lets a high figure hide a low one.
+
+**Why It Matters:** Past 100 errors in a minute ESI answers 420 on every route, according to its documentation. The error budget is shared by ingestion and user requests, so ingestion can make a watchlist add fail.
+
+**The Fix:**
+*   Keep the **lowest** figure reported within one window. `EsiGovernor` (`core/esi_governor.py`) does this; do not read the headers anywhere else.
+*   Tell windows apart by when they end. They are fixed clock minutes and `X-Esi-Error-Limit-Reset` counts down to the next one, rounded up to whole seconds. A response can arrive after the next minute has begun: ignore it. Within one window keep the earliest end, because a slow response makes its window seem to end later than it does.
+*   Do not hold back healthy requests because the figure is low. Render shares our outbound addresses with other services, so the errors may not be ours, and a successful request costs no budget. Limit the errors we cause, and let the reported figure stop only a kind of request that has itself failed in that window.
+*   Send every request through `ESIClient._send`, so that it is both counted and held back.
+*   A 420 has no `Retry-After`. Wait for `X-Esi-Error-Limit-Reset`; retrying sooner is refused again.
+*   Treat `ESIBudgetExhaustedError` as "not asked", like a deadline: it says nothing about the contract or type.
+
+**Where It Bit Us:** Found while building the governor on 2026-12-22, before release. Within 10 seconds of one window, live responses reported 98, 99 and 100 left, in no order. The cause is not certain: ESI's servers may count separately, or the requests may have left from different addresses. CCP documents neither. The plan had said to store the latest figure, and to stop enrichment at 50 left; a simulation of others spending 60 errors a minute then fetched 35 of 230 healthy contracts in a run. A lower floor only moved the problem: with others at 90, a region sweep of 10 s ran into its deadline at 2661 s.
+
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
 **The Flaw:** `Number('   ')` is `0`. A junk filter written as `typeof v === 'string' && v !== '' ? Number(v) : NaN` therefore lets a whitespace-only value through as a legitimate zero. Where 0 is itself a valid value for the field — every numeric query param here: `min_price`, `max_price`, `min_runs`, `min_me`, `min_te` and their maxima — nothing downstream can tell the accident from a deliberate zero.
@@ -431,6 +518,18 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 **The Fix:** Trim before the emptiness check, not just compare against `''` — `typeof v === 'string' ? v.trim() : v`, then test that for emptiness. Valid input is unaffected, since `Number(' 5 ')` was already 5. Fix it in the one shared coercion helper rather than per field, because every numeric param shares the trap.
 
 **Where It Stands:** **Resolved** in `app/frontend/web/src/features/contracts/filters.ts` (`toNumber`), 2026-08-10. Found while closing a coverage row that listed `'abc'`, `''` and `Infinity` — all three already passed; whitespace was the fourth shape and the only one that failed. Pinned by a parametrized case per shape, since each fails the coercion by a different route.
+
+### HTTPX-1: httpx logs the full URL of every request at INFO
+
+**The Flaw:** httpx logs `HTTP Request: POST <full URL> "HTTP/1.1 200 OK"` at INFO, which is our production level. Where the URL itself is the credential, as with a Discord webhook, every successful request writes the secret to the logs.
+
+**Why It Matters:** No code of ours logs the value, so review finds nothing. Wherever logs are shipped (Alloy sends ours to Grafana Cloud), the secret goes too. The same URL is in the text of `httpx.HTTPStatusError` and in the repr of `httpx.Request`, so a traceback leaks it as well.
+
+**The Fix:** Two layers, both in `core/logging.py`: `DiscordRequestFilter` drops httpx's lines for that host, and `RedactingFormatter` removes tokens from every rendered line, tracebacks included. uvicorn's own handlers must be wrapped too, because they bypass the root logger. The caller avoids `raise_for_status` and never attaches the exception to its result. For a new service with a secret in its URL, extend both layers. Do not raise httpx's log level: operators use the ESI request lines.
+
+**Where It Bit Us:** Confirmed locally while designing Discord alert delivery (2026-12-22), before anything was sent. Pinned by `tests/core/test_logging.py` and `tests/services/test_discord_sender.py`. Pairs with SQLA-4 (a SQLAlchemy error carries bind values into `str()`) and testing-pitfalls TEST-12 (mutation-verify each layer).
+
+---
 
 ### §4.C — Review Checklist
 
@@ -447,6 +546,11 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A conclusion about what ESI does or does not offer is drawn from a spec fetched with an explicit `X-Compatibility-Date`** — a header-less fetch answers for the oldest published date, currently 2020-01-01 (ESI-4)
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
+- [ ] **Every place that shows, sends or compares a contract's price accounts for requested items** — the ISK figure is only part of the cost when any item row has `is_included = false` (ESI-6)
+- [ ] **A multi-page ESI read returns one whole generation or raises** — pages matched by `Last-Modified` and `X-Pages`, no repeated id, and no empty, 404, 204 or 304 page read as the end — wherever absence from the list means something (ESI-7)
+- [ ] **Every new ESI call and wait goes through `ESIClient._send` and `_sleep`**, and a call stopped by its deadline leaves stored data as it was (ESI-9)
+- [ ] **ESI's error-limit headers are read only by `EsiGovernor`**, which keeps the lowest figure of each window (ESI-10)
+- [ ] **A request whose URL contains a secret goes through both log-redaction layers** — httpx logs full URLs at INFO by itself (HTTPX-1)
 
 ---
 
@@ -534,6 +638,18 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 
 ---
 
+### DEPLOY-8: `scheduler.shutdown()` does not wait, so a deploy kills a job before it can clean up
+
+**The flaw:** APScheduler's `AsyncIOScheduler.shutdown()` only arranges for running jobs to be cancelled, and returns at once, even with `wait=True`. uvicorn ends the process as soon as the application's shutdown code returns. A job's `except CancelledError` and `finally` blocks therefore never finish: its Valkey lock stays held, its outcome is not recorded, and the next process skips its first run.
+
+**Why it matters:** the leaked lock lasts until its TTL, 65 minutes for ingestion. Every deploy that interrupted a run cost the following run too, with one "already running" warning as the only sign.
+
+**The fix:** stop the scheduler through `stop_scheduler` (`core/scheduler.py`), which waits up to 10 s for the running jobs. Every job entry point in `services/scheduled_jobs.py` needs the `@_awaited_on_shutdown` decorator, or shutdown does not know about it.
+
+**How to test it:** a test that cancels a task and then awaits it proves only that the cleanup code is right. Go through the application's lifespan, as `test_the_application_waits_for_its_running_job_before_it_exits` does, or send SIGTERM to a real server.
+
+---
+
 ### §5.C — Review Checklist
 
 - [ ] **`DATABASE_URL` reaches the engine driver-qualified** — the Settings validator normalizes `postgresql://`; no code assumes the platform sends `+asyncpg` (DEPLOY-1)
@@ -543,6 +659,7 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 - [ ] **`alembic heads` prints exactly one revision** — work split across parallel tasks authored its schema changes as a single migration up front, rather than one per task (DEPLOY-5)
 - [ ] **The backend lock was audited directly (OSV or pip-audit over a `pdm export`), not inferred clean from Dependabot** — Dependabot does not index `pdm.lock`, so its silence covers only the npm tree (DEPLOY-6)
 - [ ] **The rollback target contains every migration already applied to production** — a rollback runs `alembic upgrade head` first and aborts on a revision it cannot find (DEPLOY-7)
+- [ ] **Every scheduled job is one that shutdown waits for** — a job without `@_awaited_on_shutdown` is killed mid-cleanup by a deploy and leaves its lock held (DEPLOY-8)
 
 ---
 
@@ -601,12 +718,25 @@ Two habits that make the class visible before production does: when adding a for
 
 ---
 
+### WEB-3: React and TanStack Query keep a submitted secret after the form is done with it
+
+**The Flaw:** Two defaults keep a copy of whatever a form submits. TanStack Query stores a mutation's `variables` in the mutation cache, and `gcTime: 0` does not prevent it: collection starts only once no component observes the mutation, and the form that called `useMutation` is observing it. React mirrors a controlled input's value into the DOM's `value` attribute, `type="password"` included, so it is in `innerHTML`.
+
+**Why It Matters:** Clearing the input looks like it removes the secret, and the screen agrees. The copies are still there for anything that serialises the cache or the DOM: error trackers, session replay, a cache persister added later.
+
+**The Fix:** Pass the mutation a way to read the value, not the value (`mutate(() => field.current?.value ?? '')`), and use an uncontrolled input that unmounts on success. Leave off its `name`, so a native form submission cannot put it in the URL. `useSaveDiscordWebhook` and `DiscordWebhookCard` show both.
+
+**Where It Bit Us:** The Discord settings card (2026-12-22). The plan prescribed `gcTime: 0`; reading the library's behaviour showed it would not have worked. The tests check both caches during the request, after success and after failure, and fail when the URL is passed as the variable or the input is controlled.
+
+---
+
 ### §6.C — Review Checklist
 
 - [ ] **Anything that describes the rows is derived from the response, not from live URL state** — column sets, units, labels, and empty-state copy come off the query result; only the user's own selection state reads the URL (WEB-1)
 - [ ] **Every formatter is checked against both ends of its value's real range, and a rounded-down zero is distinguishable from a measured one** — a formatter borrowed from another quantity renders a specific wrong number, not a blank (WEB-2)
 - [ ] **A newly-varying derived value was audited at its existing read sites** — a value that used to be constant has read sites nobody checked, because until now they could not be wrong (WEB-1)
 - [ ] **The in-flight window has a test** — one lane holds a response open across the transition rather than asserting only the settled states on either side (WEB-1)
+- [ ] **A submitted credential is never a mutation variable or a controlled input's value** — both keep a copy after the form clears (WEB-3)
 
 ---
 
@@ -634,9 +764,37 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 
 # Appendix A: Historical Changelog
 
+## 2026-12-22 — ESI-10 added: ESI's responses disagree about how many errors are left
+
+- Added ESI-10. Found by reading the live headers while building the ingestion governor, which avoids it from the start.
+
+## 2026-12-22 — DEPLOY-8 added: a deploy kills a job before it can clean up
+
+- Added DEPLOY-8. An independent review of the ingestion deadlines stopped a real server mid-run with SIGTERM. Eight times out of eight the lock stayed held and nothing was recorded, although every cancellation test passed: they awaited the cancelled task, which production never did.
+
+## 2026-12-22 — ESI-9 added: an httpx timeout limits each read, not the whole call
+
+- Added ESI-9. Found while planning the ingestion governor. Fixed by the same plan's deadline slice.
+
+## 2026-12-22 — ESI-7 added: a paged list can change between two of its pages
+
+- Added ESI-7. Found while planning the ingestion governor and confirmed by two live reads across an expiry. Fixed by the same plan's region-sweep slice.
+
+## 2026-12-22 — SQLA-6 added: multi-row updates deadlock without a lock order
+
+- Added SQLA-6. A security review of the Discord delivery branch forced "mark all read" to run against the recording of deliveries and got deadlocks. Every path that changes several notifications now locks them by ascending id, the matcher's prune included.
+
+## 2026-12-22 — FASTAPI-4, HTTPX-1 and WEB-3 added: places a pasted secret survives
+
+- All three come from Discord alert delivery, the first feature where a user pastes a credential. The first two were live behaviour with nothing secret to expose yet. WEB-3 was found while building the settings card.
+
 ## 2026-12-22 — DEPLOY-7 added: a rollback cannot go back past an applied migration
 
 - Added DEPLOY-7. Recorded pre-emptively. Two independent plan reviews on the same day found the same mistake, one in the ingestion topology plan and one in the static data migration plan: each promised a rollback to the previous SHA for a change that carried a migration.
+
+## 2026-12-22 — ESI-6 added: a contract's price is partial when it also requests items
+
+- Added ESI-6. It earned an entry because the same omission was made independently in two places, the list and the alert text, and each new surface that quotes a price can repeat it.
 
 ## 2026-12-22 — ESI-5 added: static universe lookups removed at compatibility date 2026-11-19
 
@@ -770,6 +928,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | FASTAPI-1 | `Depends(Model)` sends list fields to the GET body | HIGH | VALIDATED | API & Request Binding |
 | FASTAPI-2 | Declared-but-unimplemented filter params ship dead controls | MEDIUM | UNIMPLEMENTED | API & Request Binding |
 | FASTAPI-3 | Response schema stricter than its column 500s the whole page | HIGH | VALIDATED | API & Request Binding |
+| FASTAPI-4 | 422 responses echo the request body, credentials included | HIGH | VALIDATED | API & Request Binding |
 | PROXY-1 | Trailing-slash 307 escapes a prefix-rewriting proxy | MEDIUM | VALIDATED | API & Request Binding |
 | SQLA-1 | Paginating a joined query paginates joined rows | HIGH | VALIDATED | Data & Persistence |
 | SQLA-2 | ON CONFLICT vs a partial unique index needs index_where | HIGH | VALIDATED | Data & Persistence |
@@ -791,6 +950,11 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-3 | ESI omits fields rather than sending falsy values; `== False` matches nothing | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-4 | No `X-Compatibility-Date` pins the client to the oldest published date | MEDIUM | VALIDATED | External Integrations (ESI) |
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
+| ESI-6 | A contract's `price` is not what it costs when the contract also requests items | HIGH | VALIDATED | External Integrations (ESI) |
+| ESI-7 | A paged ESI list can change between two of its pages | HIGH | VALIDATED | External Integrations (ESI) |
+| ESI-9 | An httpx timeout limits each read, not the whole call | HIGH | VALIDATED | External Integrations (ESI) |
+| ESI-10 | ESI's responses disagree about how many errors are left | MEDIUM | VALIDATED | External Integrations (ESI) |
+| HTTPX-1 | httpx logs full request URLs at INFO, so a secret in a URL leaks by default | HIGH | VALIDATED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |
@@ -798,7 +962,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-5 | Parallel tasks each authoring a migration leave two alembic heads; `upgrade head` aborts the deploy | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | DEPLOY-6 | Dependabot does not index pdm.lock; backend deps need a direct OSV/pip-audit pass | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-7 | Rolling back to a SHA that lacks an applied migration aborts the deploy with the faulty code live | HIGH | UNIMPLEMENTED | Deployment & Platform |
+| DEPLOY-8 | APScheduler's shutdown does not wait for cancelled jobs, so a deploy leaves their locks held | HIGH | VALIDATED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
+| WEB-2 | A formatter borrowed from another quantity rounds a measurement into a false claim | MEDIUM | VALIDATED | Frontend State & Rendering |
+| WEB-3 | React and TanStack Query keep a submitted secret after the form clears | MEDIUM | VALIDATED | Frontend State & Rendering |
 | ORCH-1 | Analysis Dispatches Must Persist Findings | HIGH | VALIDATED | Orchestration |
 
 Severity levels: `CRITICAL` (production data loss / security), `HIGH` (correctness bug under predictable conditions), `MEDIUM` (correctness bug under edge cases), `LOW` (cleanliness / clarity / dev-loop hazard).

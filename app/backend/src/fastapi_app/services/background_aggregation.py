@@ -1,8 +1,10 @@
 import asyncio
 import json
 import logging
+import time
 import uuid
-from contextlib import asynccontextmanager, AbstractAsyncContextManager
+from collections import Counter
+from contextlib import asynccontextmanager, contextmanager, AbstractAsyncContextManager
 from typing import Iterable, Iterator, List, Callable  # Added Callable
 from datetime import datetime, timezone
 
@@ -11,9 +13,18 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings  # Settings type for hinting
+from ..core.deadline import Deadline
 from ..core.esi_client_class import ESIClient  # ESIClient class for type hint
-from ..core.exceptions import ESINotModifiedError  # Restored ESINotModifiedError
-from ..core.metrics import contracts_skipped_total, last_ingest_success_timestamp
+from ..core.exceptions import ESIRequestFailedError, ESIWorkStoppedError
+from ..core.metrics import (
+    ITEM_FETCH_RESULTS,
+    contracts_skipped_total,
+    ingest_contract_item_fetches_total,
+    ingest_items_fetched_total,
+    ingest_run_duration_seconds,
+    ingest_stage_duration_seconds,
+    last_ingest_success_timestamp,
+)
 
 from ..db import AsyncSessionLocal
 from ..models.contracts import Contract, ContractItem, EsiTaxonomyCache  # Models
@@ -30,6 +41,13 @@ AGGREGATION_LOCK_KEY = "hangar-bay:aggregation:lock"
 # still holds the lock when the overlapping tick fires, and the margin keeps it held
 # through that tick's acquisition attempt.
 AGGREGATION_LOCK_TTL_MARGIN_SECONDS = 300
+# The most of the scheduler interval that a run may spend on ESI. What is left covers its
+# database work, so that a run normally ends before the next one is due.
+MAX_RUN_BUDGET_SHARE_OF_INTERVAL = 0.75
+# Item fetching stops this long before the run's deadline, or a third of the run's budget
+# before it if that is less. Items are worth storing only once their types are looked up,
+# which comes afterwards.
+ITEM_FETCH_RESERVE_SECONDS = 300
 # Freshness record for the last aggregation run (design spec §8.2): JSON
 # {finished_at, outcome, regions_ok, regions_failed, last_success_at}, no TTL —
 # overwritten each run; lost on cache restart, which self-heals within one tick.
@@ -73,13 +91,12 @@ NPC_STATION_ID_MIN = 60_000_000
 NPC_STATION_ID_MAX = 64_000_000
 
 # Bump to re-queue every contract for re-enrichment after an enrichment-logic fix.
-# Runbook for a bump: the next run is a one-off full-corpus resweep (~80 min at a
-# ~46k corpus), which outlives the aggregation lock TTL — the "Aggregation lock
-# token mismatch on release" warning at its end is expected then, not a concurrency
-# incident. What actually serializes runs is APScheduler's max_instances=1, safe
-# while a run stays under 2x the scheduler interval — so don't deploy again or
-# scale out mid-resweep, and re-derive that margin before shortening
-# AGGREGATION_SCHEDULER_INTERVAL_SECONDS.
+# Runbook for a bump: the resweep of the whole corpus (~80 min of fetching at ~46k
+# contracts) spans several runs, because each one stops at its ESI budget and commits what
+# it has. Expect a warning per run naming how many contracts are left, and a queue depth
+# that falls from run to run. Contracts are taken in the order ESI lists them, oldest
+# first, so one listed during the resweep waits its turn. Deploying mid-resweep costs
+# only the run it interrupts.
 ENRICHMENT_VERSION = 2
 
 
@@ -88,6 +105,29 @@ def _chunk_ids(ids: Iterable[int]) -> Iterator[list[int]]:
     id_list = list(ids)
     for start in range(0, len(id_list), UPDATE_ID_CHUNK_SIZE):
         yield id_list[start : start + UPDATE_ID_CHUNK_SIZE]
+
+
+@contextmanager
+def _stage(name: str) -> Iterator[None]:
+    """Record how long one stage of a run took, whether it finished or raised.
+
+    Logged as well as observed because production has no metrics scraper: the log is
+    where these timings can be read.
+    """
+    started_at = time.perf_counter()
+    try:
+        yield
+    finally:
+        duration = time.perf_counter() - started_at
+        ingest_stage_duration_seconds.labels(name).observe(duration)
+        logger.info("Ingest stage finished: stage=%s duration=%.1fs", name, duration)
+
+
+def _failed_item_fetch_result(error: Exception) -> str:
+    """Whether ESI refused the contract itself ("gone") or the fetch simply failed."""
+    if isinstance(error, ESIRequestFailedError) and error.status_code in (403, 404):
+        return "gone"
+    return "failed"
 
 
 class MalformedContractDate(ValueError):
@@ -189,7 +229,7 @@ def _collect_resolvable_ids(contracts: List[dict]) -> list[int]:
 
 
 async def _resolve_esi_objects(
-    fetch: Callable, obj_ids: Iterable[int], kind: str
+    fetch: Callable, obj_ids: Iterable[int], kind: str, stopped_ids: set[int] | None = None
 ) -> dict[int, dict]:
     """Fan single-object ESI lookups out under bounded concurrency, dropping failures.
 
@@ -199,13 +239,22 @@ async def _resolve_esi_objects(
     degrades to an absent entry rather than killing the run; gather never sees an
     exception. An absent id means "could not resolve", which callers must not conflate
     with a resolved falsy value.
+
+    stopped_ids, when given, is filled with the ids that a limit of our own kept from
+    being looked up. They are absent from the result like any failure, but nothing was
+    learned about them. A cached id still resolves after the limit is reached.
     """
+    if stopped_ids is None:
+        stopped_ids = set()
     semaphore = asyncio.Semaphore(ENRICHMENT_CONCURRENCY)
 
     async def _resolve(obj_id: int) -> tuple[int, dict | None]:
         async with semaphore:
             try:
                 payload = await fetch(obj_id)
+            except ESIWorkStoppedError:
+                stopped_ids.add(obj_id)
+                return obj_id, None
             except Exception as e:
                 logger.warning(f"{kind} resolution failed for {kind.lower()} {obj_id}: {e}")
                 return obj_id, None
@@ -220,6 +269,11 @@ async def _resolve_esi_objects(
         return obj_id, None
 
     results = await asyncio.gather(*(_resolve(obj_id) for obj_id in obj_ids))
+    if stopped_ids:
+        logger.warning(
+            "%s resolution stopped with %s of %s ids left.",
+            kind, len(stopped_ids), len(results),
+        )
     return {obj_id: payload for obj_id, payload in results if payload is not None}
 
 
@@ -314,9 +368,8 @@ def _build_contract_rows(
     A contract whose REQUIRED dates cannot be parsed is dropped from the batch rather
     than taking the batch with it. `_fetch_regions` concatenates every page of every
     configured region before a single call here, so an exception escaping this function
-    discards the whole run's ingest — and because the ETag validator is stored at fetch
-    time and a 304 serves the cached body back, the same contract would re-fail every
-    run for as long as it stayed listed, which for a public contract is up to two weeks.
+    discards the whole run's ingest — and the same contract would re-fail every run for
+    as long as it stayed listed, which for a public contract is up to two weeks.
     Skips are counted and named (see MalformedContractDate) so the loss is visible.
     """
     seen_at = seen_at or datetime.now(timezone.utc)
@@ -378,7 +431,7 @@ def _build_one_contract_row(
             # is_ship_contract, item_processing_status and enrichment_version are
             # deliberately ABSENT: they are maintained by item enrichment, and the
             # upsert copies every mapped column on conflict — including them here
-            # decayed ship flags to False whenever items were ETag-304'd and
+            # decayed ship flags to False whenever a re-sighted contract
             # skipped re-enrichment, and would likewise reset a stamped
             # enrichment_version to 0 on every re-sighting, re-queueing the corpus
             # forever. Column defaults cover fresh inserts.
@@ -408,6 +461,17 @@ class ContractAggregationService:
         # self.cache = cache # Removed cache client attribute
         self.esi_client = esi_client
         self.settings = settings  # Assign the injected settings
+        # When the current run must be done with ESI. None until the first run, which sets
+        # no limit. A finished run's deadline stays until the next run replaces it. Kept
+        # here as well as on the client, whose deadline moves during the run.
+        self._run_deadline: Deadline | None = None
+        # Contracts whose items are stored as this process's ENRICHMENT_VERSION reads them
+        # and lack only a type or group lookup that failed. Held in memory rather than on
+        # the row: after a restart each is fetched once more, and nothing stored can be
+        # wrong about which version fetched it. _unresolved_after_run is what this becomes
+        # if the run in progress commits.
+        self._awaiting_lookups: set[int] = set()
+        self._unresolved_after_run: set[int] = set()
 
     def _lock_ttl_seconds(self) -> int:
         """Mutual-exclusion window for one aggregation run: the scheduler interval
@@ -418,6 +482,39 @@ class ContractAggregationService:
             self.settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS
             + AGGREGATION_LOCK_TTL_MARGIN_SECONDS
         )
+
+    def _run_budget_seconds(self) -> float:
+        """How long one run may spend on ESI. Clamped, because refusing a bad setting at
+        startup would take the site down with it. Zero or less leaves only the clamp: taken
+        literally it would stop ingestion for good."""
+        longest = (
+            MAX_RUN_BUDGET_SHARE_OF_INTERVAL
+            * self.settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS
+        )
+        budget = self.settings.AGGREGATION_RUN_BUDGET_SECONDS
+        return min(budget, longest) if budget > 0 else longest
+
+    def _start_run_deadline(self) -> None:
+        """Give the run that is starting its own ESI allowance."""
+        self._run_deadline = Deadline.after(self._run_budget_seconds())
+        self.esi_client.deadline = self._run_deadline
+
+    @contextmanager
+    def _item_fetch_deadline(self) -> Iterator[None]:
+        """Hold ESI calls to the earlier deadline that item fetching has, for one block.
+
+        Moving the client's own deadline is what keeps the reserve whole. A check between
+        contracts would let one slow contract use up the time kept for type lookups.
+        """
+        if self._run_deadline is None:
+            yield
+            return
+        reserve = min(ITEM_FETCH_RESERVE_SECONDS, self._run_budget_seconds() / 3)
+        self.esi_client.deadline = self._run_deadline.earlier_by(reserve)
+        try:
+            yield
+        finally:
+            self.esi_client.deadline = self._run_deadline
 
     @asynccontextmanager
     async def _concurrency_lock(self):
@@ -432,9 +529,14 @@ class ContractAggregationService:
         lock_token = uuid.uuid4().hex
         lock_acquired = False
         try:
-            lock_acquired = await redis_client.set(
-                AGGREGATION_LOCK_KEY, lock_token, nx=True, ex=lock_ttl
-            )
+            try:
+                lock_acquired = await redis_client.set(
+                    AGGREGATION_LOCK_KEY, lock_token, nx=True, ex=lock_ttl
+                )
+            except asyncio.CancelledError:
+                # The lock may have been granted without the reply being read.
+                await redis_client.eval(_RELEASE_LOCK_LUA, 1, AGGREGATION_LOCK_KEY, lock_token)
+                raise
             if not lock_acquired:
                 logger.warning("Contract aggregation job is already running. Skipping this run.")
                 # Do not raise here, allow the finally to close the client, then re-raise or return
@@ -488,29 +590,42 @@ class ContractAggregationService:
     async def _fetch_regions(self, region_ids: List[int]) -> tuple[List[dict], int, int]:
         """Fetch public contracts for each region, returning (contracts, ok, failed).
 
-        The counters feed the freshness record: a 304 counts as CHECKED OK (ESI
-        answered healthily and our data is already current), while a fetch error
-        isolates that one region without aborting the others.
+        The counters feed the freshness record. A region is ok only when its whole list
+        was read, which may be an empty one. Anything less is a fetch error, which
+        isolates that one region without aborting the others: it contributes no
+        contracts, so none of its stored ones is restamped and all of them stay listed.
+
+        A region configured twice is read once. A contract that two regions list is kept
+        under the one read first, because one upsert cannot write the same row twice.
         """
         all_contracts_data: List[dict] = []
+        read_contract_ids: set[int] = set()
         regions_ok = 0
         regions_failed = 0
 
-        for region_id in region_ids:
+        for region_id in dict.fromkeys(region_ids):
             try:
                 contracts_page = await self.esi_client.get_public_contracts(region_id)
                 logger.info(f"Fetched {len(contracts_page)} contracts for region {region_id}.")
+                listed = len(contracts_page)
+                contracts_page = [
+                    contract
+                    for contract in contracts_page
+                    if contract["contract_id"] not in read_contract_ids
+                ]
+                if len(contracts_page) != listed:
+                    logger.warning(
+                        "Region %s lists %s contracts already read from another region; "
+                        "each is kept under the region read first.",
+                        region_id, listed - len(contracts_page),
+                    )
+                read_contract_ids.update(c["contract_id"] for c in contracts_page)
                 # ESI contract payloads carry no region; stamp the
                 # fetch region so it survives into the DB (the
                 # region_ids filter reads start_location_region_id).
                 for contract_data in contracts_page:
                     contract_data["_hb_region_id"] = region_id
                 all_contracts_data.extend(contracts_page)
-                regions_ok += 1
-            except ESINotModifiedError:
-                # ESI answered healthily and our data is already
-                # current — a 304 region counts as CHECKED OK.
-                logger.info(f"Contracts for region {region_id} not modified.")
                 regions_ok += 1
             except Exception as e:
                 logger.error(f"Failed to fetch contracts for region {region_id}: {e}", exc_info=True)
@@ -538,9 +653,13 @@ class ContractAggregationService:
 
         try:
             async with self._concurrency_lock() as redis_client:  # Handles concurrent job runs
+                started_at = time.perf_counter()
+                item_fetch_results: Counter[str] = Counter()
                 regions_ok = 0
                 regions_failed = 0
                 ingested_nothing = False
+                commit_state = "not started"
+                self._start_run_deadline()
                 try:
                     # Use the ESIClient as a context manager to ensure its http_client is initialized.
                     async with self.esi_client:
@@ -549,9 +668,10 @@ class ContractAggregationService:
                         async with AsyncSessionLocal() as db_session:  # Obtain a new session for this run
                             logger.info(f"Processing contracts for region IDs: {current_region_ids}")
 
-                            all_contracts_data, regions_ok, regions_failed = await self._fetch_regions(
-                                current_region_ids
-                            )
+                            with _stage("sweep"):
+                                all_contracts_data, regions_ok, regions_failed = await self._fetch_regions(
+                                    current_region_ids
+                                )
 
                             if not all_contracts_data:
                                 logger.info("No new contracts found across all specified regions.")
@@ -560,10 +680,13 @@ class ContractAggregationService:
                                 all_contracts_data = self._apply_dev_limit(all_contracts_data)
 
                                 persisted = await self._process_contracts(
-                                    db_session, all_contracts_data
+                                    db_session, all_contracts_data, item_fetch_results
                                 )
 
+                                commit_state = "interrupted"
                                 await db_session.commit()
+                                commit_state = "done"
+                                self._awaiting_lookups = self._unresolved_after_run
                                 logger.info("Public contract aggregation run finished successfully and changes committed.")
 
                                 # Fetched contracts but stored none: the run ingested
@@ -581,19 +704,43 @@ class ContractAggregationService:
                                         len(all_contracts_data),
                                     )
 
-                    # The shared transaction committed (or completed as a valid
-                    # no-op — the all-304 path); outcome derives from the counters.
+                except asyncio.CancelledError:
+                    # A shutdown. The transaction is stored whole or not at all, and only a
+                    # commit seen to finish counts as stored: one that was interrupted may
+                    # have landed, but claiming so could freshen the staleness clock over
+                    # data that was dropped.
+                    logger.warning(
+                        "Aggregation run cancelled; commit of its database changes: %s.",
+                        commit_state,
+                    )
                     await self._record_run_outcome(
                         redis_client, regions_ok, regions_failed,
-                        forced_failure=ingested_nothing,
+                        started_at=started_at,
+                        item_fetch_results=item_fetch_results,
+                        forced_failure=ingested_nothing or commit_state != "done",
                     )
+                    raise
                 except Exception:
                     # Any processing/commit/top-level abort is a failed run no matter
                     # what the fetch counters say; record while the lock is still held.
                     await self._record_run_outcome(
-                        redis_client, regions_ok, regions_failed, forced_failure=True
+                        redis_client, regions_ok, regions_failed,
+                        started_at=started_at,
+                        item_fetch_results=item_fetch_results,
+                        forced_failure=True,
                     )
                     raise
+                else:
+                    # The shared transaction committed (or completed as a valid
+                    # no-op — no region had any contract); outcome derives from the
+                    # counters. Outside the try, so that a cancellation arriving here
+                    # does not report the run a second time.
+                    await self._record_run_outcome(
+                        redis_client, regions_ok, regions_failed,
+                        started_at=started_at,
+                        item_fetch_results=item_fetch_results,
+                        forced_failure=ingested_nothing,
+                    )
 
         except ConcurrencyLockError:
             # This is expected if another job is running, so we just log and return.
@@ -609,19 +756,44 @@ class ContractAggregationService:
             # If the error was in _concurrency_lock, no db_session was active yet.
             return
 
-    async def _record_run_outcome(self, redis_client, ok: int, failed: int, *, forced_failure: bool = False) -> None:
-        """Write the freshness record (INGEST_LAST_RUN_KEY) and advance the success gauge.
+    async def _record_run_outcome(
+        self,
+        redis_client,
+        ok: int,
+        failed: int,
+        *,
+        started_at: float,
+        item_fetch_results: Counter[str],
+        forced_failure: bool = False,
+    ) -> None:
+        """Report the finished run, write the freshness record (INGEST_LAST_RUN_KEY) and
+        advance the success gauge.
+
+        The run's duration and log line come first and do not depend on the cache. The
+        line carries the item-fetch tally because a failed item fetch never fails the
+        run: were every one of them to fail, the outcome would still read success.
 
         last_success_at survives failure records unchanged so staleness is always
         measured against the last real refresh. A failure of the outcome WRITE itself
         is logged and swallowed — freshness recording must never turn a successful
         ingest into a failed job.
         """
+        if forced_failure:
+            outcome = "failure"
+        else:
+            outcome = "success" if failed == 0 and ok > 0 else ("partial" if ok > 0 else "failure")
+        duration = time.perf_counter() - started_at
+        ingest_run_duration_seconds.labels("aggregation", outcome).observe(duration)
+        logger.info(
+            "Aggregation run finished: outcome=%s duration=%.1fs %s",
+            outcome,
+            duration,
+            " ".join(
+                f"item_fetches_{result}={item_fetch_results[result]}"
+                for result in ITEM_FETCH_RESULTS
+            ),
+        )
         try:
-            if forced_failure:
-                outcome = "failure"
-            else:
-                outcome = "success" if failed == 0 and ok > 0 else ("partial" if ok > 0 else "failure")
             now = datetime.now(timezone.utc).isoformat()
             prior_raw = await redis_client.get(INGEST_LAST_RUN_KEY)
             prior_success = None
@@ -648,10 +820,16 @@ class ContractAggregationService:
             logger.warning("failed to record ingest outcome", exc_info=True)
 
     async def _process_contracts(
-        self, db_session: AsyncSession, contracts: List[dict]
+        self,
+        db_session: AsyncSession,
+        contracts: List[dict],
+        item_fetch_results: Counter[str] | None = None,
     ) -> int:
         """
         Processes a list of contracts, fetches their items, and upserts them using the provided db_session.
+
+        item_fetch_results, when given, is filled in as fetches happen rather than
+        returned, so a run that aborts later can still report the ones it made.
         """
         # Step 1: Collect all unique IDs from the current batch of contracts.
         all_ids_to_resolve = _collect_resolvable_ids(contracts)
@@ -684,22 +862,26 @@ class ContractAggregationService:
         total_contracts = len(contract_values)
         logger.info(f"Upserting {total_contracts} contracts in batches of {batch_size}.")
 
-        for i in range(0, total_contracts, batch_size):
-            batch = contract_values[i:i + batch_size]
-            logger.info(f"Processing batch {i // batch_size + 1}/{(total_contracts + batch_size - 1) // batch_size} ({len(batch)} contracts)")
-            await bulk_upsert(
-                db_session, Contract, batch,
-                preserve_on_null=NAME_COLUMNS_PRESERVED_ON_NULL,
-            )
-            logger.info(f"Successfully upserted batch {i // batch_size + 1}.")
+        with _stage("persist_contracts"):
+            for i in range(0, total_contracts, batch_size):
+                batch = contract_values[i:i + batch_size]
+                logger.info(f"Processing batch {i // batch_size + 1}/{(total_contracts + batch_size - 1) // batch_size} ({len(batch)} contracts)")
+                await bulk_upsert(
+                    db_session, Contract, batch,
+                    preserve_on_null=NAME_COLUMNS_PRESERVED_ON_NULL,
+                )
+                logger.info(f"Successfully upserted batch {i // batch_size + 1}.")
 
         logger.info(f"Finished upserting all {total_contracts} contracts.")
 
         already_enriched = await self._select_already_enriched(db_session, contracts)
+        stored_items = await self._select_items_awaiting_lookups(db_session, contracts)
+        stored_contract_ids = {item["contract_id"] for item in stored_items}
 
-        all_items, processed_contract_ids = await self._fetch_item_rows(
-            contracts, already_enriched
-        )
+        with _stage("fetch_items"), self._item_fetch_deadline():
+            all_items, processed_contract_ids = await self._fetch_item_rows(
+                contracts, already_enriched | stored_contract_ids, item_fetch_results
+            )
         # Counts the EFFECT, not the intent: a skip that silently stopped working still
         # reports what it meant to skip, so the fetched count is what the log has to
         # carry for the run to be verifiable from its output alone.
@@ -707,27 +889,59 @@ class ContractAggregationService:
             f"Fetched items for {len(processed_contract_ids)} contracts "
             f"({len(already_enriched)} skipped as already enriched)."
         )
+        if stored_contract_ids:
+            logger.info(
+                f"Looking up the types of {len(stored_contract_ids)} contracts whose items "
+                "are already stored."
+            )
+        all_items += stored_items
+        processed_contract_ids |= stored_contract_ids
 
         # Enrich items with static type data BEFORE upserting so a single
         # write carries names/categories, and collect which contracts hold an
         # included ship (fills the gap that left is_ship_contract permanently
         # False — "will be updated later" never happened; found during the
         # /impeccable design phase when the ships-only default matched nothing).
-        ship_contract_ids, unresolved_category_contract_ids, group_info = (
-            await self._enrich_items_and_find_ships(all_items)
-        )
+        stopped_contract_ids: set[int] = set()
+        with _stage("enrich"):
+            ship_contract_ids, unresolved_category_contract_ids, group_info = (
+                await self._enrich_items_and_find_ships(all_items, stopped_contract_ids)
+            )
+        if stopped_contract_ids:
+            # Nothing was asked about these types, so nothing was learned that could change
+            # their contracts. Left out entirely, the contracts keep their rows, status and
+            # ship flag, and stay in the re-fetch set.
+            logger.warning(
+                "The items of %s contracts were not stored, because looking up their types "
+                "was stopped; they are tried again next run.",
+                len(stopped_contract_ids),
+            )
+            all_items = [
+                item for item in all_items if item["contract_id"] not in stopped_contract_ids
+            ]
+            processed_contract_ids -= stopped_contract_ids
+            ship_contract_ids -= stopped_contract_ids
+            unresolved_category_contract_ids -= stopped_contract_ids
+        unresolved_contract_ids = unresolved_category_contract_ids | {
+            item["contract_id"] for item in all_items if item["type_name"] is None
+        }
+        self._unresolved_after_run = (
+            self._awaiting_lookups - processed_contract_ids
+        ) | unresolved_contract_ids
+        await self._keep_stored_lookups(db_session, all_items)
         await self._upsert_taxonomy_names(db_session, group_info)
 
-        if all_items:
-            logger.info(f"Preparing to upsert {len(all_items)} contract items in batches.")
-            BATCH_SIZE = ITEM_UPSERT_BATCH_SIZE
-            for i in range(0, len(all_items), BATCH_SIZE):
-                batch_items = all_items[i:i + BATCH_SIZE]
-                logger.info(f"Upserting batch of {len(batch_items)} contract items (items {i + 1}-{i + len(batch_items)} of {len(all_items)}).")
-                await bulk_upsert(db_session, ContractItem, batch_items)
-            logger.info(f"Finished upserting all {len(all_items)} contract items.")
-        else:
-            logger.info("No new contract items to process.")
+        with _stage("persist_items"):
+            if all_items:
+                logger.info(f"Preparing to upsert {len(all_items)} contract items in batches.")
+                BATCH_SIZE = ITEM_UPSERT_BATCH_SIZE
+                for i in range(0, len(all_items), BATCH_SIZE):
+                    batch_items = all_items[i:i + BATCH_SIZE]
+                    logger.info(f"Upserting batch of {len(batch_items)} contract items (items {i + 1}-{i + len(batch_items)} of {len(all_items)}).")
+                    await bulk_upsert(db_session, ContractItem, batch_items)
+                logger.info(f"Finished upserting all {len(all_items)} contract items.")
+            else:
+                logger.info("No new contract items to process.")
 
         for chunk in _chunk_ids(ship_contract_ids):
             await db_session.execute(
@@ -743,7 +957,7 @@ class ContractAggregationService:
             processed_contract_ids,
             all_items,
             ship_contract_ids,
-            unresolved_category_contract_ids,
+            unresolved_contract_ids,
         )
 
         # How many contracts this run actually persisted. The caller needs it to tell a
@@ -799,10 +1013,11 @@ class ContractAggregationService:
         changes, so steady state costs zero station requests. It is also what keeps an
         ESI outage from blanking the filter: the upsert copies every supplied column on
         conflict, so a run that re-resolved from scratch and came back empty would write
-        NULL over every system the site already knew — the same decay that ETag-304s once
-        inflicted on is_ship_contract. Both the start and the end column pair are read
-        back for exactly that reason: a station known only as some contract's destination
-        would otherwise be re-fetched forever, and blanked whenever the fetch failed.
+        NULL over every system the site already knew — the same decay that skipped
+        enrichment once inflicted on is_ship_contract. Both the start and the end column
+        pair are read back for exactly that reason: a station known only as some contract's
+        destination would otherwise be re-fetched forever, and blanked whenever the fetch
+        failed.
         """
         known: dict[int, int] = {}
         for chunk in _chunk_ids(station_ids):
@@ -830,8 +1045,9 @@ class ContractAggregationService:
         version never needs re-fetching. This is what turns a corpus-sized run into a
         churn-sized one. Reads back the status column that enrichment writes; a
         contract at any other status (PENDING_ITEMS from a failed fetch,
-        ENRICHMENT_INCOMPLETE from degraded type resolution) is still re-fetched, so
-        transient failures keep recovering on the next run.
+        ENRICHMENT_INCOMPLETE from degraded type resolution) is tried again, so transient
+        failures keep recovering on the next run. Its items are fetched again too, unless
+        _select_items_awaiting_lookups finds them stored.
         """
         already_enriched: set[int] = set()
         for chunk in _chunk_ids(c["contract_id"] for c in contracts):
@@ -845,8 +1061,62 @@ class ContractAggregationService:
             already_enriched.update(rows.scalars())
         return already_enriched
 
+    async def _select_items_awaiting_lookups(
+        self, db_session: AsyncSession, contracts: List[dict]
+    ) -> list[dict]:
+        """The stored items of the contracts that lack only a type or group lookup.
+
+        Shaped like the rows _fetch_item_rows returns, enrichment columns included, which
+        looking them up again overwrites. This is what keeps a type ESI can never describe
+        from costing an item fetch per contract on every run.
+        """
+        awaiting = {c["contract_id"] for c in contracts} & self._awaiting_lookups
+        items: list[dict] = []
+        for chunk in _chunk_ids(awaiting):
+            rows = await db_session.execute(
+                select(ContractItem.__table__).where(ContractItem.contract_id.in_(chunk))
+            )
+            items.extend(dict(row) for row in rows.mappings())
+        return items
+
+    async def _keep_stored_lookups(
+        self, db_session: AsyncSession, items: list[dict]
+    ) -> None:
+        """Give each item whose type or group lookup failed the values stored for it and its type.
+
+        Without this the upsert would write "could not tell" over an answer. Filled in per
+        failed lookup rather than by keeping every NULL, because a lookup that succeeded may
+        itself answer NULL: a non-ship has no `category`, an unmarketed type no market group.
+        """
+        unresolved = {
+            item["record_id"]: item
+            for item in items
+            if item["type_name"] is None or item["category_id"] is None
+        }
+        for chunk in _chunk_ids(unresolved):
+            rows = await db_session.execute(
+                select(ContractItem.__table__).where(ContractItem.record_id.in_(chunk))
+            )
+            for stored in rows.mappings():
+                item = unresolved[stored["record_id"]]
+                if item["type_id"] != stored["type_id"]:
+                    continue
+                if item["type_name"] is None:
+                    item["type_name"] = stored["type_name"]
+                # Every type has a group, so one without came from no usable answer.
+                if item["group_id"] is None:
+                    item["group_id"] = stored["group_id"]
+                    item["market_group_id"] = stored["market_group_id"]
+                # A category belongs to a group, so it is kept only while the group is the same.
+                if item["category_id"] is None and item["group_id"] == stored["group_id"]:
+                    item["category_id"] = stored["category_id"]
+                    item["category"] = stored["category"]
+
     async def _fetch_item_rows(
-        self, contracts: List[dict], already_enriched: set[int]
+        self,
+        contracts: List[dict],
+        already_enriched: set[int],
+        item_fetch_results: Counter[str] | None = None,
     ) -> tuple[list[dict], set[int]]:
         """Fetch contract items from ESI, returning the item rows and the contract IDs reached.
 
@@ -854,15 +1124,26 @@ class ContractAggregationService:
         processed set and the run continues. Contracts in already_enriched are not
         fetched at all, and are likewise absent from the processed set — the status
         bookkeeping keys off that set, so their existing COMPLETED status stands.
+
+        Each contract asked for its items is counted once, under one of
+        ITEM_FETCH_RESULTS, in the metric and in item_fetch_results when given.
+
+        Stops when the time for item fetching is up, or when ESI's rate limits hold it back
+        for longer than the client will wait. The contracts left over, one whose
+        fetch was cut short included, are neither processed nor counted: they keep their
+        status, and the next run fetches them.
         """
+        if item_fetch_results is None:
+            item_fetch_results = Counter()
         all_items: List[dict] = []
         processed_contract_ids: set[int] = set()
-        for contract in contracts:
-            if contract["type"] not in ITEM_BEARING_CONTRACT_TYPES:
-                continue
-            if contract["contract_id"] in already_enriched:
-                continue
-
+        to_fetch = [
+            contract
+            for contract in contracts
+            if contract["type"] in ITEM_BEARING_CONTRACT_TYPES
+            and contract["contract_id"] not in already_enriched
+        ]
+        for position, contract in enumerate(to_fetch):
             try:
                 items = await self.esi_client.get_contract_items(contract["contract_id"])
                 processed_contract_ids.add(contract["contract_id"])
@@ -892,10 +1173,21 @@ class ContractAggregationService:
                     for i in items
                 ]
                 all_items.extend(item_values)
-            except ESINotModifiedError:
-                logger.info(f"Items for contract {contract['contract_id']} not modified.")
+                # Counted only once the rows are mapped: a row the mapping cannot read
+                # makes this a failed fetch, and must not also have counted as complete.
+                result = "complete" if item_values else "empty"
+                ingest_items_fetched_total.inc(len(item_values))
+            except ESIWorkStoppedError as e:
+                logger.warning(
+                    "Item fetching stopped with %s contracts left for the next run: %s",
+                    len(to_fetch) - position, e,
+                )
+                break
             except Exception as e:
                 logger.error(f"Failed to fetch items for contract {contract['contract_id']}: {e}", exc_info=True)
+                result = _failed_item_fetch_result(e)
+            item_fetch_results[result] += 1
+            ingest_contract_item_fetches_total.labels(result).inc()
 
         return all_items, processed_contract_ids
 
@@ -905,12 +1197,12 @@ class ContractAggregationService:
         processed_contract_ids: set[int],
         all_items: list[dict],
         ship_contract_ids: set[int],
-        unresolved_category_contract_ids: set[int],
+        incomplete_contract_ids: set[int],
     ) -> None:
         """Record per-contract item enrichment outcome on the Contract rows."""
         # item_processing_status must not imply enrichment SUCCESS: a contract
-        # whose type/group resolution failed keeps NULL enrichment (the
-        # graceful-degrade path), so a future consumer trusting 'COMPLETED' would
+        # whose type/group resolution failed keeps NULL or last-known enrichment
+        # (the graceful-degrade path), so a future consumer trusting 'COMPLETED' would
         # skip re-enriching a transiently-failed row. Mark COMPLETED only when every
         # fetched item resolved a type_name AND a category; the rest are
         # ENRICHMENT_INCOMPLETE. An unresolved category is a half-done enrichment
@@ -918,9 +1210,8 @@ class ContractAggregationService:
         # per-category rendering of both contract sides — and stamping it COMPLETED
         # would hand it to the skip, which withholds it from every later run:
         # silently unenriched with no route back.
-        incomplete_contract_ids = {
-            item["contract_id"] for item in all_items if item.get("type_name") is None
-        } | unresolved_category_contract_ids
+        # incomplete_contract_ids records what this run failed to look up. The items
+        # cannot show it, since they carry stored values where a lookup failed.
         # A contract that produced NO items cannot have succeeded: item_exchange and
         # auction contracts always carry at least one item. Excluding it from the
         # COMPLETED set means it is not recorded as successfully enriched, so it
@@ -1061,7 +1352,7 @@ class ContractAggregationService:
     SHIP_CATEGORY_ID = 6  # EVE static category: Ship
 
     async def _enrich_items_and_find_ships(
-        self, item_values: List[dict]
+        self, item_values: List[dict], stopped_contract_ids: set[int] | None = None
     ) -> tuple[set[int], set[int], dict[int, dict]]:
         """Resolve type -> group -> category for fetched items (ESI static data,
         ETag-cached in Valkey, so repeat runs are near-free), enrich the item
@@ -1078,22 +1369,35 @@ class ContractAggregationService:
         not tell" — only the former may clear an existing flag. The third value
         carries the group names and owning categories on to the name cache, which
         would otherwise need a second fan-out over the same ids.
+
+        stopped_contract_ids, when given, is filled with the contracts holding an item
+        whose type or group a limit of our own kept from being looked up.
         """
         if not item_values:
             return set(), set(), {}
 
+        stopped_type_ids: set[int] = set()
+        stopped_group_ids: set[int] = set()
         type_info = await _resolve_esi_objects(
             self.esi_client.get_universe_type,
             {item["type_id"] for item in item_values},
             "Type",
+            stopped_type_ids,
         )
 
         group_ids = {
             info.get("group_id") for info in type_info.values() if info.get("group_id") is not None
         }
         group_info = await _resolve_esi_objects(
-            self.esi_client.get_universe_group, group_ids, "Group"
+            self.esi_client.get_universe_group, group_ids, "Group", stopped_group_ids
         )
+        if stopped_contract_ids is not None:
+            stopped_contract_ids.update(
+                item["contract_id"]
+                for item in item_values
+                if item["type_id"] in stopped_type_ids
+                or type_info.get(item["type_id"], {}).get("group_id") in stopped_group_ids
+            )
 
         ship_contract_ids: set[int] = set()
         unresolved_category_contract_ids: set[int] = set()

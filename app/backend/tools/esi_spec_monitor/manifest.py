@@ -21,6 +21,9 @@ should quote back, because that is the string a reader will grep for.
 Fields the spec carries that we ignore are still captured by the projection (so their
 arrival or departure is visible) but a change to them is not attributed to a consumer.
 
+`consumed_response_headers` does the same for headers of the 200 response, except that
+headers we ignore are not captured at all.
+
 `known_absent_fields` records fields our code reads that the spec does **not** carry —
 the ESI-3 family of traps. They are declared rather than silently tolerated so that
 (a) nobody re-derives the same discovery by hand, and (b) if ESI ever starts sending
@@ -56,6 +59,9 @@ class Endpoint:
     caller: str
     consumed_fields: dict[str, str] = field(default_factory=dict)
     known_absent_fields: tuple[KnownAbsentField, ...] = ()
+    # Headers of the 200 response our code reads, by name in any letter case, each
+    # mapped to the reader. Headers of other statuses are not covered.
+    consumed_response_headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -87,6 +93,14 @@ MANIFEST: tuple[Endpoint, ...] = (
             "buyout": "background_aggregation._build_contract_rows -> Contract.buyout; the auction-segment column and the buyout sort (F008)",
             "days_to_complete": "background_aggregation._build_contract_rows -> Contract.days_to_complete; the courier-segment column and the days_to_complete sort (F008)",
         },
+        # Together these prove a sweep read one whole list; without them live contracts
+        # could be taken as delisted. The freshness headers the sweep also reads
+        # (Cache-Control, Age, Expires, Date) are left out: they only time it, a sweep
+        # still completes without them, and the spec does not document the last three.
+        consumed_response_headers={
+            "Last-Modified": "core/esi_client_class.py ESIClient._sweep_region",
+            "X-Pages": "core/esi_client_class.py ESIClient.get_public_contracts / _read_page",
+        },
         known_absent_fields=(
             KnownAbsentField(
                 name="status",
@@ -115,6 +129,9 @@ MANIFEST: tuple[Endpoint, ...] = (
             "material_efficiency": "background_aggregation._fetch_item_rows -> ContractItem.material_efficiency; blueprint display and the min_me/max_me filter (F008)",
             "time_efficiency": "background_aggregation._fetch_item_rows -> ContractItem.time_efficiency; blueprint display and the min_te/max_te filter (F008)",
             "item_id": "background_aggregation._fetch_item_rows -> ContractItem.item_id; the dynamic-item join key, absent on requested items (F008)",
+        },
+        consumed_response_headers={
+            "X-Pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_page",
         },
         known_absent_fields=(
             KnownAbsentField(
