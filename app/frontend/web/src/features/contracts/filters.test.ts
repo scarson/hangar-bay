@@ -179,6 +179,8 @@ describe('parseContractSearch', () => {
       'ship_name',
       'volume',
       'reward_per_volume',
+      'jumps',
+      'reward_per_jump',
       'days_to_complete',
       'buyout',
     ])
@@ -359,6 +361,8 @@ describe('DEFAULT_DIRECTION per field', () => {
     { field: 'ship_name', segment: undefined, expected: 'asc' },
     { field: 'buyout', segment: 'auction', expected: 'asc' },
     { field: 'reward_per_volume', segment: 'courier', expected: 'desc' },
+    { field: 'jumps', segment: 'courier', expected: 'asc' },
+    { field: 'reward_per_jump', segment: 'courier', expected: 'desc' },
     { field: 'days_to_complete', segment: 'courier', expected: 'desc' },
   ])(
     'sort_by=$field on segment $segment starts $expected',
@@ -395,6 +399,15 @@ describe('DEFAULT_DIRECTION per field', () => {
       const parsed = parseContractSearch({ sort_by: field })
       expect(parsed.sort_by).toBe('date_issued')
       expect(parsed.sort_direction).toBe('desc')
+
+      // The courier list has no column to show this order in, so a shared link that
+      // asks for it opens in the segment's fallback order, which Time left discloses.
+      const courier = parseContractSearch({
+        sort_by: field,
+        sort_direction: 'desc',
+        contract_type: 'courier',
+      })
+      expect(courier.sort_by).toBe('date_expired')
     },
   )
 

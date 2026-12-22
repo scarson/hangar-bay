@@ -11,8 +11,9 @@ import {
   formatDate,
   formatDeadline,
   formatIsk,
+  formatJumps,
+  formatRewardPerJump,
   formatRewardPerVolume,
-  formatVolume,
   locationLabel,
   routeLabel,
   timeRemaining,
@@ -20,6 +21,7 @@ import {
 import { ITEM_LESS_TYPES, type ContractTypeValue, type SortField } from './filters'
 
 type BlueprintSummary = components['schemas']['BlueprintSummary']
+type RouteSecurityTier = components['schemas']['RouteSecurityTier']
 
 /** Values shared by more than one renderer on the same row, computed once. */
 export interface RowContext {
@@ -250,11 +252,55 @@ export const AUCTION_COLUMNS: Column[] = [
 ]
 
 /**
+ * What each tier says about the counted route. Neither says "safe": staying in
+ * high-sec is a fact about the systems on the way, not a promise about the trip.
+ * The second covers a route that dips out of high-sec and one that was never in it.
+ */
+const TIER_LABELS: Record<RouteSecurityTier, string> = {
+  high_sec: 'High-sec',
+  crosses_low_sec: 'Not all high-sec',
+}
+
+/**
+ * A distance never appears without the kind of route it was counted along. Where
+ * keeping to high-sec is the long way round, the label gives the shortest count too:
+ * as a title for a pointer, and as visually hidden text for a screen reader.
+ */
+function jumpsCell(contract: Contract): ReactNode {
+  const { jumps, shortest_jumps: shortest, route_security_tier: tier } = contract
+  if (jumps == null) {
+    return (
+      <span title="Jump count unknown">
+        <span aria-hidden="true">{formatJumps(jumps)}</span>
+        <span className="sr-only">Jump count unknown</span>
+      </span>
+    )
+  }
+  const detour =
+    shortest != null && shortest < jumps
+      ? `Shortest route is ${formatJumps(shortest)} jumps, not all high-sec`
+      : undefined
+  return (
+    <>
+      {formatJumps(jumps)}
+      {tier ? (
+        <div className="text-xs whitespace-nowrap text-ink-faint" title={detour}>
+          {TIER_LABELS[tier]}
+          {detour ? <span className="sr-only">. {detour}</span> : null}
+        </div>
+      ) : null}
+    </>
+  )
+}
+
+/**
  * Couriers. A hauling job's money is in the reward against the collateral, and
  * its shape is the route and the cargo — none of which the sale columns carry.
- * Reward per m³ is the only normalization the row offers: jumps, reward per
- * jump, and route security are deferred work, and a row must not imply a
- * distance it cannot compute (Criterion 5.6, spec §8).
+ * Collateral and volume are on the contract page only: with them the table is wider
+ * than its container on every screen, and Deadline and Time left scroll out of sight.
+ * Reward per m³ and reward per jump are both figures for comparing offers, not
+ * haulage quotes, and a row whose distance is unknown says so rather than
+ * implying one (F008 spec §15.2, the display rules for courier distance).
  */
 export const COURIER_COLUMNS: Column[] = [
   { ...NAME_COLUMN, label: 'Contract', sortField: undefined },
@@ -262,9 +308,15 @@ export const COURIER_COLUMNS: Column[] = [
     key: 'route',
     label: 'Route',
     cellClass: 'text-sm text-ink-dim',
-    // Truncated for the same reason the Location column is: two structure names
-    // in one cell is the longest string the table ever holds.
-    cell: (contract) => <div className="max-w-72 truncate">{routeLabel(contract)}</div>,
+    // Truncated for the same reason the Location column is. `pre` keeps the label's
+    // line break, so each place is cut off on its own line and a long origin cannot
+    // push the destination out of sight. The narrow width is what lets every column
+    // fit on a 1280px screen.
+    cell: (contract) => (
+      <div className="max-w-36 truncate whitespace-pre min-[1440px]:max-w-60">
+        {routeLabel(contract)}
+      </div>
+    ),
   },
   {
     key: 'reward',
@@ -272,24 +324,6 @@ export const COURIER_COLUMNS: Column[] = [
     align: 'right',
     cellClass: 'text-data text-ink',
     cell: (contract) => formatIsk(contract.reward),
-  },
-  {
-    key: 'collateral',
-    label: 'Collateral',
-    align: 'right',
-    hiddenClass: 'max-lg:hidden',
-    cellClass: 'text-data text-ink-dim',
-    cell: (contract) => formatIsk(contract.collateral),
-  },
-  {
-    key: 'volume',
-    label: 'Volume',
-    align: 'right',
-    hiddenClass: 'max-lg:hidden',
-    cellClass: 'text-data text-ink-dim',
-    // Not formatIsk: a sub-1 m³ cargo would render as "0" beside a non-zero
-    // Reward/m³ computed from it, which reads as a division by nothing.
-    cell: (contract) => formatVolume(contract.volume),
   },
   {
     key: 'reward_per_volume',
@@ -300,10 +334,29 @@ export const COURIER_COLUMNS: Column[] = [
     cell: (contract) => formatRewardPerVolume(contract.reward_per_volume),
   },
   {
+    key: 'jumps',
+    // Neither this nor Reward/jump is hidden at a breakpoint: the detail page
+    // shows neither, and the rate means little without the tier beside it.
+    label: 'Jumps',
+    sortField: 'jumps',
+    align: 'right',
+    // relative: the cell's visually hidden text is absolutely positioned, and with
+    // no positioned ancestor it escapes the table's scroll box and lengthens the page.
+    cellClass: 'relative text-data text-ink-dim',
+    cell: jumpsCell,
+  },
+  {
+    key: 'reward_per_jump',
+    label: 'Reward/jump',
+    sortField: 'reward_per_jump',
+    align: 'right',
+    cellClass: 'text-data text-ink',
+    cell: (contract) => formatRewardPerJump(contract.reward_per_jump),
+  },
+  {
     key: 'days_to_complete',
-    // Never hidden at a breakpoint, unlike Collateral and Volume below: the
-    // detail page carries those two, but the days a hauler has to deliver in
-    // appear nowhere else in the app, so hiding the column deletes a field
+    // Never hidden at a breakpoint: the days a hauler has to deliver in appear
+    // nowhere else in the app, so hiding the column deletes a field
     // Criterion 5.3 requires. "7d" is also the narrowest cell in the set.
     label: 'Deadline',
     // The server sorts on it (§6.2), so the header must disclose it — a sort

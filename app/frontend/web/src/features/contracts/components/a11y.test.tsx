@@ -39,6 +39,22 @@ const COURIER_ROW = {
   title: 'Jita to Amarr rush',
   is_ship_contract: false,
   primary_label: 'Jita to Amarr rush',
+  jumps: 34,
+  shortest_jumps: 11,
+  route_security_tier: 'high_sec',
+  reward_per_jump: 2_352_941.18,
+}
+
+/** Its distance is unknown, which renders a visually hidden explanation. */
+const UNMEASURED_COURIER_ROW = {
+  ...COURIER_ROW,
+  contract_id: 506,
+  title: 'Bulk ore run',
+  primary_label: 'Bulk ore run',
+  jumps: null,
+  shortest_jumps: null,
+  route_security_tier: null,
+  reward_per_jump: null,
 }
 
 const CONTRACT = {
@@ -123,7 +139,7 @@ describe('accessibility (axe)', () => {
     // The segment toolbar exposes its selected state with aria-pressed on plain
     // buttons inside a labelled fieldset (Criterion 12), which axe checks for
     // name/role/value coherence as well as the surrounding grouping.
-    stubFetch(anonymousMe(() => jsonResponse(listPage([COURIER_ROW]))))
+    stubFetch(anonymousMe(() => jsonResponse(listPage([COURIER_ROW, UNMEASURED_COURIER_ROW]))))
     const { container } = renderApp('/contracts?contract_type=courier&ships_only=false')
     await screen.findByText('Jita to Amarr rush')
 

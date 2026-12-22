@@ -29,9 +29,9 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5 | §4.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-8 | §4.C |
 | 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6 | §5.C |
-| 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
+| 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2, WEB-4 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
 | A | [Historical Changelog](#appendix-a-historical-changelog) | Provenance, validation dates, review process meta-observations | — | — |
 | B | [Unified Summary Table](#appendix-b-unified-summary-table) | All pitfalls at a glance, with severity and status | — | — |
@@ -418,9 +418,22 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 **The Fix:**
 *   Keep `ESI_COMPATIBILITY_DATE` below `2026-11-19` until the lookups listed in `tools/esi_spec_monitor/manifest.py` read from the SDE instead.
 *   Build no new feature on a static `/universe/*` route. `/universe/ids` and `/universe/names` were kept and remain fine.
-*   Expect differences when migrating: the SDE carries no ready-made NPC station names, and its security status is unrounded.
+*   Expect differences when migrating: the SDE carries no ready-made NPC station names, and its security status has six decimals where ESI's has single-precision noise. `tools/route_graph/sde_source.py`, which builds the courier map, already reads the SDE and shows what to check: a cut-off download, two releases mixed, and stargates that do not pair up.
 
 **Where It Stands:** **Open, not urgent.** We send `2026-07-21`, where every route is still served. CCP has published no end date for older compatibility dates; its [versioning post](https://developers.eveonline.com/blog/changing-versions-v42-was-getting-out-of-hand) of 2025-07-10 says only that "we will aim to maintain at least one year's backwards compatibility", with exceptions announced separately. The monitor's snapshot records the six affected endpoints as absent in its newest view only, and `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a date bump ever carries that absence into the view we depend on.
+
+### ESI-8: A stargate link is not always a route: haulers cannot cross Zarzakh
+
+**The Flaw:** Treating EVE's stargate map as a plain graph and searching it. Zarzakh (`30100000`) has four gates that join far corners of the map, but a pilot who enters by one can leave only by that one for six hours, and only sub-capital ships and the Orca may enter at all. [CCP's Zarzakh help article](https://support.eveonline.com/hc/en-us/articles/11158425410716-Zarzakh) states both rules.
+
+**Why It Matters:** The wrong answer is a smaller, believable number. Jita to G-0Q86 is 31 jumps for a hauler and 14 through Zarzakh, so its reward per jump looked more than twice as good as it is. Checking against ESI does not catch it, because ESI's `/route/` goes through Zarzakh too, although the game's autopilot does not.
+
+**The Fix:**
+*   Let a route begin or end in Zarzakh, and never continue a search from it. `NOT_THROUGH_ROUTES` in `services/route_graph.py` is the one place that says so.
+*   Do not use ESI's `/route/` as the expected value for a pair that Zarzakh would shorten.
+*   When CCP adds a special gate, ask who may use it and whether they can leave by another. The [reward-per-jump spec](../superpowers/specs/2026-08-10-reward-per-jump-spec.md#zarzakh-is-not-a-through-route) records which ones were checked.
+
+**Where It Stands:** **Resolved** 2026-12-22, found by an independent review before release. The hand-built maps in `test_route_graph.py` cover it now; the 31-jump pair in `test_solar_system_map_acceptance.py` covers it on the generated map, and skips in a checkout without one.
 
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
@@ -447,6 +460,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A conclusion about what ESI does or does not offer is drawn from a spec fetched with an explicit `X-Compatibility-Date`** — a header-less fetch answers for the oldest published date, currently 2020-01-01 (ESI-4)
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
+- [ ] **A search over the stargate map does not continue through Zarzakh, and is not checked against ESI's `/route/` where it could** (ESI-8)
 
 ---
 
@@ -599,12 +613,23 @@ Two habits that make the class visible before production does: when adding a for
 
 **Where It Bit Us:** F008 Task D4 (2026-08-08). The composition summary took the plan's "`formatIsk`-style m³ formatting" literally. Six of the ten composition-bearing contracts in the live dev corpus measured under 1 m³ — blueprint lots, which are exactly what that line most often describes — and every one rendered `0 m³`. Caught by the Task D5 full-stack verification against real ESI data; the whole unit suite was green, and stayed green under a mutation that reverted the fix, because no test carried a small volume until one was added. The courier Volume column had the identical exposure and moved to the same formatter. Pairs with testing-pitfalls TEST-3 (fixtures must carry the values the code will actually meet).
 
+### WEB-4: Visually hidden text escapes a scroll box and lengthens the page
+
+**The Flaw:** Putting `sr-only` text inside an `overflow: auto` container that has no positioned element in between. `sr-only` is `position: absolute`, and an absolutely positioned element is clipped and scrolled only by an ancestor that contains it. With no positioned ancestor it keeps the place it would have had in the full list, relative to the page.
+
+**Why It Matters:** The text is invisible, so what the reader sees is a page with thousands of empty pixels under it and a second scrollbar. A short fixture shows nothing, because the overflow appears only when the box has more rows than fit. jsdom has no layout, so no unit test can see it.
+
+**The Fix:** Put `relative` on the nearest cell or row around the hidden text. Test it in a browser with more rows than the box shows, and assert that the page is no longer than the app.
+
+**Where It Bit Us:** The courier table's Jumps cell, 2026-12-22. Each unknown distance carried hidden text, and 50 rows made the page about 4,600px too long. Pinned by "hidden explanations in a long list do not stretch the page" in `e2e/reward-per-jump.spec.ts`.
+
 ---
 
 ### §6.C — Review Checklist
 
 - [ ] **Anything that describes the rows is derived from the response, not from live URL state** — column sets, units, labels, and empty-state copy come off the query result; only the user's own selection state reads the URL (WEB-1)
 - [ ] **Every formatter is checked against both ends of its value's real range, and a rounded-down zero is distinguishable from a measured one** — a formatter borrowed from another quantity renders a specific wrong number, not a blank (WEB-2)
+- [ ] **`sr-only` text inside a scrolling container has a `relative` ancestor within that container** (WEB-4)
 - [ ] **A newly-varying derived value was audited at its existing read sites** — a value that used to be constant has read sites nobody checked, because until now they could not be wrong (WEB-1)
 - [ ] **The in-flight window has a test** — one lane holds a response open across the transition rather than asserting only the settled states on either side (WEB-1)
 
@@ -633,6 +658,11 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 ---
 
 # Appendix A: Historical Changelog
+
+## 2026-12-22 — ESI-8 and WEB-4 added: Zarzakh as a false shortcut, and hidden text that lengthens the page
+
+- Added ESI-8. An independent review of the courier jump counts found it. The checks in place could not have: the known distances they used are the same with or without Zarzakh, and the obvious outside reference, ESI's router, has the same fault.
+- Added WEB-4. Found by a browser test written for a second hidden text in the same cell; the first had already shipped to the branch with the fault.
 
 ## 2026-12-22 — DEPLOY-7 added: a rollback cannot go back past an applied migration
 
@@ -791,6 +821,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-3 | ESI omits fields rather than sending falsy values; `== False` matches nothing | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-4 | No `X-Compatibility-Date` pins the client to the oldest published date | MEDIUM | VALIDATED | External Integrations (ESI) |
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
+| ESI-8 | A stargate link is not always a route: haulers cannot cross Zarzakh | HIGH | VALIDATED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |
@@ -799,6 +830,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-6 | Dependabot does not index pdm.lock; backend deps need a direct OSV/pip-audit pass | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-7 | Rolling back to a SHA that lacks an applied migration aborts the deploy with the faulty code live | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
+| WEB-4 | Visually hidden text escapes a scroll box and lengthens the page | MEDIUM | VALIDATED | Frontend State & Rendering |
 | ORCH-1 | Analysis Dispatches Must Persist Findings | HIGH | VALIDATED | Orchestration |
 
 Severity levels: `CRITICAL` (production data loss / security), `HIGH` (correctness bug under predictable conditions), `MEDIUM` (correctness bug under edge cases), `LOW` (cleanliness / clarity / dev-loop hazard).

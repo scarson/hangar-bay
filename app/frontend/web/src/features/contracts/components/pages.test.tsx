@@ -644,16 +644,18 @@ describe('courier contracts', () => {
     expect(row.queryByText('Exchange')).not.toBeInTheDocument()
   })
 
-  it('shows the courier badge and its collateral on the detail view', async () => {
+  it('shows the courier badge, collateral and volume on the detail view', async () => {
     stubFetch(anonymousMe(() => jsonResponse(COURIER)))
 
     renderApp('/contracts/505')
 
     expect(await screen.findByText('Courier')).toBeInTheDocument()
     expect(screen.queryByText('Exchange')).not.toBeInTheDocument()
-    // Collateral is filterable and sortable, so it has to be readable too.
+    // The courier list shows neither figure, so this page is where a hauler reads them.
     expect(screen.getByText('Collateral')).toBeInTheDocument()
     expect(screen.getByText(/8,000,000,000/)).toBeInTheDocument()
+    expect(screen.getByText('Volume')).toBeInTheDocument()
+    expect(screen.getByText('899,999 m³')).toBeInTheDocument()
   })
 
   it('renders a contract ESI sent without a start location without printing "null"', async () => {
@@ -1246,10 +1248,16 @@ const AUCTION_ROWS = [
 
 /**
  * Two couriers: one fully resolved, and one whose destination is a player
- * structure nothing could name, carrying no rate and no deadline either.
+ * structure nothing could name, carrying no rate, distance or deadline either.
  */
 const COURIER_ROWS = [
-  COURIER_ROW,
+  {
+    ...COURIER_ROW,
+    jumps: 34,
+    shortest_jumps: 11,
+    route_security_tier: 'high_sec',
+    reward_per_jump: 80_000_000 / 34,
+  },
   {
     ...COURIER_ROW,
     contract_id: 506,
@@ -1323,10 +1331,11 @@ describe('per-segment column sets', () => {
     })
   })
 
-  it('gives the courier segment route, reward, collateral, volume, rate and deadline', async () => {
-    // Criterion 5.3 in full, plus 5.4's rate. There is no Location column: the
-    // origin is half the route, and repeating it would cost a column the
-    // deadline needs. Criterion 5.6 — nothing here is or implies a distance.
+  it('gives the courier segment route, reward, distance, both rates and deadline', async () => {
+    // Criterion 5.3's list columns, plus 5.4's rate and the distance beside its tier
+    // (F008 spec §15.2). There is no Location column: the origin is half the
+    // route, and repeating it would cost a column the deadline needs. Collateral and
+    // volume are on the contract page, which has room for them.
     stubFetch(anonymousMe(typedPage))
 
     renderApp('/contracts?contract_type=courier')
@@ -1336,9 +1345,9 @@ describe('per-segment column sets', () => {
       'Contract',
       'Route',
       'Reward',
-      'Collateral',
-      'Volume',
       'Reward/m³',
+      'Jumps',
+      'Reward/jump',
       'Deadline',
       'Time left',
     ])
@@ -1348,16 +1357,17 @@ describe('per-segment column sets', () => {
       rush.getByText('Airaken V - Moon 6 - Impro Warehouse → Amarr VIII (Oris) - Emperor Family Academy'),
     ).toBeInTheDocument()
     expect(rush.getByText('80,000,000')).toBeInTheDocument()
-    expect(rush.getByText('8,000,000,000')).toBeInTheDocument()
-    expect(rush.getByText('899,999')).toBeInTheDocument()
     expect(rush.getByText('88.89')).toBeInTheDocument()
+    expect(rush.getByText('High-sec')).toBeInTheDocument()
+    expect(rush.getByText('2,352,941')).toBeInTheDocument()
     expect(rush.getByText('3d')).toBeInTheDocument()
   })
 
   it('names an unresolvable courier destination instead of blanking the route', async () => {
     // Spec §8: about 5% of Forge courier destinations are player structures no
-    // public token can resolve. The row says so; the rate and deadline it also
-    // lacks fall back to the dash, which is a different statement.
+    // public token can resolve. The row says so; the figures it also lacks (rate,
+    // deadline, and the distance and reward per jump that need a destination) fall
+    // back to the dash, which is a different statement.
     stubFetch(anonymousMe(typedPage))
 
     renderApp('/contracts?contract_type=courier')
@@ -1367,7 +1377,7 @@ describe('per-segment column sets', () => {
       bulk.getByText('Airaken V - Moon 6 - Impro Warehouse → Unknown structure'),
     ).toBeInTheDocument()
     expect(bulk.queryByText(/Location \d/)).not.toBeInTheDocument()
-    expect(bulk.getAllByText('—')).toHaveLength(2)
+    expect(bulk.getAllByText('—')).toHaveLength(4)
   })
 
   it('describes the rows still on screen with their own columns while the next segment loads', async () => {
@@ -1413,13 +1423,122 @@ describe('per-segment column sets', () => {
       'Contract',
       'Route',
       'Reward',
-      'Collateral',
-      'Volume',
       'Reward/m³',
+      'Jumps',
+      'Reward/jump',
       'Deadline',
       'Time left',
     ])
     expect(screen.queryByRole('row', { name: /Tristan/ })).not.toBeInTheDocument()
+  })
+
+  /** One courier row's Jumps and Reward/jump cells, found by their headers. */
+  async function distanceCells(fields: object) {
+    stubFetch(anonymousMe(() => jsonResponse(listPage([{ ...COURIER_ROW, ...fields }]))))
+    renderApp('/contracts?contract_type=courier')
+    const row = await screen.findByRole('row', { name: /Jita to Amarr rush/ })
+    const cells = within(row).getAllByRole('cell')
+    return {
+      jumps: cells[headerNames().indexOf('Jumps')],
+      rate: cells[headerNames().indexOf('Reward/jump')],
+    }
+  }
+
+  it('shows a high-sec distance with its tier and the rate the server derived', async () => {
+    // Deliberately not reward / jumps: the list is ordered by the served rate, so a
+    // cell that divided for itself could contradict the order it sits in.
+    const { jumps, rate } = await distanceCells({
+      jumps: 34,
+      shortest_jumps: 11,
+      route_security_tier: 'high_sec',
+      reward_per_jump: 1_234_567,
+    })
+
+    // In the text as well as the title: a title reaches neither a keyboard, a touch
+    // screen, nor most screen readers.
+    expect(jumps).toHaveTextContent(/^34High-sec\. Shortest route is 11 jumps, not all high-sec$/)
+    expect(within(jumps).getByTitle('Shortest route is 11 jumps, not all high-sec')).toBeVisible()
+    expect(rate).toHaveTextContent(/^1,234,567$/)
+  })
+
+  it('says when no route stays in high-sec', async () => {
+    const { jumps } = await distanceCells({
+      jumps: 42,
+      shortest_jumps: 42,
+      route_security_tier: 'crosses_low_sec',
+      reward_per_jump: 1_904_762,
+    })
+
+    expect(jumps).toHaveTextContent(/^42Not all high-sec$/)
+    // The count is already the shortest, so there is no other route to mention.
+    expect(within(jumps).getByText('Not all high-sec')).not.toHaveAttribute('title')
+  })
+
+  it('does not claim that a delivery within one low-sec system leaves high-sec', async () => {
+    const { jumps } = await distanceCells({
+      jumps: 0,
+      shortest_jumps: 0,
+      route_security_tier: 'crosses_low_sec',
+      reward_per_jump: null,
+    })
+
+    expect(jumps).toHaveTextContent(/^0Not all high-sec$/)
+  })
+
+  it('shows a delivery within one system as zero jumps with no rate', async () => {
+    const { jumps, rate } = await distanceCells({
+      jumps: 0,
+      shortest_jumps: 0,
+      route_security_tier: 'high_sec',
+      reward_per_jump: null,
+    })
+
+    expect(jumps).toHaveTextContent(/^0High-sec$/)
+    expect(rate).toHaveTextContent(/^—$/)
+  })
+
+  it.each([
+    ['null', { jumps: null, shortest_jumps: null, route_security_tier: null, reward_per_jump: null }],
+    // What an API older than the page sends during a deploy.
+    ['absent', {}],
+  ])('shows an unknown distance (%s) as unknown, with no tier', async (_label, fields) => {
+    const { jumps, rate } = await distanceCells(fields)
+
+    expect(jumps).toHaveTextContent(/^—Jump count unknown$/)
+    expect(within(jumps).getByTitle('Jump count unknown')).toBeInTheDocument()
+    expect(rate).toHaveTextContent(/^—$/)
+  })
+
+  it.each([
+    { header: 'Jumps', field: 'jumps', first: 'asc', aria: 'ascending' },
+    { header: 'Reward/jump', field: 'reward_per_jump', first: 'desc', aria: 'descending' },
+  ])('sorts the courier segment on $field from its $header header', async ({
+    header,
+    field,
+    first,
+    aria,
+  }) => {
+    const calls = stubFetch(anonymousMe(typedPage))
+
+    const { router } = renderApp('/contracts?contract_type=courier')
+    await screen.findByText('Jita to Amarr rush')
+
+    await userEvent.click(screen.getByRole('button', { name: header }))
+
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ sort_by: field, sort_direction: first }),
+    )
+    await waitFor(() => {
+      const listCall = calls.filter((u) => u.includes('/api/v1/contracts/')).at(-1)!
+      expect(listCall).toContain(`sort_by=${field}`)
+      expect(listCall).toContain(`sort_direction=${first}`)
+    })
+    await waitFor(() =>
+      expect(screen.getByRole('columnheader', { name: new RegExp(`^${header}`) })).toHaveAttribute(
+        'aria-sort',
+        aria,
+      ),
+    )
   })
 
   it('sorts the courier segment on reward per m³ from its own header', async () => {

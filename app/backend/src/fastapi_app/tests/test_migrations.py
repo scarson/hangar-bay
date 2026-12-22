@@ -316,3 +316,44 @@ def test_clean_downgrade_restores_int32_issuer_columns(blank_migrated_sync_conne
         conn.rollback()
         command.upgrade(cfg, "head")
         conn.commit()
+
+
+def test_downgrading_past_courier_jump_counts_removes_only_those_columns(
+    blank_migrated_sync_connection,
+):
+    """The counts are derived data that ingestion rebuilds, so their downgrade drops them
+    without a refusal guard. Whole column sets are compared, so a column left behind under
+    another name is visible, and presence at head is asserted first (TEST-15). Head is
+    restored in `finally` because the fixture is session-scoped (TEST-23)."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    conn = blank_migrated_sync_connection
+    cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    cfg.attributes["connection"] = conn
+    jump_columns = {"shortest_jumps", "high_sec_jumps"}
+
+    def contract_columns() -> set[str]:
+        return set(
+            conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'contracts'"
+                )
+            ).scalars()
+        )
+
+    at_head = contract_columns()
+    assert jump_columns <= at_head
+
+    try:
+        command.downgrade(cfg, "a7c44d19e582")
+        conn.commit()
+        assert contract_columns() == at_head - jump_columns
+    finally:
+        conn.rollback()
+        command.upgrade(cfg, "head")
+        conn.commit()

@@ -12,7 +12,7 @@ Ingestion asks ESI what a type, group, category or NPC station is. CCP removed t
 
 **Recommendation:** at the start of each hourly aggregation run, check whether the SDE has a new release. If a table we use has changed, download it and replace our copy in Postgres. Ingestion and the watchlist then read Postgres and make no static-data request at all.
 
-Six PRs. The first loads the tables without using them, and compares them with what production already stores. The third switches over. The courier-map PR needs only the first two, and it replaces the pending 22,500-request ESI crawl with two downloads.
+Six PRs. The first loads the tables without using them, and compares them with what production already stores. The third switches over. The courier-map PR needs only the first two, and it takes two downloads where an ESI crawl would have taken 22,500 requests.
 
 ## 2. What was measured
 
@@ -151,7 +151,7 @@ Section 2.3 is strong evidence but describes one day. The gate is a comparison i
 
 **Regions.** Same source, not the same loader. `generate-regions.mjs` is a Node script that writes a committed file; it changes to read `mapRegions.jsonl`, one request instead of 71. The region set and names match today's file.
 
-**Courier jump graph.** Same download code, different output. The branch `claude/courier-reward-per-jump` (unmerged on 2026-12-22) keeps the source separate from the file format, so an SDE source leaves `data_file.py` and the application's loader alone. It does change `generate.py`, whose options, checkpoint handling and error types belong to the ESI crawl. This was tried: a map built from the two SDE tables was written by that branch's writer and accepted by its loader. It gave 8,490 systems, 6,991 links and components of 5,228, 27, 7 and 6. Jita to Perimeter is 1 jump, Jita to Amarr 11 (34 in high-sec), and Jita to 1DQ1-A 42. Those are the values its acceptance tests expect. No system's security is within 0.0001 of the 0.45 cutoff, so six decimals are enough.
+**Courier jump graph.** Same download code, different output. The branch `claude/courier-reward-per-jump` (unmerged on 2026-12-22) keeps the source separate from the file format, so an SDE source leaves `data_file.py` and the application's loader alone. It does change `generate.py`, whose options, checkpoint handling and error types belong to the ESI crawl. This was tried: a map built from the two SDE tables was written by that branch's writer and accepted by its loader. It gave 8,490 systems, 6,991 links and components of 5,228, 27, 7 and 6. Jita to Perimeter is 1 jump, Jita to Amarr 11 (34 in high-sec), and Jita to 1DQ1-A 42. Those are the values its acceptance tests expect. **That branch has since adopted the SDE itself** (see PR 6 below). No system's security is within 0.0001 of the 0.45 cutoff, so six decimals are enough.
 
 The map stays a committed file. Moving it into Postgres would reopen a settled design and gain nothing while stargates rarely change.
 
@@ -188,8 +188,8 @@ A hotfix still travels through `dev` and a `dev` to `main` release PR, which Sam
 | # | Question | Recommendation | Default if unanswered, and how to undo it |
 |---|---|---|---|
 | 1 | Sync whole tables into Postgres, or fetch each record on first sight and keep it there? | Sync whole tables. The other is less to build but needs its own refresh rule (section 3) | The sync. PR 1 changes no behaviour, so choosing the other later wastes only PR 1 |
-| 2 | Is SDE-derived data acceptable in this public repository? | Your call; facts below. `regions.ts` is already committed from ESI | Commit nothing beyond `regions.ts` and hand-written test records. The runtime sync does not depend on this; the courier map does |
-| 3 | Build the courier map from the SDE instead of running the ESI crawl? | Yes: two downloads instead of about 22,500 requests | Don't run the crawl. It stays available |
+| 2 | Is SDE-derived data acceptable in this public repository? **Sam: yes, 2026-12-22,** for the courier map, confirmed with the licence conditions in view and committed in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | Your call; facts below. `regions.ts` is already committed from ESI | Commit nothing beyond `regions.ts` and hand-written test records. The runtime sync does not depend on this; the courier map does |
+| 3 | Build the courier map from the SDE instead of running the ESI crawl? **Sam: yes, 2026-12-22** | Yes: two downloads instead of about 22,500 requests | Don't run the crawl |
 | 4 | Show CCP's proprietary notice in the application? The frontend has none today | Yes, as a small separate PR, after checking the current wording | Nothing changes. This plan neither adds nor needs it |
 | 5 | How soon to raise the compatibility date after the switch? | In the next release, to protect against case B | It stays at `2026-07-21`. Reverting is one constant and the snapshot |
 
@@ -350,7 +350,7 @@ About 90 lines in `test_background_aggregation.py` assign ESI mocks. Replace the
 
 By now the manifest lists four ESI operations: public contracts, contract items, `/universe/names` and `/universe/ids`. The committed snapshot shows all four identical at `2026-07-21` and `2026-11-19`. Live requests at `2026-11-19`, using the versioned paths we send, answered 200 for all four; one contract's items were identical at both dates.
 
-1. Search for any other static `/universe/` caller. The courier crawler pins its own date and is unaffected.
+1. Search for any other static `/universe/` caller. The courier-map generator already reads the SDE and calls none.
 2. Change `ESI_COMPATIBILITY_DATE` in `core/config.py` and `PINNED_COMPATIBILITY_DATE` in the monitor together. Change the monitor's first and watch `test_esi_compatibility_date.py` fail, since it requires the two to match. After step 3, `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a removed route is still consumed.
 3. Regenerate the snapshot, stating the reason in the PR (ESI-4).
 4. Mark ESI-5 resolved in the pitfalls document.
@@ -358,6 +358,8 @@ By now the manifest lists four ESI operations: public contracts, contract items,
 Any date newer than `2026-11-19` needs its own review. **Rollback:** revert, while CCP still accepts the older date.
 
 ### PR 6: courier map from the SDE
+
+**Done early, on the courier branch itself** ([courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), 2026-12-22), so this PR is no longer needed. It did not wait for PR 1: `tools/route_graph/sde_source.py` has its own small downloader, and the ESI crawler is deleted. When PR 1's `SdeClient` exists, consider moving that module onto it. Still to do here: add the two tables to the monitor manifest, in PR 2. The rest of this section is the original outline.
 
 **Create** `tools/route_graph/sde_source.py`, producing the branch's existing `SolarSystem` records from `mapSolarSystems` and `mapStargates` with `SdeClient`. Set `source_version` to the SDE release. Make it the generator's default source, add `src` to that command's `PYTHONPATH`, and add the two tables to the monitor manifest. In `generate.py`, `--constellation`, `--concurrency` and `--checkpoint` apply only to the ESI crawl, and `main` always opens and deletes a checkpoint; the SDE path needs none of that. Whether to delete the ESI crawler is Sam's call when this lands, since it discards working code.
 

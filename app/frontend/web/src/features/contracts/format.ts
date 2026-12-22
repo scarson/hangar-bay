@@ -62,6 +62,23 @@ export function formatRewardPerVolume(value: number | null | undefined): string 
   return value == null ? '—' : RATE.format(value)
 }
 
+/** A courier's distance. Zero is a delivery within one system; absent is unknown. */
+export function formatJumps(jumps: number | null | undefined): string {
+  return jumps == null ? '—' : ISK.format(jumps)
+}
+
+/** Below this, a reward per jump keeps its fraction; above it, the fraction is noise. */
+const JUMP_RATE_PRECISION_THRESHOLD = 100
+
+/**
+ * Reward per jump, as the server derived it. Absent when the distance is unknown,
+ * when there are no jumps to divide by, or when the contract states no reward.
+ */
+export function formatRewardPerJump(value: number | null | undefined): string {
+  if (value == null) return '—'
+  return (value < JUMP_RATE_PRECISION_THRESHOLD ? RATE : ISK).format(value)
+}
+
 /** A courier's delivery window, in whole days. Absent is not zero (ESI-3). */
 export function formatDeadline(days: number | null | undefined): string {
   return days == null ? '—' : `${days}d`
@@ -127,7 +144,7 @@ function endpointLabel(name: string | null | undefined): string {
  * and the honest reading of an unresolvable endpoint is that it is unknown.
  */
 export function routeLabel(contract: Contract): string {
-  return `${endpointLabel(contract.start_location_name)} → ${endpointLabel(contract.end_location_name)}`
+  return `${endpointLabel(contract.start_location_name)}\n→ ${endpointLabel(contract.end_location_name)}`
 }
 
 /**

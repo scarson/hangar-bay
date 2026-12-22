@@ -1,10 +1,12 @@
-<!-- ABOUTME: Spec for courier reward-per-jump, asking Sam four decisions and recording what is already settled. -->
+<!-- ABOUTME: Spec for courier reward-per-jump: the four decisions, how each was settled, and the reasoning. -->
 <!-- ABOUTME: The jump-count data source is the architectural one; the rest follow from it. -->
 
 # Reward per jump — spec
 
 **Date:** 2026-08-10
-**Status:** **Awaiting Sam's decision. Nothing here is implemented.**
+**Status:** **Decided 2026-12-22.** All four decisions are settled; see
+[Decisions recorded](#decisions-recorded-2026-12-22). The sections below keep the original argument,
+including the options that were not taken.
 **Supersedes nothing.** It consumes two prior artifacts and does not restate them:
 
 - [`2026-08-01-courier-route-jumps-spike.md`](2026-08-01-courier-route-jumps-spike.md) — the bounded
@@ -15,6 +17,114 @@
 - **F008 spec §15.2** (`design/features/F008-Type-Aware-Contract-Browsing.md`, "Policy: courier
   contracts") — the decision that couriers are first-class, plus the list of facts the follow-on
   inherits and the display rules it is required to settle explicitly.
+
+---
+
+## Decisions recorded (2026-12-22)
+
+| Decision | Outcome |
+|---|---|
+| 1 — where jump counts come from | **Our own graph search, over a map built from CCP's Static Data Export (SDE)** and committed to this repository. Not Fuzzwork's dump, and not ESI's `/route/` at runtime. |
+| 2 — the ESI compatibility interaction | Moot for `/route/`, which nothing calls. It returns in a different form: see the removal note below. |
+| 3 — which counts to store | The recommendation: two, `shortest` and `high_sec_only`. |
+| 4 — display rules | The recommendation: unknown sorts last in both directions; unknown reads "—" and zero reads "0"; disclosure is two-tier. |
+
+**What Decision 1 changes in the argument below.** §2's Option B assumed a vendored third-party CSV,
+and its open licensing question was about redistributing Fuzzwork's file. Taking the map from CCP
+itself removes the third party. The rest of the case for Option B stands unchanged: our
+`high_sec_only` count is a true shortest path where ESI's `secure` is an upper bound.
+
+**Why the SDE and not ESI.** Sam first chose a crawl of ESI's universe endpoints, then changed it to the
+SDE the same day. CCP removed the static `/universe/systems` and `/universe/stargates` routes from ESI's
+compatibility date `2026-11-19` and named the SDE as their replacement, so a crawl would have been built
+on routes with no future. It was also about 22,500 requests, each carrying a contact for CCP, where the
+SDE is one index and two downloads that need no contact. The crawler was built, was never run in full, and
+has been removed.
+
+The data path is three parts that meet only at a file, so the source could change without touching
+anything else:
+
+1. **Fetch** — source-specific, and the only part that knows the SDE exists
+   (`app/backend/tools/route_graph/sde_source.py`).
+2. **Data file** — `solar_systems.tsv` plus a provenance sidecar, in a format that names no source
+   concept ([format reference](../../../app/backend/src/fastapi_app/data/README.md)).
+3. **Loader and search** — `fastapi_app/services/route_graph.py`, which reads the file and nothing else.
+
+### Committing the map: decided and done
+
+Sam decided on 2026-12-22 to commit the generated map to this public repository, and confirmed it the
+same day with the licence position in front of them. CCP's
+[developer licence agreement](https://developers.eveonline.com/license-agreement) attaches conditions to
+distributing its data. Read on 2026-12-22, it grants a right to
+
+> "(a) use, display, and distribute the Game Data within an Application used for the Purpose"
+
+where an Application is "any application software designed, deployed or administered by Developer to provide
+functionality for or in conjunction with EVE via ESI or any other CCP tool", and the Purpose requires that it be "offered for
+non-commercial and non-profit use". Rights not granted are reserved. It also requires a notice, which the
+data directory's README carries. It does not mention source repositories, or say whether a file committed
+beside an application's code is "within" it. This repository's own licence is MIT, which on its face would
+grant recipients rights to the map that CCP did not give us to pass on.
+
+Nothing in the agreement forbids the commit in terms, and `regions.ts` already rests on the same reading.
+So the map is committed with CCP's notice and a statement that the MIT licence does not cover it.
+
+Fetching it at run time was the alternative. It would settle the question about the public repository and
+pick up map changes by itself, but it needs download, storage and retry code, and it puts unreviewed data
+live. Stargates rarely change, so that is not worth building for the map alone. If the application later
+syncs CCP's static data into Postgres, as proposed in the
+[static data migration plan](../plans/2026-12-22-sde-static-data-migration.md), the map could come from
+there and the committed file could go.
+
+**Two refinements to the recommendations, made while implementing them:**
+
+- **The two counts are what is stored; everything else is derived from them.** §6 proposed storing
+  one selected `jumps` figure plus the ratio and the tier, which would have dropped the second count
+  Decision 3 keeps. `jumps`, `reward_per_jump` and `route_security_tier` are computed on read, as
+  `reward_per_volume` already is, so they cannot disagree with the counts behind them.
+- **Unknown has a third cause: no map.** §5(b)'s suggested copy, "no route available", would be a
+  claim about New Eden when the truth is that the map has not been generated. The copy is
+  "Jump count unknown", which is true of all three causes.
+
+**The two tier labels are "High-sec" and "Not all high-sec".** The second has to be true of a route that
+dips out of high-sec, of one that starts or ends outside it, and of a delivery within one low-sec system,
+so it cannot say that the route "leaves" high-sec.
+
+### Zarzakh is not a through-route
+
+Neither count passes through Zarzakh (`30100000`), a null-sec system with gates to Turnur, Alsavoinon,
+H-PA29 and G-0Q86 that joins far corners of the map. A route may still begin or end there. CCP's own pages
+give both reasons:
+
+- **The gate lock.** *"Whenever a player enters Zarzakh from a stargate, they will become locked to that
+  stargate and get an emanation lock timer for 6 hours. Players will only be able to leave Zarzakh through
+  the stargate they are locked to for the next 6 hours"*
+  ([Zarzakh help article](https://support.eveonline.com/hc/en-us/articles/11158425410716-Zarzakh), updated
+  2025-03-07). It arrived with the September 2024 siege
+  ([Zarzakh is Under Siege](https://www.eveonline.com/news/view/zarzakh-is-under-siege)) and outlived it.
+- **The ship limit.** *"Only sub-capital Ships and the Orca are permitted to enter Zarzakh"* (same help
+  article). [EVE University](https://wiki.eveuniversity.org/Zarzakh) counts freighters and jump freighters
+  among the ships kept out; CCP's page does not name them.
+
+The game agrees: *"Autopilot will no longer route a player through Zarzakh"*
+([patch notes 22.01](https://www.eveonline.com/news/view/patch-notes-version-22-01)). ESI's `/route/` does
+not. Asked on 2026-12-22 for Jita to G-0Q86, it answered with 14 jumps by way of Zarzakh, so it cannot be used
+to check a pair that Zarzakh would shorten.
+
+| Route | Around Zarzakh | Through it |
+|---|---|---|
+| Jita to G-0Q86 | **31** | 14 |
+| Dodixie to H-PA29 | **32** | 11 |
+| Jita to Turnur | **16** | 14 |
+
+Measured from CCP's Static Data Export, build 3857798. From Jita, the exclusion changes the distance to
+1,006 systems and makes none unreachable. The all-high-sec count was never affected.
+
+**No other system needs this treatment, as far as could be found.** Every special stargate type in the
+export was looked at. Pochven's home systems require standings to enter, but no gate joins Pochven to the
+rest of the map. Exordium's 53 systems hang off a single gate at Yulai, so nothing passes through them. The
+State Corridor gate (Ienakkamon to T-LIWS) and the Rogue Edge gate (Jufvitte to Renyn) are real shortcuts,
+and no published restriction on either was found; that is an absence of evidence, not a statement from CCP.
 
 ---
 
@@ -370,7 +480,8 @@ and the chokepoint story both check out.
 page for the dump. The site carries CCP's standard third-party notice — *"CCP hf. has granted
 permission to fuzzwork.co.uk to use EVE Online and all associated logos and designs"* — which
 speaks to Fuzzwork's own use and not to onward redistribution by us. **This is now the only
-unresolved input to Decision 1**, and it is Sam's call, not a technical question.
+unresolved input to Decision 1**, and it is Sam's call, not a technical question. (Settled 2026-12-22 with
+CCP's own export as the source: see [Committing the map](#committing-the-map-decided-and-done).)
 
 **What this changes about the recommendation.** Everything technical that could have falsified it
 came back clean, so the residual risk is no longer "does the graph work" but "may we ship the
