@@ -192,6 +192,33 @@ describe('SaveSearchControl', () => {
     await userEvent.click(screen.getByRole('button', { name: /save search/i }))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
+
+  it('sends one request when the form is submitted again before the answer', async () => {
+    let answerSave: (() => void) | undefined
+    const calls = stubFetch((url, call) => {
+      if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (/\/me\/saved-searches\//.test(url) && call.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          answerSave = () => resolve(jsonResponse({ id: 1, name: 'Mine', search_parameters: {}, created_at: 'x', updated_at: 'x' }, 201))
+        })
+      }
+      return jsonResponse(EMPTY_PAGE)
+    })
+    renderApp('/contracts')
+    await userEvent.click(await screen.findByRole('button', { name: /save search/i }))
+    await userEvent.type(screen.getByLabelText(/search name/i), 'Mine')
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(answerSave).toBeDefined())
+
+    // A disabled button does not stop a submit event that reaches the form.
+    fireEvent.submit(screen.getByRole('form', { name: 'Save this search' }))
+    await act(async () => {})
+
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1)
+    answerSave!()
+    await waitFor(() => expect(screen.queryByRole('form', { name: 'Save this search' })).not.toBeInTheDocument())
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1)
+  })
 })
 
 describe('SaveSearchControl criteria limits', () => {
