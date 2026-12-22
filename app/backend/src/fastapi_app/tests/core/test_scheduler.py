@@ -1,6 +1,7 @@
 # ABOUTME: Tests for APScheduler construction — jobstore choice, app.state wiring and stopping.
 # ABOUTME: Pins the in-memory jobstore: scheduler state must never live in an evicting cache.
 import asyncio
+import contextlib
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -163,6 +164,44 @@ class _SlowToStopService:
     run_matching = _run
 
 
+class _StopsOnTheSecondCancellation(_SlowToStopService):
+    """A job body whose first cancellation is waited out without end, as asyncpg does."""
+
+    def __init__(self):
+        super().__init__(cleanup_seconds=0)
+
+    async def _run(self):
+        try:
+            await super()._run()
+        finally:
+            self.cleaned_up = False
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.cleaned_up = True
+
+    run_discovery = _run
+    run_enrichment = _run
+    run_matching = _run
+
+
+class _CleansUpThroughEveryCancellation(_SlowToStopService):
+    """A job body that no cancellation ends before its clean-up is complete."""
+
+    async def _run(self):
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleanup = asyncio.ensure_future(asyncio.sleep(self._cleanup_seconds))
+            while not cleanup.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+            self.cleaned_up = True
+
+    run_discovery = _run
+
+
 def _add_matcher_job_now(scheduler, service, app_settings):
     add_watchlist_matcher_job(scheduler, service, app_settings)
     scheduler.modify_job("match_watchlists", next_run_time=datetime.now())
@@ -200,11 +239,37 @@ async def test_stopping_with_no_job_running_does_not_wait():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "add_job", [add_discovery_job, _add_enrichment_job_now, _add_matcher_job_now]
+)
+async def test_stopping_cancels_again_a_job_that_one_cancellation_does_not_end(
+    monkeypatch, caplog, add_job
+):
+    """A query on a database that has stopped answering ends on the second cancellation only
+    (DEPLOY-9). The job's lock is released after that, so it has to happen while there is
+    still time to wait."""
+    monkeypatch.setattr("fastapi_app.core.scheduler.JOB_STOP_TIMEOUT_SECONDS", 1)
+    scheduler = create_scheduler(FastAPI(), settings)
+    service = _StopsOnTheSecondCancellation()
+    add_job(scheduler, service, settings)
+    scheduler.start()
+    async with asyncio.timeout(5):
+        await service.started.wait()
+        started_at = asyncio.get_running_loop().time()
+        await stop_scheduler(scheduler)
+        took = asyncio.get_running_loop().time() - started_at
+
+    assert service.cleaned_up
+    assert took < 1
+    assert "still running" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_stopping_gives_up_on_a_job_that_does_not_stop(monkeypatch, caplog):
     """The platform kills the process soon after asking it to stop, so waiting is bounded."""
     monkeypatch.setattr("fastapi_app.core.scheduler.JOB_STOP_TIMEOUT_SECONDS", 0.05)
     scheduler = create_scheduler(FastAPI(), settings)
-    service = _SlowToStopService(cleanup_seconds=0.5)
+    service = _CleansUpThroughEveryCancellation(cleanup_seconds=0.5)
     add_discovery_job(scheduler, service, settings)
     scheduler.start()
     async with asyncio.timeout(5):

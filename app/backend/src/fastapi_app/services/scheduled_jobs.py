@@ -44,6 +44,12 @@ async def wait_for_running_jobs(timeout: float) -> int:
     return len(still_running)
 
 
+def cancel_running_jobs() -> None:
+    """Cancel every job running now."""
+    for job in _running:
+        job.cancel()
+
+
 @_awaited_on_shutdown
 async def run_discovery_job(aggregation_service: ContractAggregationService, scheduler):
     """Scheduler job entrypoint for contract discovery; never propagates exceptions.

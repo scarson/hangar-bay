@@ -607,7 +607,9 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 
 **How to test it:** a mock that raises, or a killed connection on its own, does not show it. Put a TCP proxy in front of the database and stop forwarding while a query runs, as `tests/services/test_job_limits.py` does.
 
-**Not covered:** the watchlist matcher's periodic pass has no time limit. Nor does a shutdown cancel twice, so a job whose database freezes just then leaves its lock to expire.
+A shutdown does the same: `stop_scheduler` cancels the jobs that are still running half way through its 10 s wait a second time. When connections died during a shutdown, about a fifth of the cancelled runs ended only then.
+
+**Not covered:** the watchlist matcher's periodic pass has no time limit.
 
 ---
 

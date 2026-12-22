@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from ..core.config import Settings  # Keep for type hint if settings obj is still passed for interval
 from ..services.scheduled_jobs import (
     ENRICHMENT_JOB_ID,
+    cancel_running_jobs,
     run_discovery_job,
     run_enrichment_job,
     run_watchlist_matcher_job,
@@ -50,7 +51,11 @@ async def stop_scheduler(scheduler: AsyncIOScheduler) -> None:
     # The scheduler cancels its jobs from a callback, which has to run before the wait can
     # tell the jobs that are stopping from any that were about to start.
     await asyncio.sleep(0)
-    still_running = await wait_for_running_jobs(JOB_STOP_TIMEOUT_SECONDS)
+    # One cancellation does not end a query on a database that has stopped answering
+    # (DEPLOY-9), so a job that has not ended half way through the wait gets a second one.
+    if await wait_for_running_jobs(JOB_STOP_TIMEOUT_SECONDS / 2):
+        cancel_running_jobs()
+    still_running = await wait_for_running_jobs(JOB_STOP_TIMEOUT_SECONDS / 2)
     if still_running:
         logger.warning(
             "%s scheduled job(s) still running %ss after being cancelled; their locks may "
