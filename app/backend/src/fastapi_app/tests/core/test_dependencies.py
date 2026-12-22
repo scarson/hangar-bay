@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from fastapi_app.core.dependencies import get_esi_client
+from fastapi_app.tests.clock_double import Clock
 
 pytestmark = pytest.mark.asyncio
 
@@ -31,3 +32,18 @@ async def test_get_esi_client_is_labelled_as_a_request_caller():
     )
 
     assert client.caller == "request"
+
+
+async def test_each_request_starts_with_ten_seconds_for_all_of_its_esi_calls(monkeypatch):
+    """The allowance belongs to one request: a later one must not inherit what is left."""
+    clock = Clock(monkeypatch)
+    clients = []
+    for _ in range(2):
+        clients.append(
+            await get_esi_client(
+                settings=MagicMock(), http_client=MagicMock(), redis_client=MagicMock()
+            )
+        )
+        clock.advance(4)
+
+    assert [client.deadline.remaining() for client in clients] == [2, 6]
