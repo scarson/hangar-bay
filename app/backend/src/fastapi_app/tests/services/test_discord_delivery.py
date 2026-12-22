@@ -99,6 +99,16 @@ async def test_a_claim_is_capped_and_its_message_does_not_claim_to_be_complete(
     assert "pending" not in await world.states(user)
 
 
+async def test_a_claim_reads_no_more_rows_than_it_needs(world, monkeypatch):
+    """The limit is there to bound memory, so it has to be in the query."""
+    monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 2)
+    user = await world.user()
+    for contract_id in range(1, 6):
+        await world.alert(user, contract_id)
+    async with world.sessions() as db:
+        assert len((await db.execute(delivery._sendable_alerts(user.id))).all()) == 3
+
+
 async def test_exactly_a_full_claim_is_reported_as_complete(world, monkeypatch):
     monkeypatch.setattr(delivery, "MAX_ALERTS_PER_CLAIM", 12)
     user = await world.user()
