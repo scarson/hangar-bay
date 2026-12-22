@@ -4957,6 +4957,8 @@ async def _contract_and_item_rows(db_session: AsyncSession) -> tuple[list, list]
         pytest.param(3600, 2700, 2700, 2400, id="production"),
         pytest.param(7200, 2700, 2700, 2400, id="a-longer-interval-adds-nothing"),
         pytest.param(3600, 3600, 2700, 2400, id="budget-too-long-for-the-interval"),
+        pytest.param(3600, 0, 2700, 2400, id="zero-leaves-only-the-interval-cap"),
+        pytest.param(3600, -5, 2700, 2400, id="negative-leaves-only-the-interval-cap"),
         pytest.param(600, 2700, 450, 300, id="short-interval"),
         pytest.param(300, 2700, 225, 150, id="interval-shorter-than-the-full-reserve"),
     ],
