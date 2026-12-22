@@ -102,11 +102,11 @@ notes and commit messages.
 ## Execution Status
 
 **Plan review:** ✅ COMPLETED 2026-09-05 — 4 rounds, terminating round independent (cold read, GPT-6 Astra/high); cross-provider review omitted under Sam's Astra-only constraint
-**Overall:** 0/6 phases shipped; 0 deferred. Implementation has not started.
+**Overall:** 0/6 phases shipped; 0 deferred. Implementation is in progress on `claude/contract-search-remediation`.
 
 | Phase | Status | Ship SHA(s) | Notes |
 | --- | --- | --- | --- |
-| 1 — Restore trustworthy fixtures | ⬜ NOT STARTED | — | O1 |
+| 1 — Restore trustworthy fixtures | 🚧 IN PROGRESS | — | O1 |
 | 2 — Keep results attached to their requests | ⬜ NOT STARTED | — | B1, B3 |
 | 3 — Validate saved-search boundaries | ⬜ NOT STARTED | — | B2, B6; approved stored-text policy |
 | 4 — Explain saved-row operations and criteria | ⬜ NOT STARTED | — | B4, B5 |
@@ -115,11 +115,14 @@ notes and commit messages.
 
 ### Deviations
 
-- _None yet._
+- Execution runs in a Linux container, so `npx vitest run`/`npm run` and `.venv/bin/*` replace the plan's `npm.cmd` and `python -m pdm run` spellings. The commands they invoke are the same.
+- The plan's instruction to use one named third-party model for delegated agents does not apply to this execution session. One agent executed the tasks sequentially, with no delegated writers.
+- The `superpowers:*` skills are not installed in this environment. Their disciplines (red before green, root-cause debugging, verification before claims) were followed directly.
 
 ### Discoveries
 
-- _None yet._
+- Source drift since the audited base `d43da7c`: none in `app/backend/src` or `app/frontend/web/src`. Only documentation, the deploy workflow, `pdm.lock`/`pyproject.toml` and the frontend dependency manifests moved (vitest and vite minor versions included).
+- Database preflight: satisfied. This worktree has its own disposable PostgreSQL instance that no other process shares, so both `DATABASE_URL_TESTS` and the fixed-name `m4_equiv_check` migration database are exclusively owned and may be dropped.
 
 ## Sources and approved scope
 
@@ -145,7 +148,7 @@ The backend fixture in `src/fastapi_app/tests/conftest.py` **drops/recreates all
 
 ## Phase 1 — Restore trustworthy fixtures
 
-**Execution Status:** ⬜ NOT STARTED
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:43Z on `claude/contract-search-remediation`
 
 ### Task 1.1 — Give authenticated component tests real response shapes
 
