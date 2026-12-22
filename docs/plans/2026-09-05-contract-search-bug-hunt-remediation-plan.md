@@ -109,8 +109,8 @@ notes and commit messages.
 | 1 — Restore trustworthy fixtures | 🚧 IN PROGRESS | `5e5c764` (on branch) | O1 |
 | 2 — Keep results attached to their requests | 🚧 IN PROGRESS | `5369350` (on branch) | B1, B3 |
 | 3 — Validate saved-search boundaries | 🚧 IN PROGRESS | `fc34d4c`, `3ef2d19` (on branch) | B2, B6; approved stored-text policy |
-| 4 — Explain saved-row operations and criteria | 🚧 IN PROGRESS | — | B4, B5 |
-| 5 — Order displayed headlines | ⬜ NOT STARTED | — | Approved Name-sort semantics |
+| 4 — Explain saved-row operations and criteria | 🚧 IN PROGRESS | `5035766` (on branch) | B4, B5 |
+| 5 — Order displayed headlines | 🚧 IN PROGRESS | — | Approved Name-sort semantics |
 | 6 — Verify and integrate | ⬜ NOT STARTED | — | All findings |
 
 ### Deviations
@@ -285,7 +285,9 @@ export function searchText(value: string | undefined): {
 
 ## Phase 4 — Explain saved-row operations and criteria
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:39:07Z on `claude/contract-search-remediation`
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:39:07Z on `claude/contract-search-remediation`. Tasks complete in `5035766`; becomes SHIPPED when reachable on `origin/dev`.
+
+**Evidence:** red: 20 failures, all on a missing row alert or a missing summary fragment. The expired-session, true, null and absent cases passed before the change and guard existing behavior. Green: 74 saved-search tests including an axe pass over a failed rename, plus lint and typecheck. Mutation checks: resetting an in-flight delete, or not clearing a rename failure, is caught. Beyond the listed conflict and retry text, a 404 says the row is gone and a 422 states the name limit, because retrying cannot fix either.
 
 ### Task 4.1 — Render row failures and active summary restrictions
 
@@ -293,11 +295,11 @@ export function searchText(value: string | undefined): {
 
 **Modify:** `app/frontend/web/src/features/saved-searches/components/SavedSearchesPage.tsx`, `SavedSearchesPage.test.tsx`, `SavedSearchesPage.a11y.test.tsx` in the same directory. **Read:** `useSavedSearches.ts` error/invalidation behavior and existing `ApiError`.
 
-- [ ] Invoke TDD. Read TEST-2/5/7/8 and error/negative-property guidance. Real-row tests must cover rename 409, generic/network rename error, failed deletion, preserved row/input, error isolation between two rows, cancellation, fresh attempt and successful recovery. Preserve delete confirmation/blur/five-second disarm and pending protection. Include failure after disarm so the error remains visible outside the confirmation-only button branch. Auth expiration continues through existing hooks.
-- [ ] Pure summary tests cover each of the five contract types and multiple types. They also cover explicit `is_bpc:true`, false and absence. Expected examples include `Types: courier, auction` and `Excludes blueprint copies`. A false value must not imply originals only. Preserve ranges, taxonomy/region compactness and default sorting for partial stored blobs.
-- [ ] Run `npm.cmd test -- src/features/saved-searches/components/SavedSearchesPage.test.tsx src/features/saved-searches/components/SavedSearchesPage.a11y.test.tsx --reporter=dot` and observe relevant failing assertions.
-- [ ] Render row-scoped `role="alert"` errors with actionable rename conflict/delete retry text. Read the actual mutation error. Keep the entered name. Retain the failed-delete row. Permit retry. Clear the relevant mutation error with `reset()` on fresh interaction/attempt, cancel or success. Keep error output outside markup hidden by rename/delete mode. Do not confuse list query failure with mutation failure.
-- [ ] Add the local summary fragments without changing saved data or Apply:
+- [x] Invoke TDD. Read TEST-2/5/7/8 and error/negative-property guidance. Real-row tests must cover rename 409, generic/network rename error, failed deletion, preserved row/input, error isolation between two rows, cancellation, fresh attempt and successful recovery. Preserve delete confirmation/blur/five-second disarm and pending protection. Include failure after disarm so the error remains visible outside the confirmation-only button branch. Auth expiration continues through existing hooks.
+- [x] Pure summary tests cover each of the five contract types and multiple types. They also cover explicit `is_bpc:true`, false and absence. Expected examples include `Types: courier, auction` and `Excludes blueprint copies`. A false value must not imply originals only. Preserve ranges, taxonomy/region compactness and default sorting for partial stored blobs.
+- [x] Run `npm.cmd test -- src/features/saved-searches/components/SavedSearchesPage.test.tsx src/features/saved-searches/components/SavedSearchesPage.a11y.test.tsx --reporter=dot` and observe relevant failing assertions.
+- [x] Render row-scoped `role="alert"` errors with actionable rename conflict/delete retry text. Read the actual mutation error. Keep the entered name. Retain the failed-delete row. Permit retry. Clear the relevant mutation error with `reset()` on fresh interaction/attempt, cancel or success. Keep error output outside markup hidden by rename/delete mode. Do not confuse list query failure with mutation failure.
+- [x] Add the local summary fragments without changing saved data or Apply:
 
 ```ts
 if (p.contract_type?.length) {
@@ -307,11 +309,11 @@ if (p.is_bpc === true) parts.push('BPC only')
 else if (p.is_bpc === false) parts.push('Excludes blueprint copies')
 ```
 
-- [ ] Rerun targeted tests and accessibility cases. Inspect errors and retained state. Review pitfalls. Then commit `fix(web): explain saved-row failures and active restrictions`.
+- [x] Rerun targeted tests and accessibility cases. Inspect errors and retained state. Review pitfalls. Then commit `fix(web): explain saved-row failures and active restrictions`.
 
 ## Phase 5 — Order displayed headlines
 
-**Execution Status:** ⬜ NOT STARTED
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:42:05Z on `claude/contract-search-remediation`
 
 ### Task 5.1 — Use the displayed label before pagination
 
