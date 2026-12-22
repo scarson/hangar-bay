@@ -42,6 +42,9 @@ ENRICHMENT_LOCK_KEY = "hangar-bay:enrichment:lock"
 # How many contracts are fetched, looked up and stored together. A run that is cut off
 # loses at most this much work.
 ENRICHMENT_BATCH_SIZE = 200
+# How many runs in a row may be stopped before they could try any contract, although some
+# were due. ESI's rate limits can do that to a run without anything being wrong here.
+MAX_RUNS_WITHOUT_AN_ATTEMPT = 2
 # Item fetching stops this long before the run's ESI budget ends. Items are worth storing
 # only once their types are looked up, which comes afterwards.
 ITEM_FETCH_RESERVE_SECONDS = 60
@@ -118,6 +121,8 @@ class _EnrichmentRun:
     # Set once a limit of our own ends ESI work. The run then stores what it has and ends.
     stopped: bool = False
     item_fetch_results: Counter[str] = field(default_factory=Counter)
+    # Whether any contract was due.
+    found_work: bool = False
     attempted: int = 0
     completed: int = 0
     # Whether an attempt failed in a way that a contract disappearing does not explain.
@@ -238,6 +243,7 @@ class ContractEnrichmentService:
         self.settings = settings
         self.matcher = matcher
         self._write_lock = write_lock
+        self._runs_without_an_attempt = 0
 
     # --- the run ---------------------------------------------------------------------
 
@@ -269,8 +275,8 @@ class ContractEnrichmentService:
             async with time_limit(ENRICHMENT_LIMITS.hard_limit_seconds) as hard_limit:
                 async with self.esi_client:
                     await self._work_through_queue(run)
-                if run.attempted and not run.completed and run.met_a_fault:
-                    await self._report_stall(run)
+                if stall := self._stall(run):
+                    await self._report_stall(stall)
                 else:
                     outcome = "success"
         except TimeoutError:
@@ -300,16 +306,35 @@ class ContractEnrichmentService:
                 ),
             )
 
-    async def _report_stall(self, run: _EnrichmentRun) -> None:
-        """Say that contracts were due and none could be completed.
+    def _stall(self, run: _EnrichmentRun) -> str | None:
+        """How enrichment is getting nowhere although contracts were due, if it is.
+
+        A run that was stopped before it could try one is only counted, until there have been
+        too many in a row.
+        """
+        if run.attempted or not run.found_work:
+            self._runs_without_an_attempt = 0
+        else:
+            self._runs_without_an_attempt += 1
+        if self._runs_without_an_attempt > MAX_RUNS_WITHOUT_AN_ATTEMPT:
+            return (
+                "Enrichment was stopped before it could try a single contract, "
+                f"{self._runs_without_an_attempt} runs in a row."
+            )
+        if run.attempted and not run.completed and run.met_a_fault:
+            return f"Enrichment tried {run.attempted} contracts and completed none."
+        return None
+
+    async def _report_stall(self, stall: str) -> None:
+        """Log a stall together with what is waiting.
 
         This log line is the only sign of it: `/ready` watches discovery alone.
         """
         async with AsyncSessionLocal.begin() as db_session:
             backlog = await measure_enrichment_backlog(db_session)
         logger.error(
-            "Enrichment tried %s contracts and completed none. Still to be enriched: %s.",
-            run.attempted,
+            "%s Still to be enriched: %s.",
+            stall,
             " ".join(f"{state}={depth}" for state, depth in backlog.items()),
         )
 
@@ -322,6 +347,7 @@ class ContractEnrichmentService:
                 contract_ids = await self._next_batch(db_session, run.started_at)
             group_info: dict[int, dict] = {}
             if contract_ids:
+                run.found_work = True
                 with self._item_fetch_deadline(run_deadline):
                     batch = await self._fetch_items(contract_ids, run)
                 group_info = await self._look_up_items(batch, run)
@@ -594,7 +620,8 @@ class ContractEnrichmentService:
         Stops when the time for item fetching is up, or when ESI's rate limits hold it back
         for longer than the client will wait. The contracts left over, one whose
         fetch was cut short included, are not in the batch and are not counted: nothing was
-        learned about them, and the next run fetches them.
+        learned about them, and the next run fetches them. A contract that ESI itself was too
+        slow with is a failure like any other, so that it cannot use up every run.
         """
         contract_ids = list(contract_ids)
         batch = _ContractBatch()

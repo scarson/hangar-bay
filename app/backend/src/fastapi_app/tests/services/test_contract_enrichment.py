@@ -19,6 +19,7 @@ from fastapi_app.services import (
     watchlist_matcher,
 )
 from fastapi_app.services.background_aggregation import INGEST_LAST_RUN_KEY
+from fastapi_app.core.esi_governor import Lane
 from fastapi_app.services.contract_enrichment import ENRICHMENT_BATCH_SIZE
 from fastapi_app.services.enrichment_version import ENRICHMENT_VERSION
 from fastapi_app.services.watchlist_matcher import WatchlistMatcherService
@@ -669,6 +670,216 @@ async def test_types_that_always_fail_do_not_use_up_every_run(
     assert await _ids_with_status(db_session, "COMPLETED") == set(healthy)
     assert await _ids_with_status(db_session, "ENRICHMENT_INCOMPLETE") == set(holders)
     assert {server.times_requested(path) for path in server.failing} == {1}
+
+
+# --- ESI being too slow --------------------------------------------------------------
+# A run has 180 seconds for item fetches, and each attempt has 60.
+
+
+def _passing_time(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the client's pauses take their time on the clock instead of the test's."""
+    monkeypatch.setattr(
+        "fastapi_app.core.esi_client_class.asyncio.sleep",
+        AsyncMock(side_effect=clock.advance),
+    )
+
+
+class SlowEsi(EsiServer):
+    """ESI that takes `seconds` over each answer to the paths in `slow`.
+
+    An answer that takes longer than its attempt may never arrives.
+    """
+
+    def __init__(self, clock: Clock, slow: dict[str, float], **kwargs):
+        super().__init__(**kwargs)
+        self.clock = clock
+        self.slow = slow
+        self.jobs = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        response = super().__call__(request)
+        needed = self.slow.get(request.url.path, 0)
+        allowed = min(60, self.jobs.esi_client.deadline.remaining())
+        self.clock.advance(min(needed, allowed))
+        if needed > allowed:
+            raise TimeoutError
+        return response
+
+
+def _items_path(contract_id: int) -> str:
+    return f"/v1/contracts/public/items/{contract_id}/"
+
+
+@pytest.mark.parametrize(
+    "pages, seconds",
+    [
+        ([[item_row(1, RIFTER)]], 3600),
+        ([_status_page(503)], 59.9),
+        ([[item_row(number, RIFTER)] for number in range(4)], 50),
+    ],
+    ids=["never-finishes", "slow-error", "many-slow-pages"],
+)
+@pytest.mark.parametrize("ahead", [0, 1, 3], ids=["first", "second", "second-batch"])
+async def test_a_contract_esi_is_too_slow_with_does_not_use_up_every_run(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    ahead,
+    pages,
+    seconds,
+):
+    """Its fetch outlasts the run's time, wherever in the run it comes. Left as it was, it
+    would be next in the queue again, and the contracts behind it would never be reached.
+    """
+    monkeypatch.setattr(
+        contract_enrichment.ContractEnrichmentService._next_batch, "__defaults__", (2,)
+    )
+    clock = Clock(monkeypatch)
+    _passing_time(clock, monkeypatch)
+    before, behind = range(11, 11 + ahead), (21, 22, 23)
+    server = SlowEsi(
+        clock,
+        {_items_path(1): seconds},
+        item_pages={1: pages}
+        | {cid: [[item_row(cid * 100, RIFTER)]] for cid in (*before, *behind)},
+    )
+    async with whole_runs_over(server, monkeypatch) as (jobs, _):
+        server.jobs = jobs
+        await _store(
+            *[_contract(cid, volume=3) for cid in before],
+            _contract(1, volume=2),
+            *[_contract(cid, volume=1) for cid in behind],
+        )
+        started_at = datetime.now(timezone.utc)
+        await jobs.enrichment.run_enrichment()
+
+        attempts, due_at = await _retry_state(db_session, 1)
+        assert attempts == 1
+        assert timedelta(seconds=300) <= due_at - started_at < timedelta(seconds=330)
+        assert await enrichment_state(db_session, 1) == (False, "PENDING_ITEMS", 0)
+        assert set(before) <= await _ids_with_status(db_session, "COMPLETED")
+
+        server.requests.clear()
+        await jobs.enrichment.run_enrichment()
+        assert 1 not in _requests_for_items(server)
+
+    assert await _ids_with_status(db_session, "COMPLETED") == {*before, *behind}
+
+
+async def test_a_type_esi_is_too_slow_with_does_not_use_up_every_run(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Fetching items took all the time it may, so the type lookups have only what is kept
+    for them. A type that uses that up must cost its contracts their turn, or the same batch
+    would be fetched again by every run."""
+    clock = Clock(monkeypatch)
+    _passing_time(clock, monkeypatch)
+    server = SlowEsi(
+        clock,
+        {
+            **{_items_path(cid): 59 for cid in (1, 2, 3)},
+            _items_path(4): 30,
+            "/v3/universe/types/34/": 3600,
+        },
+        item_pages={cid: [[item_row(cid, TRITANIUM)]] for cid in (1, 2, 3)}
+        | {cid: [[item_row(cid, RIFTER)]] for cid in (4, 5)},
+    )
+    async with whole_runs_over(server, monkeypatch) as (jobs, _):
+        server.jobs = jobs
+        await _store(*[_contract(cid) for cid in range(1, 6)])
+        await jobs.enrichment.run_enrichment()
+        assert _requests_for_items(server) == [1, 2, 3, 4]
+        for cid in (1, 2, 3):
+            assert (await _retry_state(db_session, cid))[0] == 1
+        # Cut off after three seconds, which says nothing about the contract.
+        assert await _retry_state(db_session, 4) == (0, None)
+
+        await jobs.enrichment.run_enrichment()
+
+    assert await _ids_with_status(db_session, "COMPLETED") == {4, 5}
+
+
+async def test_waiting_for_esis_rate_limits_is_not_held_against_a_contract(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Others who share our address can spend ESI's error budget minute after minute. The
+    contract whose turn it was stays first in the queue. One or two such runs are no cause
+    for alarm; enrichment getting nowhere run after run is."""
+    clock = Clock(monkeypatch)
+    server = EsiServer(item_pages={cid: [[item_row(cid, RIFTER)]] for cid in (1, 2)})
+
+    def spend_the_budget() -> None:
+        jobs.esi_client.governor.observe(
+            Lane.ENRICHMENT,
+            "contract_items",
+            404,
+            {"X-Esi-Error-Limit-Remain": "0", "X-Esi-Error-Limit-Reset": "60"},
+        )
+
+    async def sleep_while_others_spend_it(seconds: float) -> None:
+        clock.advance(seconds)
+        spend_the_budget()
+
+    def alarms() -> list[str]:
+        return [
+            message for _, level, message in loud_records(caplog) if level == "ERROR"
+        ]
+
+    async with whole_runs_over(server, monkeypatch) as (jobs, _):
+        await _store(_contract(1), _contract(2))
+        govern(jobs, clock)
+        spend_the_budget()
+        with patch(
+            "fastapi_app.core.esi_client_class.asyncio.sleep",
+            new=sleep_while_others_spend_it,
+        ):
+            for _ in range(2):
+                await jobs.enrichment.run_enrichment()
+            assert alarms() == []
+            await jobs.enrichment.run_enrichment()
+        assert alarms() == [
+            "Enrichment was stopped before it could try a single contract, 3 runs in a row. "
+            "Still to be enriched: pending=2 incomplete=0 stale_version=0 "
+            "repeatedly_failing=0."
+        ]
+        assert server.requests == []
+        for cid in (1, 2):
+            assert await _retry_state(db_session, cid) == (0, None)
+
+        # One run that gets somewhere starts the count again.
+        caplog.clear()
+        govern(jobs, clock)
+        await jobs.enrichment.run_enrichment()
+        assert await _ids_with_status(db_session, "COMPLETED") == {1, 2}
+        server.item_pages[3] = [[item_row(3, RIFTER)]]
+        await _store(_contract(3))
+        spend_the_budget()
+        with patch(
+            "fastapi_app.core.esi_client_class.asyncio.sleep",
+            new=sleep_while_others_spend_it,
+        ):
+            for _ in range(2):
+                await jobs.enrichment.run_enrichment()
+        assert alarms() == []
+
+
+async def test_an_empty_queue_is_no_stall_even_if_esi_holds_the_names_back(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """With no contract due the run only fills in missing names, which can be stopped too."""
+    clock = Clock(monkeypatch)
+    server = EsiServer(item_pages={1: [[item_row(1, RIFTER)]]})
+    async with whole_runs_over(server, monkeypatch) as (jobs, _):
+        await _store(_contract(1))
+        await jobs.enrichment.run_enrichment()
+        async with contract_enrichment.AsyncSessionLocal.begin() as session:
+            await session.execute(text("DELETE FROM esi_taxonomy_cache"))
+        jobs.esi_client.redis_client.store.clear()
+        govern(jobs, clock)
+        with patch.object(jobs.esi_client.governor, "wait_needed", return_value=3600.0):
+            for _ in range(4):
+                await jobs.enrichment.run_enrichment()
+
+    assert [record for record in loud_records(caplog) if record[1] == "ERROR"] == []
 
 
 # --- being stopped -------------------------------------------------------------------

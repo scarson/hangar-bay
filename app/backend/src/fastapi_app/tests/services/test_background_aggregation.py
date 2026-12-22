@@ -4861,19 +4861,23 @@ async def test_items_not_reached_in_one_run_are_fetched_by_the_next(
 async def test_an_item_fetch_cut_short_leaves_the_reserve_whole(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
 ):
-    """The second contract is slow, then fails, with a moment of item time left. Retrying
-    it would eat into the time kept for type lookups, and the first contract's items need
-    those to be worth storing. The cut-short fetch is not a failed one: nothing is known
-    to be wrong with the contract."""
+    """The first contract takes most of the time, and the second fails with a moment of item
+    time left. Retrying it would eat into the time kept for type lookups, and the first
+    contract's items need those to be worth storing. The cut-short fetch is not a failed
+    one: nothing is known to be wrong with the contract."""
     clock = Clock(monkeypatch)
     left_at_type_lookup = []
 
-    def slow_failure(request: httpx.Request) -> httpx.Response:
-        clock.advance(179.9)
+    def failure_near_the_deadline(request: httpx.Request) -> httpx.Response:
+        clock.advance(29.9)
         return httpx.Response(503)
 
     server = _EsiServer(
-        item_pages={960001: [[_item_row(1, 587)]], 960002: [slow_failure], 960003: [[]]},
+        item_pages={
+            960001: [_slow_items(clock, 150, [_item_row(1, 587)])],
+            960002: [failure_near_the_deadline],
+            960003: [[]],
+        },
         regions={10000002: [_ship_contract_dict(cid) for cid in (960001, 960002, 960003)]},
     )
     before = _item_fetches_counted()
@@ -5008,7 +5012,10 @@ async def test_a_deadline_that_passes_during_a_write_does_not_undo_it(
 
 
 class _LookupRunsOut(_EsiServer):
-    """ESI that answers one static lookup too late, and only to say it failed."""
+    """ESI that answers one static lookup too late, and only to say it failed.
+
+    The items take 200 of the run's 240 seconds, so the lookup itself is not a slow one.
+    """
 
     def __init__(self, clock: Clock, path: str, **kwargs):
         super().__init__(**kwargs)
@@ -5019,8 +5026,10 @@ class _LookupRunsOut(_EsiServer):
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.late and request.url.path == self.path:
             self.requests.append(request)
-            self.clock.advance(2700)
+            self.clock.advance(39.9)
             return httpx.Response(503)
+        if self.late and "/items/" in request.url.path:
+            self.clock.advance(200 / len(self.item_pages))
         return super().__call__(request)
 
 
