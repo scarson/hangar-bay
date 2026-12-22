@@ -99,6 +99,7 @@ class Contract(Base):
     # system); NULL is not a distance. high_sec_jumps alone is NULL when no all-high-sec
     # route exists. Both are NULL when the count is unknown: an end never resolved to a
     # system, no stargates join the two, or there is no solar-system map to count over.
+    # Neither count uses Zarzakh as a through-route, because haulers cannot cross it.
     shortest_jumps: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     high_sec_jumps: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 

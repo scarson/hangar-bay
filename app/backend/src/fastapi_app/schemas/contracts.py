@@ -79,14 +79,16 @@ class BlueprintSummary(BaseModel):
 
 
 class RouteSecurityTier(str, Enum):
-    """Which route a courier's `jumps` was counted along.
+    """Which route a courier's `jumps` was counted along. No route passes through Zarzakh,
+    which haulers cannot cross, though one may begin or end there.
 
     Deliberately two values, neither of them "safe": this says whether the route stays in
     high-sec, not how dangerous it is.
     """
 
     high_sec = "high_sec"
-    # The route passes through, or begins or ends in, a system below high-sec.
+    # At least one system on the route, either end included, is below high-sec. All of
+    # them may be.
     crosses_low_sec = "crosses_low_sec"
 
 
@@ -144,7 +146,7 @@ class ContractListItemSchema(BaseModel):
     # leaves high-sec, or along the shortest of any kind where there is no such route.
     # route_security_tier says which. All four are NULL when the distance is unknown (an
     # end with no known system, no gate route, or no solar-system map); 0 is a real
-    # distance, a delivery within one system.
+    # distance, a delivery within one system. No count uses Zarzakh as a through-route.
     jumps: Optional[int] = None
     route_security_tier: Optional[RouteSecurityTier] = None
     # The shortest route whatever its security. Less than `jumps` when staying in high-sec

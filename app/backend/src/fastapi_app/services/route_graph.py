@@ -18,6 +18,12 @@ HEADER = "system_id\tsecurity_status\tneighbour_ids"
 # cutoff on the underlying value is 0.45: Ahbazon's 0.421 displays as 0.4 and is low-sec.
 HIGH_SEC_MINIMUM = 0.45
 
+# Zarzakh. A pilot who enters by stargate can leave only by that same gate for six hours,
+# and only sub-capital ships and the Orca may enter at all, so no hauler crosses it on the
+# way to somewhere else. A courier can still begin or end there. The game's own autopilot
+# avoids it, but ESI's /route/ does not (pitfall ESI-7, which cites CCP's pages).
+NOT_THROUGH_ROUTES = frozenset({30100000})
+
 # Distinct system pairs remembered per map. Couriers repeat a small set of routes (115 in
 # The Forge covered 39 pairs), so this bounds memory rather than evicting live entries.
 REMEMBERED_PAIRS = 16_384
@@ -26,6 +32,7 @@ REMEMBERED_PAIRS = 16_384
 class JumpCounts(NamedTuple):
     """Stargate jumps between two systems, by two routes.
 
+    Neither route passes through Zarzakh, though either may begin or end there.
     `shortest` ignores security. `high_sec_only` never leaves high-sec, and is None when no
     such route exists. Both are None when the distance is unknown; zero is a real distance.
     """
@@ -48,7 +55,10 @@ def is_high_sec(security: float) -> bool:
 def _fewest_jumps(
     neighbours: Mapping[int, AbstractSet[int]], origin: int, destination: int
 ) -> Optional[int]:
-    """Breadth-first distance, or None when no route connects the two."""
+    """Breadth-first distance, or None when no route connects the two.
+
+    A system in NOT_THROUGH_ROUTES can be reached, but the search never continues from it.
+    """
     if origin == destination:
         return 0
     seen = {origin}
@@ -60,7 +70,8 @@ def _fewest_jumps(
                 return jumps + 1
             if neighbour not in seen:
                 seen.add(neighbour)
-                frontier.append((neighbour, jumps + 1))
+                if neighbour not in NOT_THROUGH_ROUTES:
+                    frontier.append((neighbour, jumps + 1))
     return None
 
 

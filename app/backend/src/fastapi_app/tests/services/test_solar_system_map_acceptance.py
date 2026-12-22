@@ -4,7 +4,12 @@
 rather than restate it. The totals and the Jita to Amarr pair come from a third-party export
 of the map (docs/superpowers/specs/2026-08-10-reward-per-jump-spec.md, "the edge list,
 actually fetched"); the 42 jumps to 1DQ1-A come from ESI's own router
-(docs/superpowers/specs/2026-08-01-courier-route-jumps-spike.md).
+(docs/superpowers/specs/2026-08-01-courier-route-jumps-spike.md); the 31 jumps to G-0Q86 come
+from CCP's Static Data Export, searched by separate code (same reward-per-jump spec, "Zarzakh
+is not a through-route").
+
+ESI's router is no check on a pair whose shortest route could use Zarzakh, because it goes
+through. The 42 above holds with or without that system.
 
 If one fails, find out why before changing it. CCP does occasionally add stargates, but a
 crawl that lost some looks exactly the same from here.
@@ -31,6 +36,7 @@ JITA = 30000142
 PERIMETER = 30000144
 AMARR = 30002187
 ONE_DQ1_A = 30004759
+G_0Q86 = 30001041
 
 
 @pytest.fixture(scope="module")
@@ -81,6 +87,11 @@ def test_a_null_sec_destination_has_a_route_but_no_high_sec_one(committed_map):
     counts = committed_map.jump_counts(JITA, ONE_DQ1_A)
     assert counts.shortest == 42
     assert counts.high_sec_only is None
+
+
+def test_a_route_that_zarzakh_would_shorten_goes_the_long_way(committed_map):
+    """14 jumps by way of Zarzakh, which a hauler cannot cross; 31 around it."""
+    assert committed_map.jump_counts(JITA, G_0Q86) == JumpCounts(31, None)
 
 
 def test_no_system_sits_so_close_to_the_high_sec_cutoff_that_precision_decides_it():

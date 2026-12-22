@@ -157,6 +157,58 @@ def test_a_pair_is_searched_once_in_either_direction(monkeypatch):
     assert len(searches) == 4
 
 
+# --- Zarzakh ---
+
+ZARZAKH = 30100000
+TURNUR, G_0Q86, LONG_WAY_1, LONG_WAY_2, BEHIND_ZARZAKH = 41, 42, 43, 44, 45
+# A pair is searched from its lower id, so only a higher one makes Zarzakh the origin.
+ABOVE_ZARZAKH = 30100032
+
+
+def _map_around_zarzakh() -> SolarSystemMap:
+    """Turnur and G-0Q86 are two jumps apart through Zarzakh, or three without it."""
+    links = [
+        (TURNUR, ZARZAKH),
+        (ZARZAKH, G_0Q86),
+        (TURNUR, LONG_WAY_1),
+        (LONG_WAY_1, LONG_WAY_2),
+        (LONG_WAY_2, G_0Q86),
+        (ZARZAKH, BEHIND_ZARZAKH),
+        (TURNUR, ABOVE_ZARZAKH),
+    ]
+    neighbours = {system: set() for link in links for system in link}
+    for one, other in links:
+        neighbours[one].add(other)
+        neighbours[other].add(one)
+    return SolarSystemMap(dict.fromkeys(neighbours, -0.2), neighbours)
+
+
+@pytest.mark.parametrize(
+    "origin, destination, shortest",
+    [
+        (TURNUR, G_0Q86, 3),
+        (G_0Q86, TURNUR, 3),
+        # A delivery to or from Zarzakh itself needs only the one gate.
+        (TURNUR, ZARZAKH, 1),
+        (ZARZAKH, TURNUR, 1),
+        (LONG_WAY_1, ZARZAKH, 2),
+        (ZARZAKH, ZARZAKH, 0),
+        (ZARZAKH, ABOVE_ZARZAKH, 2),
+    ],
+)
+def test_a_route_may_begin_or_end_in_zarzakh_but_not_pass_through(
+    origin, destination, shortest
+):
+    counts = _map_around_zarzakh().jump_counts(origin, destination)
+    assert counts == JumpCounts(shortest, None)
+
+
+def test_systems_joined_only_through_zarzakh_have_no_route():
+    around_zarzakh = _map_around_zarzakh()
+    assert around_zarzakh.jump_counts(TURNUR, BEHIND_ZARZAKH) == UNKNOWN_ROUTE
+    assert around_zarzakh.jump_counts(ZARZAKH, BEHIND_ZARZAKH) == JumpCounts(1, None)
+
+
 # --- Loading the committed files ---
 
 HEADER = "system_id\tsecurity_status\tneighbour_ids"

@@ -736,7 +736,8 @@ export interface components {
         };
         /**
          * RouteSecurityTier
-         * @description Which route a courier's `jumps` was counted along.
+         * @description Which route a courier's `jumps` was counted along. No route passes through Zarzakh,
+         *     which haulers cannot cross, though one may begin or end there.
          *
          *     Deliberately two values, neither of them "safe": this says whether the route stays in
          *     high-sec, not how dangerous it is.

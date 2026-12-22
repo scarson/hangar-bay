@@ -1109,7 +1109,7 @@
         "type": "object"
       },
       "RouteSecurityTier": {
-        "description": "Which route a courier's `jumps` was counted along.\n\nDeliberately two values, neither of them \"safe\": this says whether the route stays in\nhigh-sec, not how dangerous it is.",
+        "description": "Which route a courier's `jumps` was counted along. No route passes through Zarzakh,\nwhich haulers cannot cross, though one may begin or end there.\n\nDeliberately two values, neither of them \"safe\": this says whether the route stays in\nhigh-sec, not how dangerous it is.",
         "enum": [
           "high_sec",
           "crosses_low_sec"
