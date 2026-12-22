@@ -459,13 +459,13 @@ A durable-cache read-back (as `_select_known_station_systems` does for stationâ†
 
 **The Fix:**
 *   Keep the **lowest** figure reported within one window. `EsiGovernor` (`core/esi_governor.py`) does this; do not read the headers anywhere else.
-*   Tell windows apart by when they end. They are fixed clock minutes and `X-Esi-Error-Limit-Reset` counts down to the next one, rounded up to whole seconds.
-*   Do not hold back healthy requests because the figure is low. Render shares our outbound addresses with other services, so the errors may not be ours, and a successful request costs no budget. Limit the errors we cause, and leave the reported figure to a low floor.
+*   Tell windows apart by when they end. They are fixed clock minutes and `X-Esi-Error-Limit-Reset` counts down to the next one, rounded up to whole seconds. A response can arrive after the next minute has begun: ignore its figure, and never let it move the current window's end earlier.
+*   Do not hold back healthy requests because the figure is low. Render shares our outbound addresses with other services, so the errors may not be ours, and a successful request costs no budget. Limit the errors we cause, and let the reported figure stop only a kind of request that has itself failed in that window.
 *   Send every request through `ESIClient._send`, so that it is both counted and held back.
 *   A 420 has no `Retry-After`. Wait for `X-Esi-Error-Limit-Reset`; retrying sooner is refused again.
 *   Treat `ESIBudgetExhaustedError` as "not asked", like a deadline: it says nothing about the contract or type.
 
-**Where It Bit Us:** Found while building the governor on 2026-12-22, before release. Within 10 seconds of one window, live responses reported 98, 99 and 100 left, in no order. The cause is not certain: ESI's servers may count separately, or the requests may have left from different addresses. CCP documents neither. The plan had said to store the latest figure, and to stop enrichment at 50 left; a simulation of others spending 60 errors a minute then fetched 35 of 230 healthy contracts in a run.
+**Where It Bit Us:** Found while building the governor on 2026-12-22, before release. Within 10 seconds of one window, live responses reported 98, 99 and 100 left, in no order. The cause is not certain: ESI's servers may count separately, or the requests may have left from different addresses. CCP documents neither. The plan had said to store the latest figure, and to stop enrichment at 50 left; a simulation of others spending 60 errors a minute then fetched 35 of 230 healthy contracts in a run. A lower floor only moved the problem: with others at 90, a region sweep of 10 s ran into its deadline at 2661 s.
 
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 

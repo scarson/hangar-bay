@@ -36,8 +36,9 @@ for _lane in Lane:
 # yet when they are sent.
 ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20}
 
-# Enrichment also stops once its own requests have caused this many errors in a window. The
-# rest is for others, who may spend theirs later in the minute than enrichment does.
+# Enrichment also stops once its own requests have caused this many errors in a window. With
+# its lookups in flight it can reach 19 + 8 = 27. The other 73 are for user requests,
+# discovery and whoever shares our address, who may need theirs later in the minute.
 ENRICHMENT_ERROR_ALLOWANCE = 20
 
 # ESI counts errors per minute, so no block it reports can last longer.
@@ -137,7 +138,8 @@ class EsiGovernor:
         window before, sent by a response that took long to arrive.
 
         A slow response also makes its window seem to end later than it does, by as long as
-        it took. If it is the first of its window, a lane can be held that much too long.
+        it took. If it is the first of its window, a lane can be held that much too long, and
+        for most of the next window if the response took over half of one.
         """
         if self._clock() < self._window_ends:
             later_by = window_ends - self._window_ends
