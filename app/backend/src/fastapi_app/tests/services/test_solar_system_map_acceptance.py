@@ -1,9 +1,9 @@
 # ABOUTME: Checks the committed solar-system map against known New Eden distances and totals.
-# ABOUTME: Skips until the full ESI crawl has been run and its data file committed.
-"""The expected figures were all measured before this crawler existed, so they check it
-rather than restate it. The totals and the Jita to Amarr pair come from a third-party export
-of the map (docs/superpowers/specs/2026-08-10-reward-per-jump-spec.md, "the edge list,
-actually fetched"); the 42 jumps to 1DQ1-A come from ESI's own router
+# ABOUTME: Skips while the generated map is absent, which the application treats as "jumps unknown".
+"""None of the expected figures was taken from the map being checked. The totals and the Jita
+to Amarr pair come from a third-party export of the map
+(docs/superpowers/specs/2026-08-10-reward-per-jump-spec.md, "the edge list, actually
+fetched"); the 42 jumps to 1DQ1-A come from ESI's own router
 (docs/superpowers/specs/2026-08-01-courier-route-jumps-spike.md); the 31 jumps to G-0Q86 come
 from CCP's Static Data Export, searched by separate code (same reward-per-jump spec, "Zarzakh
 is not a through-route").
@@ -11,8 +11,8 @@ is not a through-route").
 ESI's router is no check on a pair whose shortest route could use Zarzakh, because it goes
 through. The 42 above holds with or without that system.
 
-If one fails, find out why before changing it. CCP does occasionally add stargates, but a
-crawl that lost some looks exactly the same from here.
+If one fails, find out why before changing it. CCP does occasionally add stargates, but an
+export that lost some looks exactly the same from here.
 """
 
 import pytest
@@ -27,8 +27,8 @@ from fastapi_app.services.route_graph import (
 pytestmark = pytest.mark.skipif(
     not SOLAR_SYSTEMS_FILE.exists(),
     reason=(
-        "the full solar-system map has not been generated yet: run "
-        "`pdm run generate-solar-system-map --all` (see fastapi_app/data/README.md)"
+        "the solar-system map is not in this checkout: run "
+        "`pdm run generate-solar-system-map` (see fastapi_app/data/README.md)"
     ),
 )
 
@@ -95,12 +95,16 @@ def test_a_route_that_zarzakh_would_shorten_goes_the_long_way(committed_map):
 
 
 def test_no_system_sits_so_close_to_the_high_sec_cutoff_that_precision_decides_it():
-    """ESI's values carry single-precision noise: a true 0.45 arrives as 0.449999988, which
-    the cutoff would call low-sec. If one exists, how to treat it is a decision to make, not
-    a rounding accident to inherit."""
+    """The source rounds to six decimals, so a system this close could be on either side of
+    the cutoff. If one exists, how to treat it is a decision to make, not a rounding accident
+    to inherit."""
     rows = SOLAR_SYSTEMS_FILE.read_text(encoding="utf-8").splitlines()[1:]
     security = {int(row.split("\t")[0]): float(row.split("\t")[1]) for row in rows}
     assert {s: v for s, v in security.items() if abs(v - 0.45) < 1e-6} == {}
+
+
+def test_every_system_is_present_with_or_without_stargates(neighbours):
+    assert len(neighbours) == 8490
 
 
 def test_the_connected_systems_and_their_components_are_all_present(neighbours):

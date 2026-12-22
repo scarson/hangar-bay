@@ -165,7 +165,7 @@ async def test_a_re_sighted_courier_never_keeps_a_count_for_another_route(
 async def test_ingestion_without_the_map_file_stores_unknown_and_says_so_once(
     db_session: AsyncSession, monkeypatch, tmp_path, caplog
 ):
-    """The state of every checkout until the full crawl is run."""
+    """The state of a checkout without the generated map."""
     from fastapi_app.services import route_graph
 
     monkeypatch.setattr(

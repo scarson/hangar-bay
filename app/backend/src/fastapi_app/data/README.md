@@ -7,38 +7,31 @@ Courier jump counts are computed from two generated files in this directory:
 | `solar_systems.tsv` | the map |
 | `solar_systems.provenance.json` | where the map came from, its size, and its hash |
 
-**If they are missing, the full crawl has not been run yet.** The application works without them:
-every jump count is unknown, and ingestion logs one line saying so. Do not edit either file by hand.
+**If they are missing,** the application still works: every jump count is unknown, and ingestion logs
+one line saying so. Do not edit either file by hand.
 
 ## Generating them
 
-From `app/backend/`, with `ESI_USER_AGENT` set in the environment to a name and a contact CCP can
-reach you on:
+From `app/backend/`:
 
 ```bash
-pdm run generate-solar-system-map --all
+pdm run generate-solar-system-map
 pdm run pytest src/fastapi_app/tests/services/test_solar_system_map_acceptance.py
 ```
 
-The crawl makes about 22,500 requests to EVE's public ESI API. The script refuses to run without
-`ESI_USER_AGENT`, and does not read it from `src/.env`. It saves its progress, so rerun the same
-command after any interruption. If ESI asks it to slow down, it stops and says when to resume.
+The script reads the current release of CCP's Static Data Export (SDE) at <https://sde.evetech.net>:
+the release index, then the `mapSolarSystems` and `mapStargates` tables, about 1.6 MB in all. It needs
+no configuration, and identifies itself as `solar-system-map-generator`, which names nobody. It writes
+nothing if a request fails, a field is missing, the tables come from different releases, or any stargate
+does not pair up with another.
 
 Commit both files together, and only if the acceptance tests pass. Regenerate them when CCP changes
-stargates or security status; an unchanged map produces an identical `solar_systems.tsv`.
+stargates or security status; an unchanged map produces an identical `solar_systems.tsv`. Only the
+current and the previous release can be downloaded, so an old map cannot be rebuilt from its source.
 
-To try the script on a few systems, writing outside this directory:
+To look at a map before replacing the one in use, add `--output /tmp/solar_systems.tsv`.
 
-```bash
-pdm run generate-solar-system-map --constellation 20000020 --output /tmp/solar_systems.tsv
-```
-
-The application refuses a map made this way, because it is incomplete.
-
-**CCP has removed the ESI routes this uses** from compatibility dates `2026-11-19` and later. The
-script pins `2026-07-21`, where they still answer. If that stops working, write a replacement for
-`tools/route_graph/esi_source.py` that reads CCP's Static Data Export (`mapSolarSystems` and
-`mapStargates` at <https://sde.evetech.net>). Nothing below depends on the source.
+Reading from somewhere else means replacing `tools/route_graph/sde_source.py` and nothing after it.
 
 ## Format, version 1
 
@@ -48,7 +41,7 @@ ascending id order:
 | Column | Meaning |
 |---|---|
 | `system_id` | EVE solar system id |
-| `security_status` | true security, unrounded: high-sec is 0.45 and above |
+| `security_status` | true security, to the six decimals CCP publishes: high-sec is 0.45 and above |
 | `neighbour_ids` | ids of the systems its stargates lead to, ascending, space-separated; empty when it has none |
 
 Every link appears on both systems' rows, and every neighbour has a row of its own. Systems without
@@ -59,8 +52,8 @@ stargates are included, because a courier can start and end in one.
 | Key | Meaning |
 |---|---|
 | `format_version` | `1` |
-| `source`, `source_version` | the origin of the data and its version: for ESI, the compatibility date |
-| `scope`, `complete` | what was requested; only `"all"` is complete |
+| `source`, `source_version` | the origin of the data and its version: for the SDE, the release and its build number. Several releases can share a build number |
+| `scope`, `complete` | what the map covers; only `"all"` is complete, and the loader refuses anything else |
 | `generated_at` | when, in UTC |
 | `system_count`, `connected_system_count`, `link_count` | rows, rows with neighbours, and two-way links |
 | `content_sha256` | SHA-256 of `solar_systems.tsv` with `\n` line endings |

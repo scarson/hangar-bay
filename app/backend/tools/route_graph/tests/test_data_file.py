@@ -9,7 +9,7 @@ import pytest
 from fastapi_app.services.route_graph import JumpCounts, load_solar_system_map
 from route_graph.data_file import Provenance, SolarSystem, write_solar_systems
 
-# Security values as ESI sends them: single-precision noise and all.
+# Security values with every digit a float can carry, so that any rounding shows.
 SYSTEMS = [
     SolarSystem(30000144, 0.9531123042106628, frozenset({30000142, 30000139})),
     SolarSystem(30000142, 0.4209645688533783, frozenset({30000144})),
