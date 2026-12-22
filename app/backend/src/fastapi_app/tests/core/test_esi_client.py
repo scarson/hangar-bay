@@ -1148,6 +1148,30 @@ async def test_a_later_item_page_contradicting_the_first_fails_the_fetch(page, r
     await _assert_item_fetch_stops_at(page, response, status, cause=None)
 
 
+@pytest.mark.parametrize(
+    "pages",
+    [
+        pytest.param([[1, 2], [1, 2]], id="page-parameter-ignored"),
+        pytest.param([[1, 2], [2, 3]], id="pages-shifted"),
+        pytest.param([[1, 1]], id="within-one-page"),
+    ],
+)
+async def test_a_repeated_item_record_fails_the_fetch(pages):
+    """A page count cannot vouch for rows: a repeat stands where another item should be."""
+    outcome, requests = await _fetch_items(
+        lambda page: httpx.Response(
+            200,
+            json=[{"record_id": n, "type_id": 587} for n in pages[page - 1]],
+            headers={"X-Pages": str(len(pages))},
+        ),
+        _NoCacheAccess(),
+    )
+
+    assert isinstance(outcome, ESIRequestFailedError), f"returned repeated rows: {outcome!r}"
+    assert str(ITEM_CONTRACT_ID) in outcome.message
+    _assert_unconditional_item_requests(requests, list(range(1, len(pages) + 1)))
+
+
 @pytest.mark.parametrize("page", [1, 3])
 @pytest.mark.parametrize("status", [420, 429, 503])
 async def test_a_transient_item_page_failure_is_retried_then_raises(page, status, caplog):

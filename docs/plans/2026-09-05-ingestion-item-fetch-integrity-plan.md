@@ -108,15 +108,15 @@ notes and commit messages.
 
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
-| 1 — Complete uncached item reads | 🚧 In progress | — (branch commit `6198954cc6`, not yet integrated) | Task 1 implemented and verified; 1/1 tasks complete |
-| 2 — Actual 304 and failure boundaries | 🚧 In progress | — (branch commit `ab5e83b181`, not yet integrated) | Task 2 implemented and verified; publication open |
+| 1 — Complete uncached item reads | 🚧 In progress | — (branch commit `fae8172`, not yet integrated) | Task 1 implemented and verified; 1/1 tasks complete |
+| 2 — Actual 304 and failure boundaries | 🚧 In progress | — (branch commit `6bdd97c`, not yet integrated) | Task 2 implemented and verified; publication open |
 
 ### Deviations
 
 - **Monitor snapshot built offline (Task 1).** The monitor CLI was not run, because its User-Agent carries a personal email address. `snapshot.json` came from the same `build_snapshot` and `serialize` functions over saved copies of both specs. See Task 1's monitor step.
-- **Snapshot carries six more changes than the header (Task 1).** The newest view moved to 2026-11-19, which drops six consumed `/universe/*` routes. See Task 1's monitor step.
+- **Repeated records fail the fetch (Task 1, added in review).** The independent review showed that two pages repeating the same rows with a consistent `X-Pages` stored half a contract as COMPLETED, or aborted the whole run when both copies reached one upsert. `get_contract_items` now raises when a `record_id` repeats within a fetch.
 - **Reviews (both tasks).** The execution session could not start a separate reviewer and had no second model provider. The implementer reviewed its own work; the independent and cross-provider reviews this plan asks for remain open for the PR.
-- **One documentation line beyond the listed files (Task 2).** `design/fastapi/00-fastapi-architecture-overview.md` named the deleted exception as its example, so `761bfc89c0` names `ESIRequestFailedError` instead.
+- **One documentation line beyond the listed files (Task 2).** `design/fastapi/00-fastapi-architecture-overview.md` named the deleted exception as its example, so `93504d2` names `ESIRequestFailedError` instead.
 - **Environment (both tasks).** Run on Linux with a per-worktree PostgreSQL and Redis, not the Windows setup in Verification environment. Neither the PowerShell commands nor `--basetemp` were needed.
 - Preparation PR review extended Task 1 to register the consumed `200 X-Pages` header in the ESI drift monitor, test its projection/comparison and regenerate that monitor's snapshot. This keeps the changed ESI dependency covered in the same implementation PR. The two-task sequence and production merge classification are unchanged.
 
@@ -166,7 +166,7 @@ The worktree-local `--basetemp` avoids an observed host-temp permissions failure
 
 ## Phase 1 — Complete uncached item reads
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:32Z on branch `claude/item-fetch-integrity`. Implemented in `6198954cc6` (2026-12-22); full backend suite 898 passed, flake8 clean. Awaiting integration into `dev`.
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:32Z on branch `claude/item-fetch-integrity`. Implemented in `fae8172` (2026-12-22); full backend suite 898 passed, flake8 clean. Awaiting integration into `dev`.
 
 ### Task 1: Return complete item pages without a cache dependency
 
@@ -314,7 +314,7 @@ Include the response request path in each message. Do not log bodies. No cache c
 
   > **Deviation, 2026-12-22.** Neither CLI command above was run: `USER_AGENT` in `monitor.py` contains a personal email address, which this session was not allowed to send. The specs for 2026-07-21 and 2026-11-19 had been saved separately with a generic agent. A throwaway script loaded them, checked their `info.version` against `PINNED_COMPATIBILITY_DATE` and the newest saved date, and wrote `serialize(build_snapshot(pinned, newest))`. Comparing the committed file with a rebuild from the same inputs reports no drift. The live check has not been run.
   >
-  > The regenerated file differs from the previous one by eight findings, none breaking: the item route's `X-Pages` added in each view (integer, `int64`, `required: false`), and six `/universe/*` routes absent from the newest view. Those six are a real upstream change at 2026-11-19, accepted here because the snapshot must describe both saved specs. The branch that documents that upstream change accepts the same six.
+  > Against `dev`, the regenerated file adds only the item route's `X-Pages` in each view (integer, `int64`, `required: false`).
 
   Verify both views contain the declared header's integer descriptor, upstream optionality, schema format and consumer, with no missing declaration. The dated upstream observation in this plan described `required: false`; investigate any changed declaration before accepting it. Confirm body projections remain intact and the intended diff adds only the item header projection/consumer. Investigate unrelated live drift instead of accepting it to make the check green. Require the check to exit 0 and report no drift. Rerun the focused modules, lint and full backend suite after integrating this step; the full suite already includes `tools` tests. No workflow, dependency, `pyproject.toml`, backend API export or frontend code-generation change belongs to this step.
 
@@ -322,7 +322,7 @@ Include the response request path in each message. Do not log bodies. No cache c
 
 ## Phase 2 — Actual 304 and failure boundaries
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:30:33Z on branch `claude/item-fetch-integrity`. Implemented in `ab5e83b181` (2026-12-22); full backend suite 899 passed, flake8 clean. Awaiting PR review and integration into `dev`.
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:30:33Z on branch `claude/item-fetch-integrity`. Implemented in `6bdd97c` (2026-12-22); full backend suite 899 passed, flake8 clean. Awaiting PR review and integration into `dev`.
 
 ### Task 2: Remove the unreachable exception and preserve real cached-region behavior
 

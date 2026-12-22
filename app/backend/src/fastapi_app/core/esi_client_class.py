@@ -359,8 +359,13 @@ class ESIClient:
                 raise ESIRequestFailedError(200, f"Empty item page for {page_path}")
             items.extend(page_items)
             if page == total_pages:
-                return items
+                break
             page += 1
+        # A repeated record means a page was served twice or the pages shifted between
+        # requests, so some other item is missing even though the page count matched.
+        if len({item.get("record_id") for item in items}) != len(items):
+            raise ESIRequestFailedError(200, f"Repeated item records for {path}")
+        return items
 
     def _read_contract_item_page(
         self, response: httpx.Response
