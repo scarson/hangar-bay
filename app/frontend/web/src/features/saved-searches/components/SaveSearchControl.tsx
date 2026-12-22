@@ -1,10 +1,11 @@
 // ABOUTME: Authed-only "Save search" control for the ContractsPage results header — inline name disclosure, posts search-minus-page.
 // ABOUTME: toSavedSearchParameters drops `page` and gates a sub-MIN_SEARCH_LENGTH search exactly as toApiQuery does, so a mid-typing 1–2-char search never 422s the save.
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Button } from '../../../components/Button'
 import { Input } from '../../../components/Input'
 import { ApiError } from '../../../lib/api/client'
 import type { components } from '../../../lib/api/schema'
+import { useFocusAfterFailure } from '../../../lib/useFocusAfterFailure'
 import { useCurrentUser } from '../../auth/hooks/useCurrentUser'
 import { MAX_SEARCH_LENGTH, searchText, type ContractSearch } from '../../contracts/filters'
 import { useCreateSavedSearch } from '../hooks/useSavedSearches'
@@ -81,6 +82,8 @@ export function SaveSearchControl({ search }: { search: ContractSearch }) {
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
   const create = useCreateSavedSearch()
+  const nameField = useRef<HTMLInputElement>(null)
+  useFocusAfterFailure(nameField, create.error)
 
   if (!user) return null
 
@@ -135,12 +138,10 @@ export function SaveSearchControl({ search }: { search: ContractSearch }) {
   return (
     <form onSubmit={submit} aria-label="Save this search" className="ml-auto flex flex-wrap items-center gap-2">
       <label htmlFor="save-search-name" className="sr-only">Search name</label>
-      <Input
-        id="save-search-name"
-        value={name}
-        onChange={editName}
-        placeholder="Name this search"
-      />
+      {/* autoFocus is safe here: the user's own Save search click reveals the
+          field and removes the button that held the focus. */}
+      {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
+      <Input ref={nameField} id="save-search-name" value={name} onChange={editName} placeholder="Name this search" autoFocus />
       <Button type="submit" variant="primary" disabled={create.isPending || name.trim().length === 0 || restrictions.length > 0}>
         Save
       </Button>

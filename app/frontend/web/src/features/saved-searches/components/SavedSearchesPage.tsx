@@ -7,6 +7,7 @@ import { Input } from '../../../components/Input'
 import { ApiError, type SavedSearch } from '../../../lib/api/client'
 import type { components } from '../../../lib/api/schema'
 import { useDocumentTitle } from '../../../lib/useDocumentTitle'
+import { useFocusAfterFailure } from '../../../lib/useFocusAfterFailure'
 import { RequireSignIn } from '../../auth/components/RequireSignIn'
 import { useCurrentUser } from '../../auth/hooks/useCurrentUser'
 import { parseContractSearch } from '../../contracts/filters'
@@ -131,6 +132,10 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
   const [name, setName] = useState(saved.name)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const renameCancelled = useRef(false)
+  const nameField = useRef<HTMLInputElement>(null)
+  const deleteButton = useRef<HTMLButtonElement>(null)
+  useFocusAfterFailure(nameField, rename.error)
+  useFocusAfterFailure(deleteButton, remove.error)
 
   // Auto-disarm the two-step delete after 5s so a stray first click can't leave the row armed
   // indefinitely (blur also disarms; this covers the focus-retained case). Cleared on unmount/re-arm.
@@ -210,7 +215,7 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
                 focus into it follows the disclosure (WCAG-recommended) rather than the page-load
                 disorientation jsx-a11y/no-autofocus guards against. */}
             {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
-            <Input id={`rename-${saved.id}`} value={name} onChange={editName} aria-describedby={renameFailure !== null ? failureId : undefined} autoFocus />
+            <Input ref={nameField} id={`rename-${saved.id}`} value={name} onChange={editName} aria-describedby={renameFailure !== null ? failureId : undefined} autoFocus />
             <Button type="submit" variant="primary" disabled={rename.isPending || name.trim().length === 0}>Save</Button>
             <Button type="button" onClick={cancelRename}>Cancel</Button>
           </form>
@@ -227,6 +232,7 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
           <Button onClick={openRename}>Rename</Button>
           {confirmDelete ? (
             <Button
+              ref={deleteButton}
               className="text-danger"
               disabled={remove.isPending}
               onClick={() => remove.mutate(saved.id)}
@@ -235,7 +241,7 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
               Confirm delete?
             </Button>
           ) : (
-            <Button className="text-danger" onClick={() => { clearFailures(); setConfirmDelete(true) }}>Delete</Button>
+            <Button ref={deleteButton} className="text-danger" onClick={() => { clearFailures(); setConfirmDelete(true) }}>Delete</Button>
           )}
         </div>
       ) : null}
