@@ -127,6 +127,9 @@ notes and commit messages.
 - The frontend unit suite is sensitive to machine load: the first page render in a test file takes about 450 ms, against a one-second default wait. The base commit fails the same tests under the same load. A longer suite-wide wait is the likely remedy and is left as a separate decision.
 - Two guards from Task 2.1 have no test that fails without them: the `!isPlaceholderData` clause and the recheck inside the page-correction updater. The request-identity comparison already covers the reachable cases. Both stay as the second layer the task specifies.
 - Leaving a valid page alone while another request's rows are held exposed the pager to a mismatch: `Pagination` in `ContractsPage.tsx` took its page from the URL and its total from the held response, so Back to page 3 briefly read "Page 3 of 1". This work introduced it; before, the page was rewritten to 1 at once. The pager now takes both from the response, as WEB-1 (view shape must follow the rows, not the URL) requires. One consequence is that a click on Next changes the page number when the rows arrive, not on the click.
+- An independent review found no high- or medium-severity product defects. Its smaller findings are fixed on the branch: `cd00fe4` (pager), `46e4bcc` and `a2d6696` (row failures), `214c32f` (save form), `f70e411` (keyboard focus), `3512718` (320 px layout) and `f1175b5` (filter limits), with missing guard tests in `db08f89` and `e3ad944`. Details are in the [verification note](../bug-hunts/2026-09-05-contract-search-remediation-verification.md).
+- Outside this work, `search_id` in `api/saved_searches.py` and `item_id` in `api/watchlist.py` accept integers wider than their columns and return a server error.
+- Focus also falls to the page body when a saved-search form closes by success or Cancel, and when a deleted row disappears. Left as found.
 
 ## Sources and approved scope
 

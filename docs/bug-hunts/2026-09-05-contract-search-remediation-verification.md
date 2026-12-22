@@ -3,25 +3,26 @@
 
 # Contract search remediation: verification
 
-Verification of the [remediation plan](../plans/2026-09-05-contract-search-bug-hunt-remediation-plan.md) for the six bugs, the fixture issue and the Name-sort decision in the [consolidated findings](2026-09-05-contract-search-consolidated.md). Run 2026-12-22 on `claude/contract-search-remediation`, whose last product change is `66767a2`. Nothing here has been merged or deployed.
+Verification of the [remediation plan](../plans/2026-09-05-contract-search-bug-hunt-remediation-plan.md) for the six bugs, the fixture issue and the Name-sort decision in the [consolidated findings](2026-09-05-contract-search-consolidated.md). Run 2026-12-22 on `claude/contract-search-remediation`, whose last product change is `f1175b5`. The suites and the trace were run on that change, after the fixes that followed an independent review. Nothing here has been merged or deployed.
 
 ## Result
 
-The product behavior is verified in unit, API and browser tests and in a real browser against the real API and PostgreSQL. Two things need attention in review: the frontend unit suite fails intermittently on a heavily loaded machine, with or without this work, and the Name sort costs more under broad item filters.
+The product behavior is verified in unit, API and browser tests and in a real browser against the real API and PostgreSQL. Two things need attention in review: the frontend unit suite has failed intermittently on a heavily loaded machine, with or without this work, and the Name sort costs more under broad item filters.
 
 ## Automated checks
 
 | Check | Result |
 | --- | --- |
-| Backend `pdm run pytest` (full, migration equivalence included) | 878 passed |
+| Backend `pdm run pytest` (full, migration equivalence included) | 953 passed |
+| Backend suite with continuous integration's settings (no `.env` file, so the environment is production) | 953 passed |
 | Backend `pdm run lint` | Clean |
-| Frontend unit suite, two workers | 584 passed, twice; no warnings in the output |
-| Frontend unit suite, default workers | 1 of 5 completed runs passed; see the next section |
-| Frontend `npm run test:future-clock`, two workers | 584 passed; no warnings in the output |
-| Frontend `npm run test:future-clock`, default workers | 583 passed, 1 failed; same cause |
+| Frontend unit suite, two workers | 593 passed; no warnings in the output |
+| Frontend unit suite, default workers | 593 passed in one run; earlier, 1 of 5 completed runs passed; see the next section |
+| Frontend `npm run test:future-clock`, two workers | 593 passed; no warnings in the output |
+| Frontend `npm run test:future-clock`, default workers | Not repeated; before the review fixes, 583 passed and 1 failed for the same cause |
 | Frontend `npm run lint`, `npm run build` | Clean |
-| `pdm run export-openapi`, then `npm run generate:api` | No difference from the committed files |
-| Playwright fixture lane, desktop and mobile, existing specs unchanged | 146 passed; the 7 opt-in live-smoke tests skipped |
+| `pdm run export-openapi`, then `npm run generate:api` | Regenerated and committed with the filter-limit change |
+| Playwright fixture lane, desktop and mobile | 157 passed, 8 skipped: the 3 opt-in live-smoke tests, and 5 that apply to only the other screen size |
 
 Playwright ran through a temporary config outside the repository. It reused the project's config, pointed at the Chromium build already installed (revision 1243, where Playwright 1.61.1 expects 1228), and served this checkout on its own port with three workers.
 
@@ -29,13 +30,23 @@ Red-before-green evidence for each fix is recorded per phase in the plan.
 
 ### Unit suite under load
 
-With the default worker count, on four cores shared with other work at a load average of 6 to 15, runs failed one to four tests each. The failures were timeouts: a one-second wait for a file's first page render, or the five-second limit on an accessibility test.
+This section describes the runs made before the review fixes. With the default worker count, on four cores shared with other work at a load average of 6 to 15, runs failed one to four tests each. The failures were timeouts: a one-second wait for a file's first page render, or the five-second limit on an accessibility test.
 
 - **It is not specific to this work.** The base commit `bd96099`, run alternately with this branch, failed two of three runs with one and seven failures. Both sides failed the same tests, including ones in files this work does not touch. Two earlier base runs passed.
 - **The cause is a slow first render.** In a separate probe, the first page render in a test file took about 450 ms and the second about 70 ms, close enough to the one-second default to be pushed past it when the CPU is contended.
-- **This work adds load.** The suite grew by 75 tests. Tests common to both versions ran about 10% slower on the branch in the median, within the variation between runs.
+- **This work adds load.** The suite had grown by 75 tests. Tests common to both versions ran about 10% slower on the branch in the median, within the variation between runs.
 
 No assertion, timeout or retry setting was changed. The likely remedy is a longer suite-wide wait for asynchronous queries, which affects all 16 files that render the whole app, so it is left as a separate decision.
+
+## Fixes after the independent review
+
+- **Pager.** The page number and the total now come from the same response, so Back no longer shows "Page 3 of 1" while the earlier rows load.
+- **Saved rows.** The answer to a cancelled rename is ignored, so it cannot close a reopened form or hide a delete failure. When a rename and a delete both fail, both messages show.
+- **Save form.** Editing the name clears a failure about it.
+- **Keyboard focus.** The name field takes the focus when the save form opens. After a failed save, rename or delete, the focus returns to the name field or the delete button, unless the user has moved it. Checked in Chromium at both screen sizes, because jsdom does not drop focus from a disabled button.
+- **320 px.** A saved search's whole name and summary are readable, with the actions below them.
+- **Filter limits.** Integers beyond their column and text containing NUL return 422, on the contract list and when a search is saved. Stored rows beyond those limits still list, rename and delete.
+- **Two guards now have tests that fail without them:** the one against sending a save twice, and the one that opens the filter rail before focusing its search field.
 
 ## Browser to database trace
 
