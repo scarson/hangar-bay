@@ -80,7 +80,7 @@ The webhook URL is both a **credential** (anyone holding it can post to the chan
 | **Reading someone else's webhook** | Every query is scoped to the session's user; no route takes a webhook id |
 | **CSRF** | Session cookie is `SameSite=Lax`; all mutations are PUT, POST or DELETE |
 
-**Residual risk.** A database dump plus `TOKEN_CIPHER_KEYS` exposes every webhook, as it does ESI tokens. Separately, a previous character owner's session survives a transfer today, because `get_current_user` compares only the character id. They could add a new webhook until it expires (30 days at most). That is an existing auth gap, reported with this spec and not fixed by it.
+**Residual risk.** A database dump plus `TOKEN_CIPHER_KEYS` exposes every webhook, as it does ESI tokens. Separately, a previous character owner's session survives a transfer today, because `get_current_user` compares only the character id. They could add a new webhook until it expires (30 days at most). That is an existing auth gap, reported with this spec and not fixed by it. Third, if a log handler itself fails (a full disk, a closed stream), Python prints the raw record to stderr, past the formatter. A token would be in that record only if the httpx filter had also stopped working.
 
 ## 5. The URL rule
 
