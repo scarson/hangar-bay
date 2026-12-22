@@ -86,7 +86,7 @@ test.describe('discord webhook', () => {
     const save = card.getByRole('button', { name: 'Save and send test' })
     await expect(save).toBeDisabled()
 
-    await card.getByLabel('Discord webhook URL').fill(WEBHOOK_URL)
+    await card.getByLabel('Webhook URL').fill(WEBHOOK_URL)
     await save.click()
     await expect(card.getByText('Sending to webhook …5344')).toBeVisible()
     await expect(card.getByText(/discord is connected/i)).toBeVisible()
@@ -104,7 +104,7 @@ test.describe('discord webhook', () => {
     await card.getByRole('button', { name: 'Remove' }).click()
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false)
     await card.getByRole('button', { name: 'Confirm remove?' }).click()
-    await expect(card.getByLabel('Discord webhook URL')).toHaveValue('')
+    await expect(card.getByLabel('Webhook URL')).toHaveValue('')
     await expect(card.getByText('Discord webhook removed.')).toBeVisible()
     expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1)
   })
@@ -113,7 +113,7 @@ test.describe('discord webhook', () => {
     const detail = "That isn't a Discord webhook URL."
     await interceptDiscordWebhook(page, makeDiscordWebhook(), { save: { status: 400, body: { detail } } })
     await page.goto('/notifications')
-    const field = page.getByRole('region', { name: 'Discord' }).getByLabel('Discord webhook URL')
+    const field = page.getByRole('region', { name: 'Discord' }).getByLabel('Webhook URL')
     await field.fill('https://example.com/not-a-webhook')
     await page.getByRole('button', { name: 'Save and send test' }).click()
     await expect(page.getByRole('alert').filter({ hasText: detail })).toBeVisible()

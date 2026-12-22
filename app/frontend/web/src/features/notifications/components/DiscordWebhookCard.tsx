@@ -236,7 +236,7 @@ function WebhookUrlForm({
   }
   return (
     <form onSubmit={submit} noValidate aria-label="Connect a Discord webhook" className="flex flex-col gap-1">
-      <label htmlFor="discord-webhook-url" className="text-label">Discord webhook URL</label>
+      <label htmlFor="discord-webhook-url" className="text-label">Webhook URL</label>
       <div className="flex flex-wrap items-center gap-2">
         {/* Uncontrolled, because React mirrors a controlled value into the DOM's value attribute and
             holds it in component state. Unnamed, so no native submission can put it in the address
@@ -264,7 +264,7 @@ function WebhookUrlForm({
       {failure ? (
         <p id="discord-webhook-error" role="alert" aria-live="polite" className="text-xs text-danger">{failure}</p>
       ) : null}
-      <p id="discord-webhook-hint" className="max-w-[65ch] text-xs text-ink-dim">
+      <p id="discord-webhook-hint" className="text-xs text-ink-dim">
         In Discord, open Edit Channel, then Integrations, then Webhooks. Create one and copy its URL.
       </p>
     </form>

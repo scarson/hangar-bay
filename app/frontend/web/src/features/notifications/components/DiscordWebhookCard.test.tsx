@@ -41,7 +41,7 @@ function stubBackend(initial: Record<string, unknown>, answers: { put?: () => An
 }
 
 const card = () => screen.findByRole('region', { name: 'Discord' })
-const field = () => screen.getByLabelText('Discord webhook URL')
+const field = () => screen.getByLabelText('Webhook URL')
 const button = (name: string | RegExp) => screen.getByRole('button', { name })
 /** The page's own live region: the only unnamed status node once everything has loaded. */
 const announced = () => screen.getAllByRole('status').filter((node) => !node.hasAttribute('aria-label')).map((node) => node.textContent).join('')
@@ -98,7 +98,7 @@ describe('DiscordWebhookCard states', () => {
     expect(section).toHaveTextContent('Last alert delivered 3h ago')
     expect(section).not.toHaveTextContent(/failing/)
     expect(within(section).getAllByRole('button').map((b) => b.textContent)).toEqual(['Send test', 'Replace', 'Remove'])
-    expect(screen.queryByLabelText('Discord webhook URL')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Webhook URL')).not.toBeInTheDocument()
   })
 
   it('says so when nothing has been delivered yet', async () => {
@@ -320,7 +320,7 @@ describe('managing a saved webhook', () => {
     expect(field()).toHaveFocus()
     await userEvent.type(field(), SECRET_URL)
     await userEvent.click(button('Cancel'))
-    expect(screen.queryByLabelText('Discord webhook URL')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Webhook URL')).not.toBeInTheDocument()
     expect(button('Replace')).toHaveFocus()
 
     await userEvent.click(button('Replace'))
@@ -328,7 +328,7 @@ describe('managing a saved webhook', () => {
     await userEvent.type(field(), SECRET_URL)
     await userEvent.click(button('Save and send test'))
     expect(await screen.findByText('Sending to webhook …9911')).toBeInTheDocument()
-    expect(screen.queryByLabelText('Discord webhook URL')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Webhook URL')).not.toBeInTheDocument()
   })
 
   it('removes the webhook only after a second click', async () => {
@@ -352,7 +352,7 @@ describe('managing a saved webhook', () => {
     const section = await card()
     await waitFor(() => expect(section).toHaveTextContent(/webhook removed/i))
     expect(within(section).queryByRole('button')).not.toBeInTheDocument()
-    expect(within(section).queryByLabelText('Discord webhook URL')).not.toBeInTheDocument()
+    expect(within(section).queryByLabelText('Webhook URL')).not.toBeInTheDocument()
   })
 
   it('reports a removal that failed', async () => {
@@ -372,7 +372,7 @@ describe('managing a saved webhook', () => {
     await userEvent.click(button('Replace'))
     await userEvent.type(field(), SECRET_URL)
     act(() => { queryClient.setQueryData(['auth', 'me'], { character_id: 91000002, character_name: 'Other Pilot' }) })
-    await waitFor(() => expect(screen.queryByLabelText('Discord webhook URL')).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByLabelText('Webhook URL')).not.toBeInTheDocument())
     expect(await screen.findByRole('button', { name: 'Replace' })).toBeInTheDocument()
   })
 })

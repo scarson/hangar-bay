@@ -42,7 +42,7 @@ describe('accessibility (axe) — Discord card', () => {
   it('a refused URL has no violations', async () => {
     stubStatus({ available: true })
     const { container } = renderApp('/notifications')
-    await userEvent.type(await screen.findByLabelText('Discord webhook URL'), 'https://example.com/')
+    await userEvent.type(await screen.findByLabelText('Webhook URL'), 'https://example.com/')
     await userEvent.click(screen.getByRole('button', { name: 'Save and send test' }))
     await screen.findByText(/isn't a discord webhook url/i)
     expect(await axe(container)).toHaveNoViolations()
