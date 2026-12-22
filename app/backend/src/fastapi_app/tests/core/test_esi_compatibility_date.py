@@ -3,9 +3,11 @@
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
-from fastapi_app.core.config import Settings
+from fastapi_app.core.config import Settings, get_settings
 from fastapi_app.core.esi_client_class import ESIClient
+from fastapi_app.core.http_client import close_http_client, init_http_client
 
 pytestmark = pytest.mark.asyncio
 
@@ -48,6 +50,18 @@ async def test_esi_client_sends_the_compatibility_date_header():
         await http_client.get("/anything")
 
     assert seen.get("x-compatibility-date") == settings.ESI_COMPATIBILITY_DATE
+
+
+async def test_the_shared_client_for_user_requests_sends_the_esi_headers():
+    """User requests reach ESI through the client on app.state, not ESIClient's own."""
+    app = FastAPI()
+    init_http_client(app)
+    try:
+        sent = app.state.http_client.headers
+        for name, value in ESIClient.default_headers(get_settings()).items():
+            assert sent.get(name) == value, name
+    finally:
+        await close_http_client(app)
 
 
 async def test_compatibility_date_matches_the_spec_monitor_snapshot():

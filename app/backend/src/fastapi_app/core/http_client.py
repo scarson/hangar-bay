@@ -1,6 +1,7 @@
 import httpx
 from fastapi import FastAPI
 from .config import get_settings
+from .esi_client_class import ESIClient
 
 settings = get_settings()
 
@@ -10,7 +11,7 @@ def init_http_client(app: FastAPI) -> None:
     Initializes and attaches a shared httpx.AsyncClient to the application state.
     """
     headers = {
-        "User-Agent": settings.ESI_USER_AGENT,
+        **ESIClient.default_headers(settings),
         "Accept-Language": "en",
         "accept": "application/json",
     }
