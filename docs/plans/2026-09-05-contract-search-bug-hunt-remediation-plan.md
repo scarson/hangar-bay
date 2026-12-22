@@ -107,8 +107,8 @@ notes and commit messages.
 | Phase | Status | Ship SHA(s) | Notes |
 | --- | --- | --- | --- |
 | 1 — Restore trustworthy fixtures | 🚧 IN PROGRESS | `5e5c764` (on branch) | O1 |
-| 2 — Keep results attached to their requests | 🚧 IN PROGRESS | — | B1, B3 |
-| 3 — Validate saved-search boundaries | ⬜ NOT STARTED | — | B2, B6; approved stored-text policy |
+| 2 — Keep results attached to their requests | 🚧 IN PROGRESS | `5369350` (on branch) | B1, B3 |
+| 3 — Validate saved-search boundaries | 🚧 IN PROGRESS | — | B2, B6; approved stored-text policy |
 | 4 — Explain saved-row operations and criteria | ⬜ NOT STARTED | — | B4, B5 |
 | 5 — Order displayed headlines | ⬜ NOT STARTED | — | Approved Name-sort semantics |
 | 6 — Verify and integrate | ⬜ NOT STARTED | — | All findings |
@@ -172,7 +172,9 @@ if (new URL(url).pathname === '/api/v1/me/notifications/') {
 
 ## Phase 2 — Keep results attached to their requests
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:22:11Z on `claude/contract-search-remediation`
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:22:11Z on `claude/contract-search-remediation`. Tasks complete in `5369350`; becomes SHIPPED when reachable on `origin/dev`.
+
+**Evidence:** red first on intended assertions: Back settled on page 1 instead of 3; a held item-exchange page rewrote an auction page 3 to 1; the failed taxonomy refresh left the controls open and captured `itemSurfaceReady: true`. Green: 400 tests over the contracts and watchlist features with clean output. Mutation checks: comparing raw URL state instead of the request breaks both shared-cache cases, dropping the identity check breaks the debounce case, and dropping `isSuccess` breaks the readiness case. The `isPlaceholderData` clause and the updater recheck survive their own mutations. They are retained as the plan's defense in depth, not as independently tested behavior. The existing transient-redirect test now gives its page-9 envelope a distinct total, because the held page-1 rows no longer trigger the redirect and shared its old synchronization text.
 
 ### Task 2.1 — Protect page correction and readiness transitions
 
@@ -180,8 +182,8 @@ if (new URL(url).pathname === '/api/v1/me/notifications/') {
 
 **Modify:** `app/frontend/web/src/features/contracts/hooks/useTaxonomy.ts`, `hooks/useContracts.ts`, `components/ContractsPage.tsx`, `hooks/hooks.test.tsx`, `components/pages.test.tsx` (the last four paths share the contracts feature prefix).
 
-- [ ] Invoke TDD. Read both pitfalls, especially WEB-1, TEST-2/5/7/8/25/29/30. Write intended-behavior tests in the existing real router/hook harness. Use the [runtime observation source](../bug-hunts/2026-09-05-contract-search-runtime-observations.tsx.txt) as fixture evidence, with expected outcomes corrected.
-- [ ] Back regression: serve Tristan with total 200 and Rifter with total 10, reflecting requested page in each row label. Start `/contracts?search=Tristan&page=3`. Click Next. Enter Rifter. Await its page 1. Then go Back. Assert final full URL search and visible `Tristan page 3`, never page 1. Separately hold placeholder responses between different populations. Assert no clamp before matching data. Seed an out-of-range cached result for `Rifter`. Then navigate to the same page with raw ` Rifter `. After debounce, the shared cached response must still permit valid correction. Cover two different sub-three-character terms that both serialize to absent search. Preserve existing genuine invalid-page and zero-total behavior.
+- [x] Invoke TDD. Read both pitfalls, especially WEB-1, TEST-2/5/7/8/25/29/30. Write intended-behavior tests in the existing real router/hook harness. Use the [runtime observation source](../bug-hunts/2026-09-05-contract-search-runtime-observations.tsx.txt) as fixture evidence, with expected outcomes corrected.
+- [x] Back regression: serve Tristan with total 200 and Rifter with total 10, reflecting requested page in each row label. Start `/contracts?search=Tristan&page=3`. Click Next. Enter Rifter. Await its page 1. Then go Back. Assert final full URL search and visible `Tristan page 3`, never page 1. Separately hold placeholder responses between different populations. Assert no clamp before matching data. Seed an out-of-range cached result for `Rifter`. Then navigate to the same page with raw ` Rifter `. After debounce, the shared cached response must still permit valid correction. Cover two different sub-three-character terms that both serialize to absent search. Preserve existing genuine invalid-page and zero-total behavior.
 
 ```ts
 act(() => router.history.back())
@@ -189,9 +191,9 @@ await screen.findByText('Tristan page 3')
 expect(router.state.location.search).toMatchObject({ search: 'Tristan', page: 3 })
 ```
 
-- [ ] Readiness regression: complete taxonomy -> begin ordinary held refetch -> failure with retained complete data -> changed `min_me` -> replacement rows -> successful complete recovery. During the ordinary refetch, the live gate remains open. After error, the controls close. Later rows capture false readiness. Held rows retain their own fetch-time warning state until replaced. Assert cache status, returned metadata, actual warning and control behavior. Call count alone is insufficient. Keep cold failure/timeout and partial/complete tests.
-- [ ] Run `npm.cmd test -- src/features/contracts/hooks/hooks.test.tsx src/features/contracts/components/pages.test.tsx --reporter=dot` and capture failures in intended assertions.
-- [ ] Share readiness in `useTaxonomy.ts`. Both `useItemSurfaceReady` and `useContracts` consume it:
+- [x] Readiness regression: complete taxonomy -> begin ordinary held refetch -> failure with retained complete data -> changed `min_me` -> replacement rows -> successful complete recovery. During the ordinary refetch, the live gate remains open. After error, the controls close. Later rows capture false readiness. Held rows retain their own fetch-time warning state until replaced. Assert cache status, returned metadata, actual warning and control behavior. Call count alone is insufficient. Keep cold failure/timeout and partial/complete tests.
+- [x] Run `npm.cmd test -- src/features/contracts/hooks/hooks.test.tsx src/features/contracts/components/pages.test.tsx --reporter=dot` and capture failures in intended assertions.
+- [x] Share readiness in `useTaxonomy.ts`. Both `useItemSurfaceReady` and `useContracts` consume it:
 
 ```ts
 export function isItemSurfaceReady(
@@ -201,7 +203,7 @@ export function isItemSurfaceReady(
 }
 ```
 
-- [ ] Keep readiness in the query key and fetch-time metadata. Keep cold readiness gating. In `ContractsPage`, compare canonical API-query identity using `hashKey` from `@tanstack/react-query` and existing `toApiQuery`. Raw text can differ while sharing the same cached request. Keep `sameSearch` unchanged for debounce state equality. Exclude placeholder responses. Recheck canonical identity inside the updater:
+- [x] Keep readiness in the query key and fetch-time metadata. Keep cold readiness gating. In `ContractsPage`, compare canonical API-query identity using `hashKey` from `@tanstack/react-query` and existing `toApiQuery`. Raw text can differ while sharing the same cached request. Keep `sameSearch` unchanged for debounce state equality. Exclude placeholder responses. Recheck canonical identity inside the updater:
 
 ```ts
 const sameRequest = (a: ContractSearch, b: ContractSearch) =>
@@ -217,12 +219,12 @@ navigate({
 })
 ```
 
-- [ ] Define the pure `sameRequest` helper outside the component. Read `isPlaceholderData` from the existing query result. Narrow `data` explicitly before the callback for TypeScript. Preserve response size fallback and the transient correction loading branch. An `isPlaceholderData` check alone does not cover the settled query held during debounce. Canonical identity alone does not exclude held data during a readiness-key transition.
-- [ ] Rerun targeted tests and `npm.cmd run lint`. Use deferred responses/fake-timer advancement with settled React work if a test races. Never remove/relax the URL assertion. Never remove/relax the metadata or warning assertion. Review pitfalls before completion. Commit `fix(web): preserve requested pages and readiness after refresh errors`.
+- [x] Define the pure `sameRequest` helper outside the component. Read `isPlaceholderData` from the existing query result. Narrow `data` explicitly before the callback for TypeScript. Preserve response size fallback and the transient correction loading branch. An `isPlaceholderData` check alone does not cover the settled query held during debounce. Canonical identity alone does not exclude held data during a readiness-key transition.
+- [x] Rerun targeted tests and `npm.cmd run lint`. Use deferred responses/fake-timer advancement with settled React work if a test races. Never remove/relax the URL assertion. Never remove/relax the metadata or warning assertion. Review pitfalls before completion. Commit `fix(web): preserve requested pages and readiness after refresh errors`.
 
 ## Phase 3 — Validate saved-search boundaries
 
-**Execution Status:** ⬜ NOT STARTED
+**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:28:31Z on `claude/contract-search-remediation`
 
 ### Task 3.1 — Bound creation while preserving stored reads
 
