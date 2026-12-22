@@ -60,7 +60,7 @@ distributing its data. Read on 2026-12-22, it grants a right to
 > "(a) use, display, and distribute the Game Data within an Application used for the Purpose"
 
 where an Application is "any application software designed, deployed or administered by Developer to provide
-functionality for or in conjunction with EVE", and the Purpose requires that it be "offered for
+functionality for or in conjunction with EVE via ESI or any other CCP tool", and the Purpose requires that it be "offered for
 non-commercial and non-profit use". Rights not granted are reserved. It also requires a notice, which the
 data directory's README carries. It does not mention source repositories, or say whether a file committed
 beside an application's code is "within" it. This repository's own licence is MIT, which on its face would

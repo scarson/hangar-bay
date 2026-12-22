@@ -12,7 +12,7 @@ Ingestion asks ESI what a type, group, category or NPC station is. CCP removed t
 
 **Recommendation:** at the start of each hourly aggregation run, check whether the SDE has a new release. If a table we use has changed, download it and replace our copy in Postgres. Ingestion and the watchlist then read Postgres and make no static-data request at all.
 
-Six PRs. The first loads the tables without using them, and compares them with what production already stores. The third switches over. The courier-map PR needs only the first two, and it replaces the pending 22,500-request ESI crawl with two downloads.
+Six PRs. The first loads the tables without using them, and compares them with what production already stores. The third switches over. The courier-map PR needs only the first two, and it takes two downloads where an ESI crawl would have taken 22,500 requests.
 
 ## 2. What was measured
 
@@ -189,7 +189,7 @@ A hotfix still travels through `dev` and a `dev` to `main` release PR, which Sam
 |---|---|---|---|
 | 1 | Sync whole tables into Postgres, or fetch each record on first sight and keep it there? | Sync whole tables. The other is less to build but needs its own refresh rule (section 3) | The sync. PR 1 changes no behaviour, so choosing the other later wastes only PR 1 |
 | 2 | Is SDE-derived data acceptable in this public repository? **Sam: yes, 2026-12-22,** for the courier map; held until he has confirmed the licence conditions | Your call; facts below. `regions.ts` is already committed from ESI | Commit nothing beyond `regions.ts` and hand-written test records. The runtime sync does not depend on this; the courier map does |
-| 3 | Build the courier map from the SDE instead of running the ESI crawl? **Sam: yes, 2026-12-22** | Yes: two downloads instead of about 22,500 requests | Don't run the crawl. It stays available |
+| 3 | Build the courier map from the SDE instead of running the ESI crawl? **Sam: yes, 2026-12-22** | Yes: two downloads instead of about 22,500 requests | Don't run the crawl |
 | 4 | Show CCP's proprietary notice in the application? The frontend has none today | Yes, as a small separate PR, after checking the current wording | Nothing changes. This plan neither adds nor needs it |
 | 5 | How soon to raise the compatibility date after the switch? | In the next release, to protect against case B | It stays at `2026-07-21`. Reverting is one constant and the snapshot |
 
@@ -350,7 +350,7 @@ About 90 lines in `test_background_aggregation.py` assign ESI mocks. Replace the
 
 By now the manifest lists four ESI operations: public contracts, contract items, `/universe/names` and `/universe/ids`. The committed snapshot shows all four identical at `2026-07-21` and `2026-11-19`. Live requests at `2026-11-19`, using the versioned paths we send, answered 200 for all four; one contract's items were identical at both dates.
 
-1. Search for any other static `/universe/` caller. The courier crawler pins its own date and is unaffected.
+1. Search for any other static `/universe/` caller. The courier-map generator already reads the SDE and calls none.
 2. Change `ESI_COMPATIBILITY_DATE` in `core/config.py` and `PINNED_COMPATIBILITY_DATE` in the monitor together. Change the monitor's first and watch `test_esi_compatibility_date.py` fail, since it requires the two to match. After step 3, `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a removed route is still consumed.
 3. Regenerate the snapshot, stating the reason in the PR (ESI-4).
 4. Mark ESI-5 resolved in the pitfalls document.

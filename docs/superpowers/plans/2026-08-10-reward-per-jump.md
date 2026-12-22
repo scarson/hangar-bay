@@ -129,7 +129,7 @@ notes and commit messages.
 ### Deviations
 - 2026-12-22: Phases 1 and 2 reworked for [Decision 1's outcome](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22): a map crawled from ESI replaces the vendored Fuzzwork CSVs.
 - 2026-12-22: [Task 2.1](#task-21-schema) stores the two counts Decision 3 names; the ratio and the tier are derived on read instead of stored.
-- 2026-12-22: Task 1.4's comparison against ESI's `/route/` is dropped. It existed to validate a third party's edge list; the edges now come from CCP, and [Phase 5](#phase-5--full-crawl-and-acceptance) checks known distances instead.
+- 2026-12-22: Task 1.4's comparison against ESI's `/route/` is dropped. It existed to validate a third party's edge list; the edges now come from CCP, and [Phase 5](#phase-5--the-real-map-and-acceptance) checks known distances instead.
 - 2026-12-22: [Task 1.3](#task-13-the-sde-source) was rebuilt on CCP's Static Data Export after the ESI crawl had been built. Sam changed the source and approved deleting the crawler; the spec's [decision record](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22) says why. The file format, loader and search did not change.
 - 2026-12-22: Collateral and Volume are hidden in the courier list, by Sam's decision, which overrides [Task 4.2](#task-42-per-row-security-tier-disclosure)'s rule against touching the existing columns. They stay on the contract page.
 - 2026-12-22: [Task 1.3](#task-13-the-sde-source)'s tests are all in `test_generate.py`, run through the command line against the in-memory SDE in `fake_sde.py`; there is no separate `test_sde_source.py`.

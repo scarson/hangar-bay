@@ -1,7 +1,7 @@
 # ABOUTME: Checks the committed solar-system map against known New Eden distances and totals.
 # ABOUTME: Skips while the generated map is absent, which the application treats as "jumps unknown".
-"""None of the expected figures was taken from the map being checked. The totals and the Jita
-to Amarr pair come from a third-party export of the map
+"""The expected figures were not taken from the map being checked, except the link count, which
+says so. The other totals and the Jita to Amarr pair come from a third-party export of the map
 (docs/superpowers/specs/2026-08-10-reward-per-jump-spec.md, "the edge list, actually
 fetched"); the 42 jumps to 1DQ1-A come from ESI's own router
 (docs/superpowers/specs/2026-08-01-courier-route-jumps-spike.md); the 31 jumps to G-0Q86 come
@@ -105,6 +105,14 @@ def test_no_system_sits_so_close_to_the_high_sec_cutoff_that_precision_decides_i
 
 def test_every_system_is_present_with_or_without_stargates(neighbours):
     assert len(neighbours) == 8490
+
+
+def test_the_number_of_stargate_links_has_not_changed_unnoticed(neighbours):
+    """Counted in CCP's own stargate table, release 20261217T111834Z, so this cannot show that
+    the table was complete then. It makes any later change in the links a deliberate one: losing
+    a single link moves none of the other totals unless it cuts a system off. The third-party
+    export of August 2026 had 6,989; which two links it lacked was not established."""
+    assert sum(len(linked) for linked in neighbours.values()) == 2 * 6991
 
 
 def test_the_connected_systems_and_their_components_are_all_present(neighbours):
