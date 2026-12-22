@@ -12,8 +12,9 @@
  * composition breakdown) and NO item array; the detail response carries the
  * row plus every item, both offered and requested. The builders take item
  * inputs either way and derive the summaries the same way the service does
- * (contract_service._primary_label / _composition / _blueprint_summary), so a
- * fixture cannot claim a label its items do not support.
+ * (contract_service._primary_label / _composition / _blueprint_summary /
+ * _requested_item_row_count), so a fixture cannot claim a label its items do not
+ * support.
  *
  * Sort keys in canned datasets are strictly ordered — distinct prices,
  * names, and dates — so ordering assertions never rely on tiebreakers
@@ -140,6 +141,7 @@ export interface WireContract {
   primary_label: string
   composition: WireComposition | null
   blueprint_summary: WireBlueprintSummary | null
+  requested_item_row_count: number | null
 }
 
 /** A detail response: the row plus both sides of the trade. */
@@ -402,6 +404,14 @@ export function makeContract(input: ContractInput = {}): WireContract {
       overrides.blueprint_summary !== undefined
         ? overrides.blueprint_summary
         : deriveBlueprintSummary(offered),
+    // NULL when the contract holds no item rows: zero would claim that nothing is
+    // requested, which an unfetched contract gives no evidence for.
+    requested_item_row_count:
+      overrides.requested_item_row_count !== undefined
+        ? overrides.requested_item_row_count
+        : rows.length === 0
+          ? null
+          : rows.length - offered.length,
   }
 }
 

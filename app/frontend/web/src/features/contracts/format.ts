@@ -31,6 +31,15 @@ export function formatIsk(value: number | null | undefined): string {
   return value == null ? '—' : ISK.format(value)
 }
 
+/**
+ * Whether a contract asks for items on top of its price, so the price alone is
+ * not what it costs. An absent count means no item data is held, which is not a
+ * claim either way and so says nothing.
+ */
+export function requestsItems(contract: Contract): boolean {
+  return (contract.requested_item_row_count ?? 0) > 0
+}
+
 // Cargo is measured across nine orders of magnitude — a blueprint copy is
 // 0.01 m³ and a freighter load is hundreds of thousands — so one fixed
 // precision cannot serve both. Two decimals below 100, none above.
