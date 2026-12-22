@@ -22,7 +22,7 @@
 | 4 | Shared rate-limit governor, and the failed-lookup fix | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-governor` (stacked on Slice 3) | [PR #227](https://github.com/scarson/hangar-bay/pull/227) |
 | 5a | Extract enrichment and lock code, no behaviour change | Routine | 🚧 code complete on `claude/extract-item-enrichment` (stacked on Slice 4) | not opened yet |
 | 5b-schema | Retry columns only: migration and model fields | Review (schema) | 🚧 code complete on `claude/item-fetch-retry-columns` (stacked on 5a); must be deployed before 5b is merged | not opened yet |
-| 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | ⬜ after 5b-schema | none |
+| 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | 🚧 code complete on `claude/separate-discovery-and-enrichment` (stacked on 5b-schema). **Before it is merged:** deploy 5b-schema, and compare production's stage timings with the budgets (the slice's gate) | not opened yet |
 | 6 | `Expires`-driven discovery, explicit staleness setting | Review (`/ready` contract) | ⬜ after 5b | none |
 
 **Keep this table true.** On claim: set 🚧 with a UTC timestamp and branch. On ship: record the SHA and PR in a separate commit after the work. On deviation or discovery: add one line below and the detail in the slice. All slices edit the same two or three files, so they run one after another. Merge classes come from [git strategy, Merge authority](../../git-strategy.md#merge-authority). A Routine slice still waits for any open Review PR it overlaps.
@@ -59,8 +59,24 @@
 - **Slice 5a, two more modules than planned:** discovery and enrichment both split id lists and look up single ESI objects. `chunk_ids` went to `services/db_upsert.py`, whose bind-parameter limit it serves, and `resolve_esi_objects` to `services/esi_lookups.py`. The methods of `ContractEnrichmentService` that the aggregation service calls lost their leading underscore.
 - **Slice 5a, what is not identical:** one shared lock has one wording. The matcher's token-mismatch warning now ends like the aggregation's ("Leaving the current holder's lock intact"). The matcher also gains what Slice 3 gave the aggregation: a lock granted just as the run is cancelled is released.
 - **Slice 5a, two expected log records name another module.** `Failed to fetch items for contract ...` is now logged by `services.contract_enrichment`, because a logger is named after its module. Level and message are unchanged, and no other assertion changed. The two copies of the release script are one, so the test that ran both now runs one.
+- **Slice 5b, built before its gate:** see the slice's gate for what must be true before it is merged.
+- **Slice 5b, a hard limit needs two cancellations:** the plan relied on `asyncio.timeout`. When the database does not answer, asyncpg waits without limit for a cancelled query to be confirmed, so the job, its lock and the write lock stayed held for ever. `time_limit` in `services/job_limits.py` cancels again 10 s later (pitfall DEPLOY-9). The backlog measurement each job ends with has a limit of its own, 30 s, enforced the same way.
+- **Slice 5b, a stop during type lookups is judged per contract:** the plan wrote nothing for the whole batch. Then 50 or more failing types could use up every run: each would repeat the same batch and store nothing. Now a contract whose types were all found is completed, one with a type ESI refused is put off, and one with a type never asked for is left unchanged. No `raise_when_stopped` flag was needed.
+- **Slice 5b, a type, group or category that fails is asked for once per run,** however many batches hold it.
+- **Slice 5b, watchers are alerted before the taxonomy names are filled in,** because that step may wait for ESI. The names are written in several short transactions, none of them open during a request.
+- **Slice 5b, an empty item list counts like a gone contract in the stall alarm,** because neither is a fault of ours.
+- **Slice 5b, station lookups moved to the discovery lane** under a route label of their own, `universe_stations`. Only discovery asks for stations, and enrichment's errors must not hold it back.
+- **Slice 5b, one more stage:** `resolve_names`, for the name and station lookups between `sweep` and `persist_contracts`. Discovery's log line no longer carries item counts; enrichment's does.
+- **Slice 5b, assertions that changed:** the old lock key and the TTL from the interval, as planned. Also the run budget and its clamp, which are gone, and the line that counted skipped contracts, which the queue never reads now. Enrichment that completes none of its contracts through a fault is a `failure`, where the single job reported a success. A contract with an unusable item list no longer aborts the run; its fetch counts as `failed`. Log lines name the job they come from. Tests that relied on items kept in memory between runs now check the retry columns, and items are fetched again when a type lookup is retried. One test was dropped with that memory: `test_a_run_that_misses_a_region_still_knows_its_items_are_stored`. `test_skip_select_reads_across_the_chunk_boundary` went with the query it covered; `test_queue_crosses_a_batch_boundary` covers its successor.
+- **The plan's instructions to have a named third-party model review each slice** did not apply in the session that built 5a to 5b.
 
 ### Discoveries
+
+- **Slice 5b, randomised check on real PostgreSQL and Valkey.** Discovery, enrichment and the matcher ran at once against an ESI that failed at random. Runs were cancelled and cut off, statements and commits failed, database connections were killed, budgets ran out and `ENRICHMENT_VERSION` was raised. A reader checked every snapshot. No contract was `COMPLETED` without all its items, no listed contract was hidden, none was attempted twice in a run, the retry columns agreed, and no alert was repeated or missing at the end. Deliberately broken copies of the code were caught. It found the need for the second cancellation (pitfall DEPLOY-9).
+- **Slice 5b, starvation by failing contracts and types is fixed.** With 300 contracts that always fail and sort first, the healthy ones are completed by the second run. With 60 types ESI refuses, in 120 contracts, all healthy contracts are completed and each type is asked for once.
+- **Slice 5b, one bad item value costs its own contract only.** One bad *contract* value, other than a date, still fails the whole discovery run, as before: all contracts of a sweep must become visible in one transaction, so there is no batch to split.
+- **Slice 5b, limits that remain.** Calls to Valkey have no timeout, so a frozen Valkey can still hold a job. The matcher's periodic pass has no time limit. A shutdown cancels once, so a job whose database freezes at that moment leaves its lock to expire (16 or 10 minutes).
+- **Slice 5b, merging with the open Discord delivery and requested-items PRs (#220 and #217).** A trial merge with both leaves the matcher's query and inserts without conflict. What conflicts are neighbouring imports, lists of jobs in `main.py`, `core/scheduler.py` and their tests, and the pitfall index.
 
 - **What the governor costs and saves in the item stage.** Simulated with the real client and governor against a model of ESI's limit: 0.3 s a request, one budget per clock minute, 2400 s for the stage. These are not production timings. Others' errors were tried both all at the start of each minute and spread evenly over it.
 
@@ -505,6 +521,11 @@ Check `alembic heads` before merging (DEPLOY-5: two heads abort the deploy) and 
 ## Slice 5b: separate discovery and enrichment jobs
 
 **Gate:** decision 8 is answered and 5b-schema is live. Read Slice 1's production stage timings. If `sweep + persist_contracts` exceeds 300 s, resize the budgets below before coding.
+
+**Built before the gate was met, so the gate now applies to the merge.** Nothing of this stack was deployed when 5b was written. Before merging it:
+
+1. 5b-schema is live. Otherwise the code reads columns that do not exist.
+2. Slice 1's stage timings have been read in production. `persist_contracts` must stay well under 300 s, which is all the time discovery has for database work. `sweep` plus name and station lookups must stay under 600 s. If either does not, change `DISCOVERY_LIMITS` or `DATABASE_WORK_SECONDS` in `services/job_limits.py`; the hard limits and the lock TTLs follow from them.
 
 | Job (APScheduler id) | Trigger | ESI budget | Hard limit | Lock TTL |
 |---|---|---|---|---|
