@@ -16,8 +16,8 @@
 
 | Slice | PR scope | Merge class | Status | SHA / PR |
 |---|---|---|---|---|
-| 1 | Ingestion metrics | Routine | 🚧 claimed 2026-12-22T15:00Z on `claude/ingestion-metrics`, stacked on the item-fetch branch; code complete, no PR yet | none |
-| 2 | Complete, consistent region sweeps | Review (data integrity) | ⬜ after 1 | none |
+| 1 | Ingestion metrics | Routine | 🚧 in review, code complete on `claude/ingestion-metrics` (stacked on the item-fetch branch) | [PR #218](https://github.com/scarson/hangar-bay/pull/218) |
+| 2 | Complete, consistent region sweeps | Review (data integrity) | 🚧 claimed 2026-12-22T15:21Z on `claude/consistent-region-sweeps`, stacked on Slice 1 | none |
 | 3 | Attempt, request and run deadlines | Review (data integrity) | ⬜ after 2 | none |
 | 4 | Shared rate-limit governor | Routine | ⬜ after 3 | none |
 | 5a | Extract enrichment and lock code, no behaviour change | Routine | ⬜ after 4 and decision 8 | none |
