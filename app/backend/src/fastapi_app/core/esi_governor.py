@@ -1,0 +1,127 @@
+# ABOUTME: Decides how long an ESI request must wait so that errors never exhaust ESI's budget.
+# ABOUTME: Keeps the limits ESI last reported, and reserves the end of the budget for what matters.
+import logging
+import time
+from collections.abc import Callable, Mapping
+from enum import StrEnum
+
+from .metrics import esi_error_budget_remaining
+
+logger = logging.getLogger(__name__)
+
+
+class Lane(StrEnum):
+    """What a request is for, which decides how early it must stop for the others."""
+
+    INTERACTIVE = "interactive"
+    DISCOVERY = "discovery"
+    ENRICHMENT = "enrichment"
+
+
+# A lane stops sending once ESI reports this many errors or fewer left in the window.
+ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 50}
+
+# ESI counts errors per minute, so no block it reports can last longer.
+ERROR_WINDOW_SECONDS = 60.0
+
+_ENRICHMENT_ROUTES = frozenset({"contract_items", "universe_static"})
+
+
+def lane_for(route: str, caller: str) -> Lane:
+    """The lane of a request, from its route label and the caller it is counted for."""
+    if caller == "request":
+        return Lane.INTERACTIVE
+    if route in _ENRICHMENT_ROUTES:
+        return Lane.ENRICHMENT
+    return Lane.DISCOVERY
+
+
+def _whole_number(value: object) -> int | None:
+    """A header holding a plain count, or None for anything else.
+
+    Only a string is read: a test double converts to a number without complaint.
+    """
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        return None
+    return int(value) if len(value) <= 9 else None
+
+
+class EsiGovernor:
+    """The state of ESI's rate limits, shared by every client in the process.
+
+    It never sleeps and never raises. A client asks wait_needed before each request,
+    waits as it sees fit, and passes every response to observe.
+
+    ESI allows 100 errors a minute and then refuses every route with 420. The figure it
+    reports is used rather than a count of our own errors, because other clients may share
+    our outbound address. Without usable headers nothing is held back.
+
+    The state lives in this process, which is correct only while one worker and one
+    instance run (pitfall DEPLOY-2). A second process would need it in Valkey.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._remaining = 0
+        self._window_ends = clock()
+        self._all_blocked_until = clock()
+        self._route_blocked_until: dict[str, float] = {}
+        self._token_bucket_routes: set[str] = set()
+
+    def wait_needed(self, lane: Lane, route: str) -> float:
+        """Seconds until this lane may send a request to this route; 0.0 means now."""
+        blocks = [self._all_blocked_until, self._route_blocked_until.get(route, 0.0)]
+        if self._remaining <= ERROR_BUDGET_FLOOR[lane]:
+            blocks.append(self._window_ends)
+        return max(0.0, max(blocks) - self._clock())
+
+    def observe(self, route: str, status: int, headers: Mapping[str, str]) -> None:
+        """Take in what a response says about ESI's limits."""
+        now = self._clock()
+        remaining = _whole_number(headers.get("X-Esi-Error-Limit-Remain"))
+        reset = _whole_number(headers.get("X-Esi-Error-Limit-Reset"))
+        until_reset = (
+            ERROR_WINDOW_SECONDS if reset is None else min(reset, ERROR_WINDOW_SECONDS)
+        )
+        if remaining is not None and reset is not None:
+            self._note_error_budget(remaining, now + until_reset)
+        if status == 420:
+            self._all_blocked_until = now + until_reset
+        if status == 429:
+            retry_after = _whole_number(headers.get("Retry-After"))
+            if retry_after is not None:
+                self._route_blocked_until[route] = now + min(
+                    retry_after, ERROR_WINDOW_SECONDS
+                )
+        self._warn_of_token_bucket(route, headers)
+
+    def _note_error_budget(self, remaining: int, window_ends: float) -> None:
+        """Keep the lowest figure reported in one error window.
+
+        ESI's servers count separately, so responses in the same second can say 98 and 100.
+        Each figure names its window by when it ends, in whole seconds; one ending more than
+        half a window later belongs to the next.
+        """
+        same_window = (
+            self._clock() < self._window_ends
+            and window_ends - self._window_ends < ERROR_WINDOW_SECONDS / 2
+        )
+        if same_window:
+            remaining = min(remaining, self._remaining)
+        self._remaining = remaining
+        self._window_ends = window_ends
+        esi_error_budget_remaining.set(remaining)
+
+    def _warn_of_token_bucket(self, route: str, headers: Mapping[str, str]) -> None:
+        """Say once per route that ESI has moved it to its other kind of rate limit."""
+        limit = headers.get("X-Ratelimit-Limit")
+        if not isinstance(limit, str) or route in self._token_bucket_routes:
+            return
+        self._token_bucket_routes.add(route)
+        logger.warning(
+            "ESI now limits %s by token bucket: group %r, limit %r. "
+            "Requests to it are not paced for that.",
+            route,
+            headers.get("X-Ratelimit-Group"),
+            limit,
+        )

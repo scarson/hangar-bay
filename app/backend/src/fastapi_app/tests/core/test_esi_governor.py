@@ -1,0 +1,271 @@
+# ABOUTME: Tests for EsiGovernor, which decides how long an ESI request must wait for budget.
+# ABOUTME: Covers the lanes, the error window, 420 and 429 blocks, and unusable headers.
+import logging
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from fastapi_app.core.esi_client_class import _ESI_ROUTES
+from fastapi_app.core.esi_governor import EsiGovernor, Lane, lane_for
+from fastapi_app.tests.metric_samples import metric_value
+
+SOURCE_ROOT = Path(__file__).parents[3]
+ROUTES = [label for label, _ in _ESI_ROUTES]
+
+
+class _Seconds:
+    """A clock that moves only when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock() -> _Seconds:
+    return _Seconds()
+
+
+@pytest.fixture
+def governor(clock: _Seconds) -> EsiGovernor:
+    return EsiGovernor(clock)
+
+
+def _budget(remain: object, reset: object) -> dict:
+    return {"X-Esi-Error-Limit-Remain": remain, "X-Esi-Error-Limit-Reset": reset}
+
+
+def _waits(governor: EsiGovernor, route: str = "contract_items") -> dict[str, float]:
+    """The wait each lane is told, by lane name."""
+    return {lane.value: governor.wait_needed(lane, route) for lane in Lane}
+
+
+NO_WAITS = {"interactive": 0.0, "discovery": 0.0, "enrichment": 0.0}
+
+
+@pytest.mark.parametrize(
+    "route, caller, lane",
+    [
+        ("region_contracts", "ingestion", Lane.DISCOVERY),
+        ("universe_resolve", "ingestion", Lane.DISCOVERY),
+        ("other", "ingestion", Lane.DISCOVERY),
+        ("contract_items", "ingestion", Lane.ENRICHMENT),
+        ("universe_static", "ingestion", Lane.ENRICHMENT),
+        ("universe_static", "request", Lane.INTERACTIVE),
+        ("universe_resolve", "request", Lane.INTERACTIVE),
+    ],
+)
+def test_each_request_belongs_to_one_lane(route, caller, lane):
+    assert lane_for(route, caller) is lane
+
+
+def test_absent_headers_never_block(governor: EsiGovernor):
+    assert _waits(governor) == NO_WAITS
+    governor.observe("contract_items", 200, {})
+    governor.observe("contract_items", 503, {})
+    assert _waits(governor) == NO_WAITS
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    [
+        MagicMock(),
+        None,
+        3,
+        "",
+        " ",
+        "nan",
+        "inf",
+        "-1",
+        "abc",
+        "1.5",
+        "1_0",
+        "9" * 5000,
+    ],
+)
+def test_non_string_and_garbage_headers_are_ignored(governor: EsiGovernor, unusable):
+    """A mock converts to the integer 1, which would read as a nearly spent budget."""
+    governor.observe("contract_items", 200, _budget(unusable, "30"))
+    governor.observe("contract_items", 200, _budget("0", unusable))
+    governor.observe("contract_items", 429, {"Retry-After": unusable})
+    assert _waits(governor) == NO_WAITS
+
+
+def test_a_mock_response_never_blocks(governor: EsiGovernor):
+    governor.observe("contract_items", MagicMock(), MagicMock())
+    assert _waits(governor) == NO_WAITS
+
+
+@pytest.mark.parametrize(
+    "remain, held",
+    [
+        (100, []),
+        (51, []),
+        (50, ["enrichment"]),
+        (11, ["enrichment"]),
+        (10, ["enrichment", "discovery"]),
+        (6, ["enrichment", "discovery"]),
+        (5, ["enrichment", "discovery", "interactive"]),
+        (0, ["enrichment", "discovery", "interactive"]),
+    ],
+)
+def test_enrichment_yields_before_discovery(governor: EsiGovernor, remain, held):
+    """Each lane stops at its own floor, so what is left goes to the lanes that matter more."""
+    governor.observe("contract_items", 404, _budget(str(remain), "30"))
+    assert _waits(governor) == NO_WAITS | dict.fromkeys(held, 30.0)
+    assert _waits(governor, "region_contracts") == _waits(governor)
+
+
+def test_the_budget_reopens_when_the_window_ends(
+    governor: EsiGovernor, clock: _Seconds
+):
+    governor.observe("contract_items", 404, _budget("0", "30"))
+    clock.now += 29
+    assert _waits(governor) == dict.fromkeys(NO_WAITS, 1.0)
+    clock.now += 1
+    assert _waits(governor) == NO_WAITS
+
+
+def test_the_lowest_figure_of_a_window_is_the_one_kept(
+    governor: EsiGovernor, clock: _Seconds
+):
+    """ESI's servers count errors separately, so one that saw none still reports 100 while
+    another is about to refuse. Both figures belong to one window, though the seconds they
+    give for its end differ slightly."""
+    governor.observe("contract_items", 404, _budget("40", "30"))
+    clock.now += 0.4
+    governor.observe("region_contracts", 200, _budget("100", "30"))
+    assert governor.wait_needed(Lane.ENRICHMENT, "contract_items") > 0
+    governor.observe("contract_items", 404, _budget("4", "30"))
+    assert governor.wait_needed(Lane.INTERACTIVE, "contract_items") > 0
+
+
+def test_a_new_window_starts_from_its_own_figure(
+    governor: EsiGovernor, clock: _Seconds
+):
+    """Our estimate of the old window's end can be up to a second late. A response from the
+    new window arriving in between must replace the old figure, not be compared with it.
+    """
+    governor.observe("contract_items", 404, _budget("0", "30"))
+    clock.now += 29.5
+    governor.observe("region_contracts", 200, _budget("100", "60"))
+    assert _waits(governor) == NO_WAITS
+
+
+def test_the_first_figure_is_taken_as_it_is(governor: EsiGovernor):
+    """However little of its window is left, nothing earlier exists to compare it with."""
+    governor.observe("contract_items", 200, _budget("100", "5"))
+    assert _waits(governor) == NO_WAITS
+
+
+def test_a_window_is_never_believed_to_be_longer_than_a_minute(governor: EsiGovernor):
+    governor.observe("contract_items", 404, _budget("0", "99999"))
+    assert _waits(governor) == dict.fromkeys(NO_WAITS, 60.0)
+
+
+@pytest.mark.parametrize(
+    "headers, seconds",
+    [
+        (_budget("0", "17"), 17),
+        ({"X-Esi-Error-Limit-Reset": "17"}, 17),
+        ({}, 60),
+        (_budget("0", "soon"), 60),
+        (_budget("0", "99999"), 60),
+    ],
+)
+def test_420_blocks_every_route_until_reset(
+    governor: EsiGovernor, clock: _Seconds, headers, seconds
+):
+    governor.observe("contract_items", 420, headers)
+    for route in ROUTES:
+        assert _waits(governor, route) == dict.fromkeys(NO_WAITS, float(seconds))
+    clock.now += seconds
+    for route in ROUTES:
+        assert _waits(governor, route) == NO_WAITS
+
+
+def test_a_response_sent_before_a_420_does_not_lift_it(governor: EsiGovernor):
+    """Lookups run several at a time, so one that succeeded can arrive after the refusal."""
+    governor.observe("contract_items", 420, {})
+    governor.observe("universe_static", 200, _budget("90", "20"))
+    assert _waits(governor) == dict.fromkeys(NO_WAITS, 60.0)
+
+
+@pytest.mark.parametrize("retry_after, seconds", [("12", 12), ("99999", 60)])
+def test_429_blocks_only_its_own_route(
+    governor: EsiGovernor, clock: _Seconds, retry_after, seconds
+):
+    governor.observe("contract_items", 429, {"Retry-After": retry_after})
+    assert _waits(governor, "contract_items") == dict.fromkeys(NO_WAITS, float(seconds))
+    assert _waits(governor, "region_contracts") == NO_WAITS
+    clock.now += seconds
+    assert _waits(governor, "contract_items") == NO_WAITS
+
+
+def test_retry_after_means_nothing_on_other_responses(governor: EsiGovernor):
+    governor.observe("contract_items", 503, {"Retry-After": "12"})
+    assert _waits(governor) == NO_WAITS
+
+
+def test_the_longest_of_several_waits_applies(governor: EsiGovernor):
+    governor.observe("contract_items", 429, {"Retry-After": "12", **_budget("0", "40")})
+    assert governor.wait_needed(Lane.DISCOVERY, "contract_items") == 40
+    governor.observe("contract_items", 429, {"Retry-After": "55"})
+    assert governor.wait_needed(Lane.DISCOVERY, "contract_items") == 55
+    assert governor.wait_needed(Lane.DISCOVERY, "region_contracts") == 40
+
+
+def test_the_remaining_budget_is_published(governor: EsiGovernor, clock: _Seconds):
+    name = "hangar_bay_esi_error_budget_remaining"
+    governor.observe("contract_items", 200, _budget("88", "30"))
+    assert metric_value(name) == 88
+    governor.observe("contract_items", 200, _budget("100", "30"))
+    governor.observe("contract_items", 200, {})
+    assert metric_value(name) == 88
+    clock.now += 30
+    governor.observe("contract_items", 200, _budget("100", "60"))
+    assert metric_value(name) == 100
+
+
+def test_a_new_process_does_not_report_a_spent_budget():
+    """A gauge starts at 0, which here would read as no budget left at all. Asked of a fresh
+    interpreter, because the registry of this one has already been written to."""
+    script = (
+        "from prometheus_client import REGISTRY; import fastapi_app.core.metrics; "
+        "print(REGISTRY.get_sample_value('hangar_bay_esi_error_budget_remaining'))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=SOURCE_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "nan"
+
+
+def test_the_first_token_bucket_header_is_logged_once(governor: EsiGovernor, caplog):
+    headers = {"X-Ratelimit-Group": "contract", "X-Ratelimit-Limit": "600/15m"}
+    with caplog.at_level(logging.INFO):
+        governor.observe("contract_items", 200, headers)
+        governor.observe("contract_items", 200, headers)
+        governor.observe("region_contracts", 200, {"X-Ratelimit-Limit": "15/15m"})
+        governor.observe("universe_static", 200, _budget("100", "30"))
+        governor.observe("universe_static", 200, MagicMock())
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        (
+            "WARNING",
+            "ESI now limits contract_items by token bucket: group 'contract', limit '600/15m'. "
+            "Requests to it are not paced for that.",
+        ),
+        (
+            "WARNING",
+            "ESI now limits region_contracts by token bucket: group None, limit '15/15m'. "
+            "Requests to it are not paced for that.",
+        ),
+    ]
