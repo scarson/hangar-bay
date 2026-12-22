@@ -83,6 +83,33 @@ describe('DiscordWebhookCard states', () => {
     expect(section).not.toHaveTextContent('Sending to webhook')
   })
 
+  it('masks the URL without a password field, so that no password manager offers to keep it', async () => {
+    const supports = vi.fn(() => true)
+    vi.stubGlobal('CSS', { supports })
+    stubBackend(UNCONFIGURED)
+    renderApp('/notifications')
+    await card()
+    expect(supports).toHaveBeenCalledWith('-webkit-text-security', 'disc')
+    expect(field()).toHaveAttribute('type', 'text')
+    expect(field()).toHaveAttribute('spellcheck', 'false')
+    expect(field()).toHaveAttribute('autocorrect', 'off')
+    expect(field()).toHaveAttribute('autocapitalize', 'none')
+    expect(field()).toHaveAttribute('autocomplete', 'off')
+    expect(field()).not.toHaveAttribute('name')
+  })
+
+  it.each([
+    ['the browser cannot mask a text field', { supports: () => false }],
+    ['the browser cannot say', undefined],
+  ])('falls back to a password field when %s', async (_name, css) => {
+    vi.stubGlobal('CSS', css)
+    stubBackend(UNCONFIGURED)
+    renderApp('/notifications')
+    await card()
+    expect(field()).toHaveAttribute('type', 'password')
+    expect(field()).toHaveAttribute('autocomplete', 'off')
+  })
+
   it('asks for the URL when nothing is saved', async () => {
     stubBackend(UNCONFIGURED)
     renderApp('/notifications')

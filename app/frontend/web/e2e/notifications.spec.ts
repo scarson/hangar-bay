@@ -122,6 +122,22 @@ test.describe('discord webhook', () => {
     await expect(field).toHaveAccessibleDescription(new RegExp(detail))
   })
 
+  test('masks the URL without a password field', async ({ page }) => {
+    await interceptDiscordWebhook(page, makeDiscordWebhook())
+    await page.goto('/notifications')
+    const field = page.getByRole('region', { name: 'Discord' }).getByLabel('Webhook URL')
+    await expect(field).toHaveAttribute('type', 'text')
+    // Same length, very different widths: only a masked field draws them alike.
+    const drawn = async (text: string) => {
+      await field.fill(text)
+      return (await field.screenshot({ animations: 'disabled' })).toString('base64')
+    }
+    const narrow = await drawn('iiiiiiiiii')
+    expect(narrow).not.toBe(await drawn('iiiii'))
+    // A boolean, so that a failure does not print two whole images.
+    expect(narrow === (await drawn('WWWWWWWWWW'))).toBe(true)
+  })
+
   const connected = makeDiscordWebhook({ state: 'active', id_hint: '5344' })
   const switchedOff = { status: 503, body: { detail: 'Discord delivery is not available' } }
 

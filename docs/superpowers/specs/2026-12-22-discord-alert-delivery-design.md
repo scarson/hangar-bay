@@ -242,7 +242,7 @@ There is no account page. Alert settings live on the Notifications page, so a "D
 | Disabled | The reason in plain words, **Re-enable**, **Replace**, **Remove** |
 | Alerts checkbox off | A note that nothing is sent while watchlist alerts are off |
 
-- The field is `type="password"` with `autocomplete="off"`, because EVE players stream their screens.
+- The field is masked, because EVE players stream their screens. It is a text field masked with `-webkit-text-security: disc`, because browsers offer to save what a password field holds; where `CSS.supports` says the browser cannot do that, it is `type="password"`. `autocomplete="off"` also keeps a text field's value out of the session a browser saves to disk. Accepted cost: assistive technology gets the real characters, not bullets, so a screen reader may read them aloud.
 - Errors use `aria-describedby`, and focus returns to the field. `aria-invalid` is set only when the save was refused with a 400: an outage or our own limit does not make the URL wrong. Success goes to the page's polite live region. Remove uses the existing two-step confirm button.
 - Buttons are disabled while a request is running; a save can take 5 s.
 

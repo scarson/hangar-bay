@@ -25,6 +25,11 @@ function failureMessage(error: unknown, fallback: string): string | undefined {
   return (error instanceof ApiError && error.detail) || fallback
 }
 
+/** Whether the browser can mask a plain text field. */
+function canMaskText(): boolean {
+  return globalThis.CSS?.supports?.('-webkit-text-security', 'disc') ?? false
+}
+
 type Notice = { text: string; state: DiscordWebhookStatus['state']; success: boolean }
 
 /** What to say about an answered save or test. The answer describes the webhook saved by then, which
@@ -269,13 +274,19 @@ function WebhookUrlForm({
       <div className="flex flex-wrap items-center gap-2">
         {/* Uncontrolled, because React mirrors a controlled value into the DOM's value attribute and
             holds it in component state. Unnamed, so no native submission can put it in the address
-            bar. Masked because players stream their screens. */}
+            bar. Masked because players stream their screens, and by styling where the browser can:
+            browsers offer to save what a password field holds. Autocomplete is off so that browsers
+            leave a text field's value out of the sessions they save to disk. */}
         <div className="min-w-[12rem] flex-1">
           <Input
             ref={fieldRef}
             id="discord-webhook-url"
-            type="password"
+            type={canMaskText() ? 'text' : 'password'}
+            className="[-webkit-text-security:disc]"
             autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
             readOnly={busy}
             onChange={(event) => {
               setHasUrl(event.target.value.trim() !== '')
