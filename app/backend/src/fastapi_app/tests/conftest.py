@@ -292,3 +292,24 @@ def blank_migrated_sync_connection():
         with admin.connect() as conn:
             conn.execute(text("DROP DATABASE IF EXISTS m4_equiv_check WITH (FORCE)"))
         admin.dispose()
+
+
+@pytest_asyncio.fixture
+async def committed_sessions():
+    """A session factory over a real engine whose commits are real.
+
+    db_session wraps the whole test in one transaction, which hides everything that depends
+    on commit boundaries: what another connection sees, row locks, and whether a connection
+    is held. Tables are dropped on both sides of the test, so nothing leaks into the next.
+    `committed_sessions.kw["bind"]` is the engine.
+    """
+    engine = create_async_engine(TEST_DATABASE_URL, hide_parameters=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await engine.dispose()

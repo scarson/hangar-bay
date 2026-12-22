@@ -170,6 +170,20 @@ def still_listed_by_esi():
     )
 
 
+def outstanding_contract():
+    """Can this contract still be accepted? Unexpired, not completed, and still listed by ESI.
+
+    The matcher, its prune, and Discord delivery must agree on this: a prune with a narrower
+    idea would delete notifications the next match run recreates, and a delivery with a wider
+    one would post contracts that are gone.
+    """
+    return and_(
+        Contract.date_expired > func.now(),
+        Contract.date_completed.is_(None),
+        still_listed_by_esi(),
+    )
+
+
 def _newest_in(region_id: int):
     """The newest ingestion stamp in one named region, as an uncorrelated subquery.
 

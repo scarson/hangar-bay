@@ -80,3 +80,32 @@ ingest_queue_depth = Gauge(
     "Live item-bearing contracts not enriched at the current version, by state.",
     ["state"],
 )
+
+# Discord delivery. No label may identify a user or a webhook.
+discord_posts_total = Counter(
+    "hangar_bay_discord_posts_total",
+    "Messages posted to Discord webhooks, by kind (alert or test) and outcome.",
+    ["kind", "outcome"],
+)
+discord_notifications_total = Counter(
+    "hangar_bay_discord_notifications_total",
+    "Queued notifications that reached a final Discord state.",
+    ["state"],
+)
+discord_webhooks_disabled_total = Counter(
+    "hangar_bay_discord_webhooks_disabled_total",
+    "Webhooks disabled because of what Discord answered, by reason.",
+    ["reason"],
+)
+discord_oldest_pending_age_seconds = Gauge(
+    "hangar_bay_discord_oldest_pending_age_seconds",
+    "Age of the oldest sendable notification left waiting by the last delivery run.",
+)
+discord_paused = Gauge(
+    "hangar_bay_discord_paused",
+    "1 while all posting to Discord is paused, else 0.",
+)
+discord_last_tick_timestamp = Gauge(
+    "hangar_bay_discord_last_tick_timestamp",
+    "Unix time of the last delivery run, including runs with the feature off.",
+)

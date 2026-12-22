@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes } from 'react'
+import type { ComponentProps } from 'react'
 
 type Variant = 'primary' | 'ghost'
 
@@ -16,6 +16,6 @@ export function Button({
   variant = 'ghost',
   className = '',
   ...props
-}: { variant?: Variant } & ButtonHTMLAttributes<HTMLButtonElement>) {
+}: { variant?: Variant } & ComponentProps<'button'>) {
   return <button className={buttonClasses(variant, className)} {...props} />
 }

@@ -1,6 +1,6 @@
 from .user import User
 from .contracts import Contract, ContractItem, EsiMarketGroupCache
-from .account import SavedSearch, WatchlistItem, Notification
+from .account import DiscordWebhook, SavedSearch, WatchlistItem, Notification
 
 __all__ = [
     "User",
@@ -10,4 +10,5 @@ __all__ = [
     "SavedSearch",
     "WatchlistItem",
     "Notification",
+    "DiscordWebhook",
 ]

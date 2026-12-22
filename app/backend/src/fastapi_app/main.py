@@ -14,7 +14,13 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from .core.config import settings
 from .core.cache import init_cache, close_cache
 from .core.http_client import init_http_client, close_http_client
-from .core.scheduler import add_aggregation_job, add_watchlist_matcher_job, create_scheduler, stop_scheduler
+from .core.scheduler import (
+    add_aggregation_job,
+    add_discord_delivery_job,
+    add_watchlist_matcher_job,
+    create_scheduler,
+    stop_scheduler,
+)
 from .core.logging import setup_logging, RequestIDMiddleware
 from .core.token_cipher import is_token_cipher_configured
 from .db import async_engine, Base
@@ -22,12 +28,15 @@ from .core.esi_client_class import ESIClient  # For manual ESI client creation
 from .core.esi_governor import EsiGovernor
 from .services.background_aggregation import ContractAggregationService  # For manual service creation
 from .services.watchlist_matcher import WatchlistMatcherService
+from .services.discord_delivery import DiscordDeliveryService
+from .services.discord_pause import DiscordPause
 from .api import contracts as contracts_router
 from .api import auth as auth_router
 from .api import ops as ops_router
 from .api import saved_searches as saved_searches_router
 from .api import watchlist as watchlist_router
 from .api import notifications as notifications_router
+from .api import discord_webhook as discord_webhook_router
 from .models import contracts  # This import is crucial for Base.metadata to find the tables.
 from fastapi.responses import JSONResponse
 
@@ -63,6 +72,8 @@ async def lifespan(app: FastAPI):
     add_aggregation_job(scheduler, aggregation_service, settings)
     matcher_service = WatchlistMatcherService(settings=settings)
     add_watchlist_matcher_job(scheduler, matcher_service, settings)
+    delivery_service = DiscordDeliveryService(settings, app.state.discord_pause)
+    add_discord_delivery_job(scheduler, delivery_service, settings)
     scheduler.start()
     logging.info("Application startup complete with all services initialized.")
 
@@ -85,6 +96,9 @@ app = FastAPI(
     # Additional OpenAPI metadata can be added here
     # See: https://fastapi.tiangolo.com/tutorial/metadata/
 )
+
+# Shared by the webhook settings API and the delivery job, so that a pause stops both.
+app.state.discord_pause = DiscordPause()
 
 # Add global exception handler FIRST, before middleware
 
@@ -249,6 +263,7 @@ app.include_router(saved_searches_router.router)   # /me/saved-searches/* (bare,
 app.include_router(watchlist_router.router)   # /me/watchlist-items (bare, PROXY-1)
 app.include_router(notifications_router.router)           # /me/notifications (bare, PROXY-1)
 app.include_router(notifications_router.settings_router)  # /me/notification-settings (bare)
+app.include_router(discord_webhook_router.router)         # /me/discord-webhook (bare)
 app.include_router(ops_router.router)                     # /ready (bare; Render health-check gate)
 
 # Further application setup, routers, middleware, etc., will go here

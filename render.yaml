@@ -58,6 +58,12 @@ services:
         sync: false                   # https://<domain>/api/v1/auth/sso/callback — char-for-char vs EVE portal
       - key: FRONTEND_ORIGIN
         sync: false                   # https://<domain>
+      # Not a secret. Held in the dashboard so that a blueprint sync cannot undo an emergency
+      # switch-off. Render ignores new sync: false keys on an existing blueprint, so add it to the
+      # service by hand: true or false, never empty (an empty value fails settings validation and
+      # the service does not start). Unset means off.
+      - key: DISCORD_DELIVERY_ENABLED
+        sync: false
 
   - type: keyvalue
     name: hangar-bay-cache
