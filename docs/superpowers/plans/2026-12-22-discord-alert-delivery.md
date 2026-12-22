@@ -12,7 +12,7 @@
 | Task | Status |
 |---|---|
 | 1. Parse webhook URLs | Done |
-| 2. Keep webhook tokens out of logs | Not started |
+| 2. Keep webhook tokens out of logs | Done |
 | 3. Schema | Not started |
 | 4. Send safely | Not started |
 | 5. Build the message | Not started |
