@@ -306,7 +306,7 @@ Add `interceptDiscordWebhook`. **Every existing spec that opens `/notifications`
 
 1. Deploy with the flag off. Confirm the migration ran and ingestion is healthy.
 2. Create a webhook in a throwaway channel. Add `DISCORD_DELIVERY_ENABLED=true` to the API service by hand (Render ignores new `sync: false` keys on an existing blueprint), then connect the webhook from the UI. Check the embed on desktop and on a phone.
-3. Search the production logs for `/api/webhooks/`. Any match must show `[redacted]`.
+3. Search the production logs, ignoring case, for `webhooks/` and for its percent-encoded form `webhooks%2F`. Do not search for `/api/webhooks/`: we send to `/api/v10/webhooks/`. Any Discord URL found must show `[redacted]`.
 4. Delete the webhook in Discord and press **Send test**: the card should show it as disabled. If the logged outcome is not `gone`, correct §3 of the spec.
 5. Watch the oldest-pending gauge for a day before telling the corp.
 
