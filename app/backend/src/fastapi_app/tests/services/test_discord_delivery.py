@@ -471,7 +471,7 @@ async def test_a_late_answer_for_a_replaced_webhook(world, status, state):
     async def replace_then_answer(_request):
         async with world.sessions.begin() as db:
             await discord_webhook_service._store_webhook(
-                db, user.id, replacement, "0003",
+                db, user.id, user.owner_hash, replacement, "0003",
                 delivery.SendResult(delivery.SendOutcome.DELIVERED),
             )
         # The save uses the real clock, which this test's clock has already overtaken.
@@ -644,6 +644,29 @@ async def test_an_idle_tick_runs_one_query(world):
     await world.tick()
     assert len(statements) == 1
     assert "'pending'" in statements[0]    # a literal, so the partial index can be used
+
+
+# ---------- a webhook left behind by a previous owner ----------
+
+async def test_a_previous_owners_webhook_is_deleted_and_never_used(world):
+    """Login normally deletes it. After a rollback, an older release may have handled the login."""
+    sold, kept = await world.user(1), await world.user(2)
+    await world.alert(sold, 1)
+    await world.alert(kept, 2)
+    await world.transfer(sold)
+    await world.tick()
+    assert ["-2-" in post.url.path for post in world.posts] == [True]
+    assert await world.webhook(sold) is None
+    assert await world.states(sold) == ["dropped"]
+    assert await world.states(kept) == ["delivered"]
+
+
+async def test_a_character_sold_after_the_tidy_up_is_not_claimed(world):
+    user = await world.user()
+    await world.alert(user)
+    await world.transfer(user)
+    async with world.sessions() as db:
+        assert await world.service._claim_next(db, world.now) is None
 
 
 # ---------- pausing and the time budget ----------

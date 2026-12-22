@@ -82,7 +82,9 @@ async def save_webhook(
 
     if not await _lock_unchanged_owner(db, user_id, owner_hash):
         raise HTTPException(status_code=401, detail="Not authenticated")
-    await _store_webhook(db, user_id, ciphertext, credential.webhook_id[-4:], result)
+    await _store_webhook(
+        db, user_id, owner_hash, ciphertext, credential.webhook_id[-4:], result
+    )
     await db.commit()
     return await get_status(db, user_id)
 
@@ -92,6 +94,9 @@ async def retest_saved_webhook(
 ) -> DiscordWebhookStatusSchema:
     _require_feature_available()
     user_id = user.id
+    if await remove_previous_owners_webhooks(db, user_id):
+        await drop_pending_alerts(db, user_id)
+        await db.commit()
     webhook = await _load(db, user_id)
     if webhook is None:
         raise HTTPException(status_code=404, detail="No Discord webhook is saved")
@@ -128,6 +133,27 @@ async def delete_webhook(db: AsyncSession, user_id: int) -> None:
     """Remove the webhook and empty its queue, in the caller's transaction."""
     await db.execute(delete(DiscordWebhook).where(DiscordWebhook.user_id == user_id))
     await drop_pending_alerts(db, user_id)
+
+
+async def remove_previous_owners_webhooks(
+    db: AsyncSession, user_id: Optional[int] = None
+) -> int:
+    """Delete webhooks saved by someone who no longer owns the character; all users' by default.
+
+    The caller drops the alerts queued for them. Returns how many were deleted.
+    """
+    query = delete(DiscordWebhook).where(
+        DiscordWebhook.user_id == User.id,
+        DiscordWebhook.owner_hash != User.owner_hash,
+    )
+    if user_id is not None:
+        query = query.where(DiscordWebhook.user_id == user_id)
+    result = await db.execute(query.execution_options(synchronize_session=False))
+    if result.rowcount:
+        logger.warning(
+            "discord_webhooks_of_previous_owners_removed", count=result.rowcount
+        )
+    return result.rowcount
 
 
 async def disable_webhook(
@@ -246,9 +272,17 @@ def _failure(outcome: SendOutcome, consequence: str = "") -> HTTPException:
 async def _load(
     db: AsyncSession, user_id: int, for_update: bool = False
 ) -> Optional[DiscordWebhook]:
-    query = select(DiscordWebhook).where(DiscordWebhook.user_id == user_id)
+    """The user's webhook, unless a previous owner of the character saved it."""
+    query = (
+        select(DiscordWebhook)
+        .join(User, User.id == DiscordWebhook.user_id)
+        .where(
+            DiscordWebhook.user_id == user_id,
+            DiscordWebhook.owner_hash == User.owner_hash,
+        )
+    )
     if for_update:
-        query = query.with_for_update()
+        query = query.with_for_update(of=DiscordWebhook)
     # The row can change between two reads in one request, so never answer from the session.
     return await db.scalar(query.execution_options(populate_existing=True))
 
@@ -274,10 +308,16 @@ def _next_attempt(result: SendResult) -> datetime:
 
 
 async def _store_webhook(
-    db: AsyncSession, user_id: int, ciphertext: str, id_hint: str, result: SendResult
+    db: AsyncSession,
+    user_id: int,
+    owner_hash: str,
+    ciphertext: str,
+    id_hint: str,
+    result: SendResult,
 ) -> None:
     # A replacement is a different webhook, so every column starts again.
     values = {
+        "owner_hash": owner_hash,
         "credential_ciphertext": ciphertext,
         "id_hint": id_hint,
         "status": WebhookStatus.ACTIVE,

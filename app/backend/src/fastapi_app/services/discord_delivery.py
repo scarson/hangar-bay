@@ -28,7 +28,11 @@ from .contract_service import outstanding_contract
 from .discord_message import MAX_EMBEDS, ContractAlert, build_alert_message
 from .discord_pause import DiscordPause
 from .discord_sender import DiscordSender, SendOutcome, SendResult
-from .discord_webhook_service import disable_webhook, read_credential
+from .discord_webhook_service import (
+    disable_webhook,
+    read_credential,
+    remove_previous_owners_webhooks,
+)
 from .notification_locks import locked_notification_ids
 
 logger = get_logger(__name__)
@@ -129,6 +133,8 @@ class DiscordDeliveryService:
             ):
                 metrics.discord_oldest_pending_age_seconds.set(0)
                 return
+            # First, so that the alerts queued for these webhooks are dropped with the rest.
+            await remove_previous_owners_webhooks(db)
             await self._drop_undeliverable(db)
             await db.commit()
 
@@ -272,6 +278,7 @@ class DiscordDeliveryService:
                     DiscordWebhook.lease_expires_at <= now,
                 ),
                 User.watchlist_alerts_enabled.is_(True),
+                User.owner_hash == DiscordWebhook.owner_hash,
                 sendable.exists(),
             )
             .order_by(DiscordWebhook.next_attempt_at, DiscordWebhook.id)

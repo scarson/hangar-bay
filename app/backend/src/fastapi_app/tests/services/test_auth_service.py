@@ -264,7 +264,9 @@ async def _login(db, owner_hash):
 
 
 def _webhook(user_id):
-    return DiscordWebhook(user_id=user_id, credential_ciphertext="c", id_hint="0001")
+    return DiscordWebhook(
+        user_id=user_id, owner_hash="OWN1", credential_ciphertext="c", id_hint="0001"
+    )
 
 
 def _queued(user_id, contract_id=1, state="pending"):

@@ -185,6 +185,7 @@ Pure functions, no I/O. Content rules are in §8.
 - The sixth test post in ten minutes is refused without contacting Discord, and deleting the webhook does not reset the count.
 - `POST /test` on a disabled webhook re-enables it; a 404 on `/test` disables an active one, unless the webhook was replaced while the test was in progress.
 - A character transfer that commits while a `PUT` is sending leaves no webhook behind.
+- **(M)** A webhook whose `owner_hash` no longer matches the user's is invisible to `GET`, and is deleted by `/test` and by the delivery job, never used.
 - **(M)** No database connection is checked out while the send is in progress.
 - `DELETE` twice returns 204 both times and drops pending rows. `GET` and `DELETE` work with the flag off; `PUT` and `/test` return 503.
 

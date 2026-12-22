@@ -105,6 +105,7 @@ One Alembic migration, off the single current head (`a7c44d19e582` today; rechec
 | `id`, `created_at`, `updated_at` | |
 | `user_id` | FK `users.id`, `ON DELETE CASCADE`, unique |
 | `credential_ciphertext` text | `{id}/{token}` through `token_cipher.encrypt_token` |
+| `owner_hash` varchar(255) | `users.owner_hash` at the time of saving. Never logged or returned |
 | `id_hint` varchar(4) | Last four digits of the webhook id, which is not secret, so a user can tell webhooks apart |
 | `status` varchar(16) | `active` or `disabled` (CHECK) |
 | `disabled_reason`, `disabled_at` | `gone`, `unauthorized` or `rejected`; null while active |
@@ -155,13 +156,15 @@ Failures leave the saved webhook unchanged, with one exception: a 401 or 404 on 
 | 502 | Discord timed out, errored, blocked or rate limited us. "Nothing was saved." |
 | 503 | `PUT` and `/test` only: feature off, cipher not configured, delivery currently paused (§7), or (`/test`) the stored value cannot be decrypted. `GET` and `DELETE` always work |
 
+**A webhook works only for the owner who saved it.** Login deletes the webhook when a character changes owner, but only from this release on. If the code is rolled back, an older release handles the login, updates `users.owner_hash` and leaves the webhook in place; after the next upgrade the new owner's alerts would go to the old owner's channel. So each webhook stores the owner hash it was saved under, and one that no longer matches is treated as login treats it. The delivery job deletes it and drops its queue before claiming anything, and a claim requires a match. `/test` deletes it and answers 404. `GET` reports `not_configured`, so the new owner does not see the old webhook's hint.
+
 The handler commits before calling Discord, so a slow reply does not hold one of the ten database connections.
 
 ## 7. Delivery
 
 A scheduled job runs every 60 s (`DISCORD_DELIVERY_INTERVAL_SECONDS`, `max_instances=1`). It is separate from the matcher and ingestion, so a Discord outage cannot delay either. Each tick has a 45 s budget and handles webhooks one at a time, longest-waiting first. A webhook is due when its `next_attempt_at` is no later than the start of the tick, so no webhook is claimed twice in one tick.
 
-**Tidy up.** Mark `pending` rows `dropped` if the webhook is missing or disabled, the user turned alerts off, attempts have reached 12, the row is over 24 hours old, or the contract has expired.
+**Tidy up.** Delete webhooks saved by a previous owner (§6). Mark `pending` rows `dropped` if the webhook is missing or disabled, the user turned alerts off, attempts have reached 12, the row is over 24 hours old, or the contract has expired.
 
 **Skip, but keep, alerts for contracts that are not currently listed.** The matcher's "still listed" check can be wrong for one ingestion cycle, when a contract briefly falls out of an ESI page. Such a row is not sent; it is sent if the contract reappears and dropped at 24 hours if not. A webhook is due only when it has at least one row that can be sent.
 

@@ -80,6 +80,7 @@ class DeliveryWorld:
                     DiscordWebhook(
                         **{
                             "user_id": user.id,
+                            "owner_hash": user.owner_hash,
                             "credential_ciphertext": token_cipher.encrypt_token(credential),
                             "id_hint": "0001",
                             "next_attempt_at": self.now,
@@ -132,6 +133,13 @@ class DeliveryWorld:
         async with self.sessions.begin() as db:
             await db.execute(
                 update(Contract).where(Contract.contract_id == contract_id).values(**fields)
+            )
+
+    async def transfer(self, user: User) -> None:
+        """A new owner logs in under a release that knows nothing about Discord webhooks."""
+        async with self.sessions.begin() as db:
+            await db.execute(
+                update(User).where(User.id == user.id).values(owner_hash="NEW-OWNER")
             )
 
     async def set_webhook(self, user: User, **fields) -> None:

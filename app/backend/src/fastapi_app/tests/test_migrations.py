@@ -388,13 +388,14 @@ def test_discord_delivery_migration_round_trips_and_leaves_existing_alerts_unque
         refused = {
             "ck_notifications_discord_state": "UPDATE notifications SET discord_state = 'sent'",
             "ck_discord_webhooks_status": (
-                "INSERT INTO discord_webhooks (user_id, credential_ciphertext, id_hint, status) "
-                f"VALUES ({user_id}, 'c', '0001', 'paused')"
+                "INSERT INTO discord_webhooks "
+                "(user_id, credential_ciphertext, id_hint, owner_hash, status) "
+                f"VALUES ({user_id}, 'c', '0001', 'OWN', 'paused')"
             ),
             "ck_discord_webhooks_disabled_reason": (
                 "INSERT INTO discord_webhooks "
-                "(user_id, credential_ciphertext, id_hint, disabled_reason) "
-                f"VALUES ({user_id}, 'c', '0001', 'unavailable')"
+                "(user_id, credential_ciphertext, id_hint, owner_hash, disabled_reason) "
+                f"VALUES ({user_id}, 'c', '0001', 'OWN', 'unavailable')"
             ),
         }
         for constraint, statement in refused.items():

@@ -77,6 +77,7 @@ class Api:
                 DiscordWebhook(
                     **{
                         "user_id": user.id,
+                        "owner_hash": user.owner_hash,
                         "credential_ciphertext": token_cipher.encrypt_token(stored),
                         "id_hint": FAKE_WEBHOOK_ID[-4:],
                     } | fields
@@ -161,6 +162,7 @@ async def test_saving_sends_a_test_message_and_stores_only_ciphertext(api, httpx
 
     stored = await api.webhook(user)
     assert FAKE_TOKEN not in stored.credential_ciphertext
+    assert stored.owner_hash == user.owner_hash
     decrypted = token_cipher.decrypt_token(stored.credential_ciphertext)
     assert decrypted == f"{FAKE_WEBHOOK_ID}/{FAKE_TOKEN}"
 
@@ -170,7 +172,8 @@ async def test_replacing_a_webhook_starts_it_afresh_and_keeps_the_queue(api, htt
     user = await api.login()
     past = datetime(2026, 1, 1, tzinfo=timezone.utc)
     await api.store_webhook(
-        user, status="disabled", disabled_reason="gone", disabled_at=past, last_failure="gone",
+        user, owner_hash="PREVIOUS-OWNER",
+        status="disabled", disabled_reason="gone", disabled_at=past, last_failure="gone",
         consecutive_failures=4, last_delivered_at=past, created_at=past,
         lease_token="00000000-0000-0000-0000-000000000001", lease_expires_at=past,
         next_attempt_at=datetime.now(timezone.utc) + timedelta(hours=1),
@@ -180,6 +183,7 @@ async def test_replacing_a_webhook_starts_it_afresh_and_keeps_the_queue(api, htt
 
     webhook = await api.webhook(user)
     assert webhook.id_hint == OTHER_WEBHOOK_ID[-4:]
+    assert webhook.owner_hash == user.owner_hash
     assert webhook.status == "active"
     assert webhook.consecutive_failures == 0
     assert webhook.next_attempt_at <= datetime.now(timezone.utc)
@@ -557,6 +561,38 @@ async def test_a_character_sold_during_the_save_gets_no_webhook(api, httpx_mock)
     httpx_mock.add_callback(sell_then_answer)
     assert (await api.http.put(PATH, json={"url": webhook_url()})).status_code == 401
     assert await api.webhook(user) is None
+
+
+# ---------- a webhook left behind by a previous owner ----------
+
+async def test_a_previous_owners_webhook_is_invisible_and_deleted_instead_of_tested(
+    api, httpx_mock
+):
+    """Login normally deletes it. After a rollback, an older release may have handled the login."""
+    user = await api.login()
+    await api.store_webhook(user, owner_hash="PREVIOUS-OWNER")
+    await api.queue(user, "pending", "delivered")
+    assert (await api.http.get(PATH)).json() == NOT_CONFIGURED
+
+    assert (await api.http.post(PATH + "/test")).status_code == 404
+    assert httpx_mock.get_requests() == []
+    assert await api.webhook(user) is None
+    assert await api.queue_states(user) == ["dropped", "delivered"]
+
+
+async def test_a_character_sold_during_a_test_keeps_nothing_active(api, httpx_mock):
+    user = await api.login()
+    await api.store_webhook(user, status="disabled", disabled_reason="gone")
+
+    async def sell_then_answer(_request):
+        async with api.sessions.begin() as db:
+            await db.execute(update(User).values(owner_hash="NEW-OWNER"))
+        return httpx.Response(204)
+
+    httpx_mock.add_callback(sell_then_answer)
+    response = await api.http.post(PATH + "/test")
+    assert (response.status_code, response.json()["state"]) == (200, "not_configured")
+    assert (await api.webhook(user)).status == "disabled"
 
 
 # ---------- removing ----------

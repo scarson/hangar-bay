@@ -244,6 +244,7 @@ async def test_one_event_per_tick_without_secrets_or_content(world):
     logged = json.dumps(logs, default=str)
     for private in (
         "FAKE-token", "100000000000000001", webhook.credential_ciphertext, "Caracal", "Pilot 1",
+        user.owner_hash,
     ):
         assert private not in logged
 
