@@ -7,11 +7,13 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator,
 
 from .contracts import (
     INTEGER_MAX,
+    MAX_PAGE,
+    MAX_PAGE_SIZE,
     ContractType,
-    QueryableText,
     SortableContractFields,
     SortDirection,
-    reject_nul,
+    StorableText,
+    require_storable,
 )
 
 # Upper bound for ISK price fields: 1e15, far above any real EVE price and well inside the
@@ -19,8 +21,8 @@ from .contracts import (
 # Paired with allow_inf_nan=False so inf/NaN can't slip past the ge/le comparisons.
 PRICE_CEILING = 1_000_000_000_000_000
 
-# An id the contract list can query: ContractFilters compares these with INTEGER columns.
-QueryableId = Annotated[PositiveInt, Field(le=INTEGER_MAX)]
+# An id that fits the INTEGER columns it is compared with or stored in.
+IntegerId = Annotated[PositiveInt, Field(le=INTEGER_MAX)]
 
 
 class SavedSearchParameters(BaseModel):
@@ -61,10 +63,10 @@ class SavedSearchCreateParameters(SavedSearchParameters):
     rather than on the stored model because that model validates every read: one row beyond them
     would fail serialization and take its owner's whole list down with it (FASTAPI-3)."""
 
-    search: Optional[QueryableText] = Field(default=None, min_length=3, max_length=100)
-    region_ids: Optional[List[QueryableId]] = Field(default=None)
-    category_id: Optional[List[QueryableId]] = Field(default=None)
-    group_id: Optional[List[QueryableId]] = Field(default=None)
+    search: Optional[StorableText] = Field(default=None, min_length=3, max_length=100)
+    region_ids: Optional[List[IntegerId]] = Field(default=None)
+    category_id: Optional[List[IntegerId]] = Field(default=None)
+    group_id: Optional[List[IntegerId]] = Field(default=None)
     min_runs: Optional[int] = Field(default=None, ge=-1, le=INTEGER_MAX)
     max_runs: Optional[int] = Field(default=None, ge=-1, le=INTEGER_MAX)
     min_me: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
@@ -77,7 +79,7 @@ def _trimmed_nonempty_name(value: str) -> str:
     value = value.strip()
     if not value:
         raise ValueError("name must not be empty")
-    return reject_nul(value)
+    return require_storable(value)
 
 
 class SavedSearchCreate(BaseModel):
@@ -106,13 +108,13 @@ class SavedSearchSchema(BaseModel):
 class WatchlistItemCreate(BaseModel):
     """Add-watchlist body: exactly one of type_id / type_name, plus optional max_price / notes."""
 
-    type_id: Optional[int] = Field(default=None, gt=0)
-    type_name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    type_id: Optional[IntegerId] = Field(default=None)
+    type_name: Optional[StorableText] = Field(default=None, min_length=1, max_length=255)
     max_price: Optional[float] = Field(
         default=None, ge=0.01, le=PRICE_CEILING, allow_inf_nan=False,
         description="ISK; >= 0.01 when present.",
     )
-    notes: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[StorableText] = Field(default=None, max_length=500)
 
     @field_validator("type_name", "notes")
     @classmethod
@@ -133,7 +135,7 @@ class WatchlistItemUpdate(BaseModel):
     """Partial update: omitted field preserves, explicit JSON null clears (via model_fields_set)."""
 
     max_price: Optional[float] = Field(default=None, ge=0.01, le=PRICE_CEILING, allow_inf_nan=False)
-    notes: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[StorableText] = Field(default=None, max_length=500)
 
 
 class WatchlistItemSchema(BaseModel):
@@ -171,5 +173,5 @@ class NotificationFilters(BaseModel):
     """Query-param model for GET /me/notifications/ — bind with Annotated[..., Query()] (FASTAPI-1)."""
 
     is_read: Optional[bool] = Field(default=None)
-    page: int = Field(default=1, ge=1)
-    size: int = Field(default=50, ge=1, le=100)
+    page: int = Field(default=1, ge=1, le=MAX_PAGE)
+    size: int = Field(default=50, ge=1, le=MAX_PAGE_SIZE)
