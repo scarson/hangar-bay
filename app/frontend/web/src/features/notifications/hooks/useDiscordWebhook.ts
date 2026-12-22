@@ -4,16 +4,23 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, extractDetail, raiseApiError, type DiscordWebhookStatus } from '../../../lib/api/client'
 import { useCurrentUser } from '../../auth/hooks/useCurrentUser'
 
-const WEBHOOK_KEY = ['notifications', 'discordWebhook']
+const NOT_AVAILABLE: DiscordWebhookStatus = { available: false, state: 'not_configured', failing: false }
+
+function webhookKey(characterId: number | undefined) {
+  return ['notifications', 'discordWebhook', characterId]
+}
 
 export function useDiscordWebhook() {
   const queryClient = useQueryClient()
   const { data: user } = useCurrentUser()
   return useQuery<DiscordWebhookStatus>({
-    queryKey: [...WEBHOOK_KEY, user?.character_id],
+    queryKey: webhookKey(user?.character_id),
     enabled: !!user,
     queryFn: async () => {
       const { data, error, response } = await api.GET('/me/discord-webhook')
+      // The route always exists where the feature does, so this is a backend without it, as after a
+      // rollback.
+      if (response.status === 404) return NOT_AVAILABLE
       if (data === undefined) raiseApiError(queryClient, response.status, extractDetail(error))
       return data
     },
@@ -23,14 +30,18 @@ export function useDiscordWebhook() {
 function useWebhookCache() {
   const queryClient = useQueryClient()
   const { data: user } = useCurrentUser()
+  const currentKey = webhookKey(user?.character_id)
   return {
+    /** For `onMutate`. A running mutation picks up the callbacks of later renders, so without this a
+     * late answer would be filed under whoever is signed in by then. */
+    rememberKey: () => currentKey,
     /** Cancels a status request already on its way first: its answer predates this change. */
-    write: async (update: (current?: DiscordWebhookStatus) => DiscordWebhookStatus | undefined) => {
-      await queryClient.cancelQueries({ queryKey: WEBHOOK_KEY })
-      queryClient.setQueryData<DiscordWebhookStatus>([...WEBHOOK_KEY, user?.character_id], update)
+    write: async (key: typeof currentKey, update: (current?: DiscordWebhookStatus) => DiscordWebhookStatus | undefined) => {
+      await queryClient.cancelQueries({ queryKey: key, exact: true })
+      queryClient.setQueryData<DiscordWebhookStatus>(key, update)
     },
-    reload: () => {
-      void queryClient.invalidateQueries({ queryKey: WEBHOOK_KEY })
+    reload: (key: typeof currentKey | undefined) => {
+      void queryClient.invalidateQueries({ queryKey: key ?? currentKey, exact: true })
     },
   }
 }
@@ -46,8 +57,9 @@ export function useSaveDiscordWebhook() {
       if (data === undefined) raiseApiError(queryClient, response.status, extractDetail(error))
       return data
     },
-    onSuccess: (saved) => cache.write(() => saved),
-    onError: cache.reload,
+    onMutate: cache.rememberKey,
+    onSuccess: (saved, _readUrl, key) => cache.write(key, () => saved),
+    onError: (_error, _variables, key) => cache.reload(key),
   })
 }
 
@@ -61,8 +73,9 @@ export function useTestDiscordWebhook() {
       if (data === undefined) raiseApiError(queryClient, response.status, extractDetail(error))
       return data
     },
-    onSuccess: (tested) => cache.write(() => tested),
-    onError: cache.reload,
+    onMutate: cache.rememberKey,
+    onSuccess: (tested, _nothing, key) => cache.write(key, () => tested),
+    onError: (_error, _variables, key) => cache.reload(key),
   })
 }
 
@@ -74,8 +87,9 @@ export function useRemoveDiscordWebhook() {
       const { error, response } = await api.DELETE('/me/discord-webhook')
       if (!response.ok) raiseApiError(queryClient, response.status, extractDetail(error))
     },
-    onSuccess: () =>
-      cache.write((current) => current && { available: current.available, state: 'not_configured', failing: false }),
-    onError: cache.reload,
+    onMutate: cache.rememberKey,
+    onSuccess: (_removed, _nothing, key) =>
+      cache.write(key, (current) => current && { available: current.available, state: 'not_configured', failing: false }),
+    onError: (_error, _variables, key) => cache.reload(key),
   })
 }

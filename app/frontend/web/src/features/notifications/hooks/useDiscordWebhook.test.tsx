@@ -68,6 +68,54 @@ describe('useDiscordWebhook', () => {
     expect(result.current.status.fetchStatus).toBe('idle')
     expect(urls.some((url) => /discord-webhook/.test(url))).toBe(false)
   })
+
+  it('reads a 404 as the feature not being there, because an older backend has no such route', async () => {
+    const calls = stubWebhook(() => jsonResponse({ detail: 'Not Found' }, 404))
+    const { result } = setup(() => null)
+    await waitFor(() => expect(result.current.status.data).toEqual({ available: false, state: 'not_configured', failing: false }))
+    expect(calls).toHaveLength(1)
+  })
+})
+
+describe('when another character is involved', () => {
+  const OTHER = { character_id: 91000002, character_name: 'Other Pilot' }
+  const OTHER_KEY = ['notifications', 'discordWebhook', OTHER.character_id]
+  const OTHER_ACTIVE = { ...ACTIVE, id_hint: '9911' }
+
+  it.each([
+    ['save', useSaveDiscordWebhook, ACTIVE],
+    ['test', useTestDiscordWebhook, ACTIVE],
+    ['remove', useRemoveDiscordWebhook, { available: true, state: 'not_configured', failing: false }],
+  ])('files a late answer to a %s under the character who asked', async (_name, hook, expected) => {
+    let answer: (response: Response) => void = () => {}
+    let status = ACTIVE
+    stubWebhook((call) => (call.method === 'GET' ? jsonResponse(status) : new Promise((resolve) => { answer = resolve })))
+    const { client, result } = setup<{ mutate: (readUrl: () => string) => void; isPending: boolean; isSuccess: boolean }>(hook as never)
+    await waitFor(() => expect(result.current.status.data).toEqual(ACTIVE))
+    act(() => result.current.action.mutate(() => SECRET_URL))
+    await waitFor(() => expect(result.current.action.isPending).toBe(true))
+
+    status = OTHER_ACTIVE
+    act(() => { client.setQueryData(['auth', 'me'], OTHER) })
+    await waitFor(() => expect(result.current.status.data).toEqual(OTHER_ACTIVE))
+    await act(async () => answer(expected === ACTIVE ? jsonResponse(ACTIVE) : new Response(null, { status: 204 })))
+    await waitFor(() => expect(result.current.action.isSuccess).toBe(true))
+    expect(client.getQueryData(KEY)).toEqual(expected)
+    expect(client.getQueryData(OTHER_KEY)).toEqual(OTHER_ACTIVE)
+  })
+
+  it('does not cancel another character’s status request', async () => {
+    stubWebhook((call) => jsonResponse(call.method === 'PUT' ? ACTIVE : NOT_CONFIGURED))
+    const { client, result } = setup(useSaveDiscordWebhook)
+    await waitFor(() => expect(result.current.status.data).toEqual(NOT_CONFIGURED))
+    let answerOther: (status: unknown) => void = () => {}
+    const other = client.fetchQuery({ queryKey: OTHER_KEY, queryFn: () => new Promise((resolve) => { answerOther = resolve }) })
+    act(() => result.current.action.mutate(() => SECRET_URL))
+    await waitFor(() => expect(result.current.action.isSuccess).toBe(true))
+    answerOther(OTHER_ACTIVE)
+    await expect(other).resolves.toEqual(OTHER_ACTIVE)
+    expect(client.getQueryData(OTHER_KEY)).toEqual(OTHER_ACTIVE)
+  })
 })
 
 describe('useSaveDiscordWebhook', () => {
@@ -173,6 +221,20 @@ describe('useTestDiscordWebhook', () => {
 })
 
 describe('useRemoveDiscordWebhook', () => {
+  it('reloads the status after a failure', async () => {
+    let gone = false
+    stubWebhook((call) => {
+      if (call.method === 'GET') return jsonResponse(gone ? NOT_CONFIGURED : ACTIVE)
+      gone = true
+      return jsonResponse({}, 502)
+    })
+    const { result } = setup(useRemoveDiscordWebhook)
+    await waitFor(() => expect(result.current.status.data).toEqual(ACTIVE))
+    act(() => result.current.action.mutate())
+    await waitFor(() => expect(result.current.status.data).toEqual(NOT_CONFIGURED))
+    expect(result.current.action.isError).toBe(true)
+  })
+
   it('DELETEs and caches the unconfigured state, keeping the feature flag as it was', async () => {
     const calls = stubWebhook((call) => (call.method === 'DELETE' ? new Response(null, { status: 204 }) : jsonResponse({ ...ACTIVE, available: false })))
     const { result } = setup(useRemoveDiscordWebhook)
