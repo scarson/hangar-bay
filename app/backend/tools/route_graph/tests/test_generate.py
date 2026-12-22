@@ -15,7 +15,9 @@ from route_graph.tests.fake_sde import (
     INDEX_PATH,
     RELEASE,
     ROOT,
+    STARGATES_CONTENT_PATH,
     STARGATES_PATH,
+    SYSTEMS_CONTENT_PATH,
     SYSTEMS_PATH,
     WORMHOLE,
     FakeSDE,
@@ -75,9 +77,9 @@ def test_it_downloads_only_the_two_tables_the_release_index_names(generator):
         INDEX_PATH,
         f"/tranquility/{RELEASE}/",
         SYSTEMS_PATH,
-        "/blobs/systems.jsonl",
+        SYSTEMS_CONTENT_PATH,
         STARGATES_PATH,
-        "/blobs/stargates.jsonl",
+        STARGATES_CONTENT_PATH,
     ]
 
 
@@ -148,6 +150,11 @@ def _lose_last_stargate(sde):
     sde.stargates.pop()
 
 
+def _lose_both_stargates_of_a_link(sde):
+    """What is left agrees with itself, so only the systems table can show the loss."""
+    del sde.stargates[2:]
+
+
 def _lose_a_system_with_gates(sde):
     del sde.systems[2]
 
@@ -196,6 +203,7 @@ def _no_systems(sde):
         (_set_destination(DEAD_END, 50000004), "lead back"),
         (_set("stargates", "solarSystemID", 30999999), "lead back"),
         (_lose_last_stargate, "50000004"),
+        (_lose_both_stargates_of_a_link, f"system {GATE_TOWN} lists stargates"),
         (_lose_a_system_with_gates, f"joins system {DEAD_END}"),
         (_unlisted_stargate, str(GATE_TOWN)),
         (_repeat("systems"), "twice"),
@@ -234,6 +242,7 @@ def _stargates_from_another_release(sde):
         (_index_without("buildNumber"), "buildNumber"),
         (_index_without("tables"), "tables"),
         (_index_without("tables", "mapStargates"), "mapStargates"),
+        (_index_without("tables", "mapSolarSystems", "version"), "version"),
         (_index_without("tables", "mapSolarSystems", "jsonl"), "jsonl"),
         (_index_without("tables", "mapSolarSystems", "jsonl", "url"), "url"),
         (_stargates_from_another_release, "20261216T110833Z"),
@@ -272,13 +281,13 @@ LINES = gzip.decompress(WHOLE)
     ],
 )
 def test_a_damaged_table_is_refused(generator, capsys, body):
-    generator.sde.answers["/blobs/systems.jsonl"] = gzipped(body)
+    generator.sde.answers[SYSTEMS_CONTENT_PATH] = gzipped(body)
     assert generator.run() == 1
     assert "mapSolarSystems" in capsys.readouterr().err
     assert list(generator.directory.iterdir()) == []
 
 
-@pytest.mark.parametrize("path", [INDEX_PATH, SYSTEMS_PATH, "/blobs/stargates.jsonl"])
+@pytest.mark.parametrize("path", [INDEX_PATH, SYSTEMS_PATH, STARGATES_CONTENT_PATH])
 @pytest.mark.parametrize(
     "answer, named",
     [
@@ -291,6 +300,29 @@ def test_a_failed_request_stops_it(generator, capsys, path, answer, named):
     generator.sde.answers[path] = answer
     assert generator.run() == 1
     assert named in capsys.readouterr().err
+    assert list(generator.directory.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "elsewhere",
+    [
+        "/blobs/0ld0.jsonl",
+        "/tranquility/20261216T110833Z/mapSolarSystems.jsonl",
+        f"https://other.example{SYSTEMS_CONTENT_PATH}",
+    ],
+    ids=["other content", "other release", "other host"],
+)
+def test_a_table_that_redirects_to_other_content_is_refused(
+    generator, capsys, elsewhere
+):
+    """The content is sound, and would be written under the wrong release's name."""
+    sde = generator.sde
+    sde.answers[SYSTEMS_PATH] = httpx.Response(302, headers={"Location": elsewhere})
+    sde.answers[httpx.URL(elsewhere).path] = gzipped(packed_lines(sde.systems))
+
+    assert generator.run() == 1
+
+    assert "mapSolarSystems" in capsys.readouterr().err
     assert list(generator.directory.iterdir()) == []
 
 

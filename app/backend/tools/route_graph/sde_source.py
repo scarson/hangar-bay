@@ -32,10 +32,18 @@ class Export:
 
 
 @dataclass(frozen=True)
+class _Table:
+    name: str
+    url: str
+    # Where `url` has to lead: content is addressed by the version the index gives it.
+    content_url: str
+
+
+@dataclass(frozen=True)
 class _Release:
     version: str
-    systems_url: str
-    stargates_url: str
+    systems: _Table
+    stargates: _Table
 
 
 @dataclass(frozen=True)
@@ -72,39 +80,46 @@ def _latest_release(client: httpx.Client) -> _Release:
     build = _field(index, "buildNumber", int)
     tables = _field(index, "tables", dict)
 
-    def records_url(table: str) -> str:
-        url = _field(_field(_field(tables, table, dict), "jsonl", dict), "url", str)
+    def table(name: str) -> _Table:
+        entry = _field(tables, name, dict)
+        version = _field(entry, "version", str)
+        url = _field(_field(entry, "jsonl", dict), "url", str)
         if not url.startswith(f"{SDE_ROOT}/tranquility/{release}/"):
-            raise UnusableExport(f"{table} is not part of release {release}: {url}")
-        return url
+            raise UnusableExport(f"{name} is not part of release {release}: {url}")
+        return _Table(name, url, f"{SDE_ROOT}/blobs/{version}.jsonl")
 
     return _Release(
         version=f"release {release}, build {build}",
-        systems_url=records_url("mapSolarSystems"),
-        stargates_url=records_url("mapStargates"),
+        systems=table("mapSolarSystems"),
+        stargates=table("mapStargates"),
     )
 
 
-def _records(client: httpx.Client, table: str, url: str) -> list:
+def _records(client: httpx.Client, table: _Table) -> list:
     """Every record of one table.
 
     Unpacked here rather than by httpx, which accepts a gzip stream that stops early.
     """
     try:
-        with client.stream("GET", url) as response:
+        with client.stream("GET", table.url) as response:
             response.raise_for_status()
+            if str(response.url) != table.content_url:
+                raise UnusableExport(
+                    f"{table.name} came from {response.url}, but the release index "
+                    f"promises {table.content_url}"
+                )
             packed = b"".join(response.iter_raw())
         lines = gzip.decompress(packed).split(b"\n")
         # Every line ends in a newline, so anything after the last one is a cut-off record.
         if lines.pop():
-            raise UnusableExport(f"{table} is cut off")
+            raise UnusableExport(f"{table.name} is cut off")
         records = [json.loads(line) for line in lines]
     except httpx.HTTPError as exc:
-        raise UnusableExport(f"{table}: {exc!r}") from exc
+        raise UnusableExport(f"{table.name}: {exc!r}") from exc
     except (EOFError, OSError, zlib.error, ValueError) as exc:
-        raise UnusableExport(f"{table} is damaged: {exc!r}") from exc
+        raise UnusableExport(f"{table.name} is damaged: {exc!r}") from exc
     if not records:
-        raise UnusableExport(f"{table} holds no records")
+        raise UnusableExport(f"{table.name} holds no records")
     return records
 
 
@@ -195,6 +210,6 @@ def read_latest_export(transport: Optional[httpx.BaseTransport] = None) -> Expor
         transport=transport,
     ) as client:
         release = _latest_release(client)
-        systems_table = _records(client, "mapSolarSystems", release.systems_url)
-        stargates_table = _records(client, "mapStargates", release.stargates_url)
+        systems_table = _records(client, release.systems)
+        stargates_table = _records(client, release.stargates)
     return Export(release.version, _join(systems_table, stargates_table))

@@ -12,6 +12,9 @@ ROOT = "https://sde.evetech.net"
 INDEX_PATH = "/tranquility/latest/"
 SYSTEMS_PATH = f"/tranquility/{RELEASE}/mapSolarSystems.jsonl"
 STARGATES_PATH = f"/tranquility/{RELEASE}/mapStargates.jsonl"
+# What the addresses above redirect to: content named by the version the index gives it.
+SYSTEMS_CONTENT_PATH = "/blobs/c960.jsonl"
+STARGATES_CONTENT_PATH = "/blobs/e9d5.jsonl"
 
 
 def _system(system_id: int, security: float, stargate_ids: list[int]) -> dict:
@@ -64,8 +67,14 @@ class FakeSDE:
             "buildNumber": BUILD,
             "releaseDate": "2026-12-17T11:18:34Z",
             "tables": {
-                "mapSolarSystems": {"jsonl": {"url": ROOT + SYSTEMS_PATH}},
-                "mapStargates": {"jsonl": {"url": ROOT + STARGATES_PATH}},
+                "mapSolarSystems": {
+                    "version": "c960",
+                    "jsonl": {"url": ROOT + SYSTEMS_PATH},
+                },
+                "mapStargates": {
+                    "version": "e9d5",
+                    "jsonl": {"url": ROOT + STARGATES_PATH},
+                },
             },
         }
         # path -> what to answer instead of the content above; an exception is raised
@@ -94,11 +103,11 @@ class FakeSDE:
             return httpx.Response(200, json=self.index)
         # A table's address redirects to its content, as the real one does.
         if path == SYSTEMS_PATH:
-            return httpx.Response(302, headers={"Location": "/blobs/systems.jsonl"})
+            return httpx.Response(302, headers={"Location": SYSTEMS_CONTENT_PATH})
         if path == STARGATES_PATH:
-            return httpx.Response(302, headers={"Location": "/blobs/stargates.jsonl"})
-        if path == "/blobs/systems.jsonl":
+            return httpx.Response(302, headers={"Location": STARGATES_CONTENT_PATH})
+        if path == SYSTEMS_CONTENT_PATH:
             return gzipped(packed_lines(self.systems))
-        if path == "/blobs/stargates.jsonl":
+        if path == STARGATES_CONTENT_PATH:
             return gzipped(packed_lines(self.stargates))
         return httpx.Response(404)
