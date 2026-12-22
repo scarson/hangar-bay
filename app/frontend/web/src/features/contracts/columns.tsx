@@ -313,7 +313,7 @@ export const COURIER_COLUMNS: Column[] = [
     // push the destination out of sight. The narrow width is what lets every column
     // fit on a 1280px screen.
     cell: (contract) => (
-      <div className="max-w-40 truncate whitespace-pre min-[1440px]:max-w-72">
+      <div className="max-w-36 truncate whitespace-pre min-[1440px]:max-w-60">
         {routeLabel(contract)}
       </div>
     ),
