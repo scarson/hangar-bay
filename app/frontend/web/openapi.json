@@ -1030,7 +1030,7 @@
             "type": "string"
           },
           "search_parameters": {
-            "$ref": "#/components/schemas/SavedSearchParameters"
+            "$ref": "#/components/schemas/SavedSearchCreateParameters"
           }
         },
         "required": [
@@ -1040,9 +1040,218 @@
         "title": "SavedSearchCreate",
         "type": "object"
       },
+      "SavedSearchCreateParameters": {
+        "additionalProperties": false,
+        "description": "What a creation request may hold: the stored shape plus ContractFilters' text ceiling, so\na search the contract list would reject is never saved. The ceiling lives here rather than on\nthe stored model because that model validates every read: one row holding longer text would\nfail serialization and take its owner's whole list down with it (FASTAPI-3).",
+        "properties": {
+          "category_id": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category Id"
+          },
+          "contract_type": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ContractType"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contract Type"
+          },
+          "group_id": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Id"
+          },
+          "is_bpc": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Bpc"
+          },
+          "max_me": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Me"
+          },
+          "max_price": {
+            "anyOf": [
+              {
+                "maximum": 1000000000000000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Price"
+          },
+          "max_runs": {
+            "anyOf": [
+              {
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Runs"
+          },
+          "max_te": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Te"
+          },
+          "min_me": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Me"
+          },
+          "min_price": {
+            "anyOf": [
+              {
+                "maximum": 1000000000000000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Price"
+          },
+          "min_runs": {
+            "anyOf": [
+              {
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Runs"
+          },
+          "min_te": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Te"
+          },
+          "region_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region Ids"
+          },
+          "search": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Search"
+          },
+          "ships_only": {
+            "default": true,
+            "title": "Ships Only",
+            "type": "boolean"
+          },
+          "size": {
+            "default": 50,
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Size",
+            "type": "integer"
+          },
+          "sort_by": {
+            "$ref": "#/components/schemas/SortableContractFields",
+            "default": "date_issued"
+          },
+          "sort_direction": {
+            "$ref": "#/components/schemas/SortDirection",
+            "default": "desc"
+          }
+        },
+        "title": "SavedSearchCreateParameters",
+        "type": "object"
+      },
       "SavedSearchParameters": {
         "additionalProperties": false,
-        "description": "Server-side validation model for a saved search's stored filter blob. Mirrors the\nfrontend ContractSearch shape minus `page`; extra=\"forbid\" rejects the wire-only\n`is_ship_contract`, `page`, and arbitrary junk (design \u00a74.5). The type, taxonomy, and\nblueprint-attribute filters are held here because the contracts query honours them; their\nbounds match ContractFilters so a saved blob can never replay into a 422.",
+        "description": "Server-side validation model for a saved search's stored filter blob. Mirrors the\nfrontend ContractSearch shape minus `page`; extra=\"forbid\" rejects the wire-only\n`is_ship_contract`, `page`, and arbitrary junk (design \u00a74.5). The type, taxonomy, and\nblueprint-attribute filters are held here because the contracts query honours them, and their\nbounds match ContractFilters. `search` has no ceiling here because this model also reads\nstored rows; SavedSearchCreateParameters bounds what may be written.",
         "properties": {
           "category_id": {
             "anyOf": [

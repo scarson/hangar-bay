@@ -5,6 +5,7 @@ import json
 import pytest
 
 from fastapi_app.main import app
+from fastapi_app.models.account import SavedSearch
 from fastapi_app.tests.conftest import login_as
 
 
@@ -151,6 +152,64 @@ async def test_validation_422(authed_user):
     assert (await client.post("/me/saved-searches/", json=_body(name="   "))).status_code == 422         # blank name
 
 
+# ---------- search text bounds: creation is narrower than stored reads ----------
+ROCKET = "\U0001F680"  # one code point, two UTF-16 units
+
+
+@pytest.mark.parametrize(
+    "accepted",
+    ["x" * 100, ROCKET * 3, ROCKET * 100],
+    ids=["100-ascii", "3-astral", "100-astral"],
+)
+@pytest.mark.asyncio
+async def test_create_accepts_text_up_to_100_code_points(authed_user, accepted):
+    user, client = authed_user
+    resp = await client.post("/me/saved-searches/", json=_body(name="At the bound", search=accepted))
+    assert resp.status_code == 201
+    assert resp.json()["search_parameters"]["search"] == accepted
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    ["x" * 101, ROCKET * 2, ROCKET * 101, " " + "x" * 99 + " "],
+    ids=["101-ascii", "2-astral", "101-astral", "101-with-padding"],
+)
+@pytest.mark.asyncio
+async def test_create_rejects_unqueryable_text_without_saving(authed_user, rejected):
+    """A search the contract list would 422 must not become a saved row."""
+    user, client = authed_user
+    resp = await client.post("/me/saved-searches/", json=_body(name="Unqueryable", search=rejected))
+    assert resp.status_code == 422
+    assert [e["loc"] for e in resp.json()["detail"]] == [["body", "search_parameters", "search"]]
+    assert (await client.get("/me/saved-searches/")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_already_stored_overlong_text_stays_readable_renamable_and_deletable(authed_user, db_session):
+    """Seeded through the ORM because creation now refuses the text; such rows can
+    predate that bound, and one must not take the whole list down with it."""
+    user, client = authed_user
+    overlong = "x" * 101
+    row = SavedSearch(user_id=user.id, name="Long", search_parameters={"search": overlong, "ships_only": False})
+    db_session.add(row)
+    await db_session.flush()
+    row_id = row.id
+    sibling = (await client.post("/me/saved-searches/", json=_body(name="Ordinary", search="rifter"))).json()
+
+    listed = {s["name"]: s for s in (await client.get("/me/saved-searches/")).json()}
+    assert set(listed) == {"Long", "Ordinary"}
+    assert listed["Long"]["search_parameters"]["search"] == overlong
+    assert listed["Ordinary"]["search_parameters"]["search"] == "rifter"
+
+    renamed = await client.put(f"/me/saved-searches/{row_id}", json={"name": "Still long"})
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Still long"
+    assert renamed.json()["search_parameters"] == listed["Long"]["search_parameters"]
+
+    assert (await client.delete(f"/me/saved-searches/{row_id}")).status_code == 204
+    assert [s["id"] for s in (await client.get("/me/saved-searches/")).json()] == [sibling["id"]]
+
+
 # ---------- non-finite / storage-overflow prices (finding 4; TEST-1 HTTP-level) ----------
 # httpx's json= encoder refuses inf/nan client-side (allow_nan=False), so send raw JSON bytes: the
 # server-side parser accepts Infinity/NaN tokens, exercising the schema's allow_inf_nan guard.
@@ -190,3 +249,33 @@ def test_saved_searches_schema_bare_and_declares_errors():
     assert "404" in put_responses and "409" in put_responses
     comps = schema["components"]["schemas"]
     assert comps["SavedSearchParameters"]["additionalProperties"] is False  # extra="forbid"
+
+
+def _string_member(schema, component):
+    """The string arm of a component's Optional[str] `search`, which serializes as anyOf."""
+    members = schema["components"]["schemas"][component]["properties"]["search"]["anyOf"]
+    return next(member for member in members if member["type"] == "string")
+
+
+def test_schema_bounds_text_on_creation_only():
+    schema = app.openapi()
+    comps = schema["components"]["schemas"]
+    collection = schema["paths"]["/me/saved-searches/"]
+    item = schema["paths"]["/me/saved-searches/{search_id}"]
+
+    def json_schema(container):
+        return container["content"]["application/json"]["schema"]
+
+    assert json_schema(collection["post"]["requestBody"])["$ref"].endswith("/SavedSearchCreate")
+    assert json_schema(collection["post"]["responses"]["201"])["$ref"].endswith("/SavedSearchSchema")
+    assert json_schema(collection["get"]["responses"]["200"])["items"]["$ref"].endswith("/SavedSearchSchema")
+    assert json_schema(item["put"]["responses"]["200"])["$ref"].endswith("/SavedSearchSchema")
+
+    created = comps["SavedSearchCreate"]["properties"]["search_parameters"]["$ref"].rsplit("/", 1)[1]
+    stored = comps["SavedSearchSchema"]["properties"]["search_parameters"]["$ref"].rsplit("/", 1)[1]
+    assert (created, stored) == ("SavedSearchCreateParameters", "SavedSearchParameters")
+
+    assert _string_member(schema, created) == {"type": "string", "minLength": 3, "maxLength": 100}
+    assert _string_member(schema, stored) == {"type": "string", "minLength": 3}
+    assert comps[created]["additionalProperties"] is False
+    assert comps[stored]["additionalProperties"] is False
