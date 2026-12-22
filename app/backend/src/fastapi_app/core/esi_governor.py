@@ -129,18 +129,23 @@ class EsiGovernor:
         self._warn_of_token_bucket(route, headers)
 
     def _note_error_budget(self, remaining: int, window_ends: float) -> None:
-        """Keep the lowest figure reported in one error window.
+        """Keep the lowest figure reported in one error window, and the latest end.
 
         Responses in the same second can disagree, saying 98 and 100 (pitfall ESI-10).
-        Each figure names its window by when it ends, in whole seconds; one ending more than
-        half a window later belongs to the next.
+        Each figure names its window by when it ends, in whole seconds. One ending half a
+        window later or more belongs to the next. One ending as much earlier belongs to the
+        window before, sent by a response that took long to arrive.
+
+        A slow response also makes its window seem to end later than it does, by as long as
+        it took. If it is the first of its window, a lane can be held that much too long.
         """
-        same_window = (
-            self._clock() < self._window_ends
-            and window_ends - self._window_ends < ERROR_WINDOW_SECONDS / 2
-        )
-        if same_window:
-            remaining = min(remaining, self._remaining)
+        if self._clock() < self._window_ends:
+            later_by = window_ends - self._window_ends
+            if later_by <= -ERROR_WINDOW_SECONDS / 2:
+                return
+            if later_by < ERROR_WINDOW_SECONDS / 2:
+                remaining = min(remaining, self._remaining)
+                window_ends = max(window_ends, self._window_ends)
         self._remaining = remaining
         self._window_ends = window_ends
         esi_error_budget_remaining.set(remaining)

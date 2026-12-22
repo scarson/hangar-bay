@@ -265,6 +265,28 @@ def test_a_figure_ending_half_a_window_later_opens_the_next_window(
     assert all(_waits(governor).values()) is held
 
 
+def test_a_late_response_cannot_end_a_window_early(
+    governor: EsiGovernor, clock: _Seconds
+):
+    """A response sent just before the minute turned can arrive after one sent since."""
+    _fail(governor, 1, _budget("4", "59"), lanes=Lane)
+    clock.now += 1
+    for reset in ("2", "29", "40"):
+        governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("90", reset))
+        assert _waits(governor) == dict.fromkeys(NO_WAITS, 58.0)
+
+
+@pytest.mark.parametrize("late_reset, held", [("30", False), ("31", True)])
+def test_a_figure_of_the_window_before_is_not_held_against_this_one(
+    governor: EsiGovernor, late_reset, held
+):
+    """The minute that is over may have been spent when this one has hardly been touched."""
+    _fail(governor, 1, {}, lanes=Lane)
+    governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("100", "60"))
+    governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("0", late_reset))
+    assert _waits(governor) == dict.fromkeys(NO_WAITS, 60.0 if held else 0.0)
+
+
 def test_the_first_figure_is_taken_as_it_is(governor: EsiGovernor):
     """However little of its window is left, nothing earlier exists to compare it with."""
     _fail(governor, 1, _budget("100", "5"), lanes=Lane)
