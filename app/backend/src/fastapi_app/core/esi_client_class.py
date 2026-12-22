@@ -3,10 +3,9 @@ import json
 import logging
 import math
 import re
-from dataclasses import dataclass
 from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -97,9 +96,9 @@ def _freshness_from_cache_control(
     "not fresh", not a missing one.
 
     `no-store` forbids storage outright. `no-cache` does not: it requires
-    revalidation before reuse, and every read here is already a conditional
-    request whose cached body is served only on a 304 — the origin confirming it
-    is still current — so a stored entry satisfies it.
+    revalidation before reuse, and the ETag cache serves a stored body only on a
+    304 — the origin confirming it is still current — so a stored entry satisfies
+    it. Region sweeps store nothing and read only the lifetime from here.
 
     Age is subtracted because max-age is the response's total lifetime, not its
     remaining one: a shared upstream cache can hand us a response most of the way
@@ -161,51 +160,6 @@ def _expiry_wait_seconds(headers: Mapping[str, str]) -> Optional[float]:
     if remaining is None or not 0 <= remaining <= SWEEP_EXPIRY_GUARD_SECONDS:
         return None
     return remaining + SWEEP_EXPIRY_SETTLE_SECONDS
-
-
-def _without_repeated_contracts(
-    contracts: list[dict[str, Any]], path: str
-) -> list[dict[str, Any]]:
-    """The contracts in order, each id once: one upsert cannot write the same row twice."""
-    by_id: dict[int, dict[str, Any]] = {}
-    for contract in contracts:
-        by_id.setdefault(contract["contract_id"], contract)
-    repeated = len(contracts) - len(by_id)
-    if repeated:
-        logger.warning("Dropped %s repeated contracts from the sweep of %s.", repeated, path)
-    return list(by_id.values())
-
-
-@dataclass(frozen=True)
-class _SweepGeneration:
-    """What page 1 of a region sweep says about the list the later pages belong to."""
-
-    total_pages: int
-    last_modified: Optional[str]
-    # When ESI will replace the list, on ESI's own clock. Read only when there is no
-    # Last-Modified, and None when the response gives no lifetime worth trusting.
-    expires_at: Optional[datetime]
-
-    @classmethod
-    def of_first_page(cls, headers: Mapping[str, str], total_pages: int) -> "_SweepGeneration":
-        answered = _parse_http_date(headers.get("Date"))
-        remaining = _remaining_freshness_seconds(headers)
-        # A sweep only reaches here this close to expiry if waiting did not help, which
-        # means the lifetime does not describe when the list changes.
-        if answered is None or remaining is None or remaining <= SWEEP_EXPIRY_GUARD_SECONDS:
-            expires_at = None
-        else:
-            expires_at = answered + timedelta(seconds=remaining)
-        return cls(total_pages, headers.get("Last-Modified"), expires_at)
-
-    def includes(self, headers: Mapping[str, str]) -> bool:
-        """Whether a later page came from the same list as page 1, as far as can be told."""
-        if self.last_modified is not None:
-            return headers.get("Last-Modified") == self.last_modified
-        answered = _parse_http_date(headers.get("Date"))
-        if self.expires_at is None or answered is None:
-            return True
-        return answered < self.expires_at
 
 
 def _rate_limit_wait(retry_after: Optional[str], attempt: int, backoff_factor: float) -> float:
@@ -492,35 +446,52 @@ class ESIClient:
         if not contracts and total_pages > 1:
             raise ESISweepInconsistentError(200, f"Page 1 of {path} is empty")
 
-        generation = _SweepGeneration.of_first_page(response.headers, total_pages)
-        if total_pages > 1 and generation.last_modified is None:
+        generation = response.headers.get("Last-Modified")
+        if total_pages > 1 and generation is None:
             logger.warning(
                 "%s sent no Last-Modified, so its pages cannot be matched to one "
-                "generation; relying on the page total and expiry alone.",
+                "generation; a refresh during the sweep could go unnoticed.",
                 path,
             )
         for page in range(2, total_pages + 1):
-            contracts.extend(await self._get_later_sweep_page(path, page, generation))
-        return _without_repeated_contracts(contracts, path)
+            page_contracts, page_generation = await self._get_later_sweep_page(
+                path, page, total_pages
+            )
+            # The first page to name a generation speaks for all that follow it.
+            generation = generation or page_generation
+            if page_generation != generation:
+                raise ESISweepInconsistentError(
+                    200, f"Page {page} of {path} is from another generation than the "
+                    "pages before it",
+                )
+            contracts.extend(page_contracts)
+        # A repeat means a page was served twice or the list moved between requests, so
+        # some other contract is missing even though every header agreed.
+        if len({contract["contract_id"] for contract in contracts}) != len(contracts):
+            raise ESISweepInconsistentError(200, f"Repeated contracts in {path}")
+        return contracts
 
     async def _get_later_sweep_page(
-        self, path: str, page: int, generation: _SweepGeneration
-    ) -> list[dict[str, Any]]:
-        """One page after the first, or ESISweepInconsistentError if it does not belong."""
+        self, path: str, page: int, total_pages: int
+    ) -> tuple[list[dict[str, Any]], Optional[str]]:
+        """One page after the first and the generation it names, None when it names none.
+
+        Raises ESISweepInconsistentError if page 1's page total does not hold for it.
+        """
         response = await self._get_with_transient_retry(f"{path}?page={page}")
         # Page 1 promised this page, so its absence means the list has changed since.
         if response.status_code in (204, 304, 404):
             raise ESISweepInconsistentError(
                 response.status_code, f"Page {page} of {path} is missing"
             )
-        contracts, total_pages = self._read_page(response, "region")
+        contracts, page_total = self._read_page(response, "region")
         if not contracts:
             raise ESISweepInconsistentError(200, f"Page {page} of {path} is empty")
-        if total_pages != generation.total_pages or not generation.includes(response.headers):
+        if page_total != total_pages:
             raise ESISweepInconsistentError(
-                200, f"Page {page} of {path} is from another generation than page 1"
+                200, f"Page {page} of {path} advertises {page_total} pages, page 1 {total_pages}"
             )
-        return contracts
+        return contracts, response.headers.get("Last-Modified")
 
     async def get_contract_items(self, contract_id: int) -> list[dict[str, Any]]:
         """Fetches every item of a public contract, or raises.

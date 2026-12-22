@@ -98,7 +98,7 @@ MANIFEST: tuple[Endpoint, ...] = (
         # (Cache-Control, Age, Expires, Date) are left out: they only time it, a sweep
         # still completes without them, and the spec does not document the last three.
         consumed_response_headers={
-            "Last-Modified": "core/esi_client_class.py ESIClient.get_public_contracts / _SweepGeneration",
+            "Last-Modified": "core/esi_client_class.py ESIClient._sweep_region",
             "X-Pages": "core/esi_client_class.py ESIClient.get_public_contracts / _read_page",
         },
         known_absent_fields=(
