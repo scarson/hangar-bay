@@ -148,8 +148,9 @@ class DiscordWebhook(Base):
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     credential_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
-    # Who saved it. Login deletes the webhook when a character changes owner, but a release from
-    # before webhooks existed does not, so every use compares this with users.owner_hash.
+    # Who saved it. Login deletes the webhook when a character changes owner, but a release
+    # without that step may have handled the login, so every use compares this with
+    # users.owner_hash.
     owner_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     # Last digits of the webhook id, which is not secret, so a user can tell webhooks apart.
     id_hint: Mapped[str] = mapped_column(String(4), nullable=False)
