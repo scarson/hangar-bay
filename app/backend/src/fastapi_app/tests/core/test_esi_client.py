@@ -1622,6 +1622,18 @@ async def test_an_unusable_first_page_fails_the_region_at_once(first_page, statu
     assert outcome.status_code == status
 
 
+async def test_a_refused_later_page_fails_the_region_without_restarting_it():
+    """Unlike a 404, a 403 says nothing about the list having changed, and every repeat
+    is charged to ESI's error budget."""
+    outcome, _ = await _sweep([
+        (1, _contract_page([11], 2)),
+        (2, httpx.Response(403, json={"error": "Forbidden"})),
+    ])
+
+    assert type(outcome) is ESIRequestFailedError
+    assert outcome.status_code == 403
+
+
 async def test_an_outage_mid_sweep_fails_the_region_without_restarting_it():
     """The retry budget is already spent on the page. Reading 31 good pages again to
     reach the same outage would triple the load on an ESI that is struggling."""
