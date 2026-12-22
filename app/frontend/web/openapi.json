@@ -252,6 +252,17 @@
             "title": "Items",
             "type": "array"
           },
+          "jumps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Jumps"
+          },
           "last_seen_at": {
             "anyOf": [
               {
@@ -290,6 +301,17 @@
             ],
             "title": "Reward"
           },
+          "reward_per_jump": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reward Per Jump"
+          },
           "reward_per_volume": {
             "anyOf": [
               {
@@ -300,6 +322,27 @@
               }
             ],
             "title": "Reward Per Volume"
+          },
+          "route_security_tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteSecurityTier"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shortest_jumps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shortest Jumps"
           },
           "start_location_id": {
             "anyOf": [
@@ -632,6 +675,17 @@
             ],
             "title": "Issuer Name"
           },
+          "jumps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Jumps"
+          },
           "last_seen_at": {
             "anyOf": [
               {
@@ -670,6 +724,17 @@
             ],
             "title": "Reward"
           },
+          "reward_per_jump": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reward Per Jump"
+          },
           "reward_per_volume": {
             "anyOf": [
               {
@@ -680,6 +745,27 @@
               }
             ],
             "title": "Reward Per Volume"
+          },
+          "route_security_tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteSecurityTier"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shortest_jumps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shortest Jumps"
           },
           "start_location_id": {
             "anyOf": [
@@ -1022,6 +1108,15 @@
         "title": "PaginatedResponse[NotificationSchema]",
         "type": "object"
       },
+      "RouteSecurityTier": {
+        "description": "Which route a courier's `jumps` was counted along.\n\nDeliberately two values, neither of them \"safe\": this says whether the route stays in\nhigh-sec, not how dangerous it is.",
+        "enum": [
+          "high_sec",
+          "crosses_low_sec"
+        ],
+        "title": "RouteSecurityTier",
+        "type": "string"
+      },
       "SavedSearchCreate": {
         "properties": {
           "name": {
@@ -1314,6 +1409,8 @@
           "ship_name",
           "volume",
           "reward_per_volume",
+          "jumps",
+          "reward_per_jump",
           "days_to_complete",
           "buyout"
         ],

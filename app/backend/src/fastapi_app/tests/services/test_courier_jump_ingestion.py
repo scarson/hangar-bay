@@ -21,18 +21,30 @@ pytestmark = pytest.mark.asyncio
 # three-jump route that stays in high-sec; FRONTIER is only reachable through low-sec, and
 # ISLAND not at all.
 HOME_STATION, HUB_STATION, FRONTIER_STATION, ISLAND_STATION = (
-    60000001, 60000002, 60000003, 60000004,
+    60000001,
+    60000002,
+    60000003,
+    60000004,
 )
 PLAYER_STRUCTURE = 1_040_000_000_000
 STATION_SYSTEMS = {
-    HOME_STATION: 1, HUB_STATION: 2, FRONTIER_STATION: 3, ISLAND_STATION: 4,
+    HOME_STATION: 1,
+    HUB_STATION: 2,
+    FRONTIER_STATION: 3,
+    ISLAND_STATION: 4,
 }
 
 
 def _hand_built_map() -> SolarSystemMap:
     security = {1: 0.9, 2: 0.9, 3: 0.2, 4: 0.9, 10: 0.3, 11: 0.8, 12: 0.8}
     neighbours = {
-        1: {10, 11}, 10: {1, 2}, 11: {1, 12}, 12: {11, 2}, 2: {10, 12, 3}, 3: {2}, 4: set(),
+        1: {10, 11},
+        10: {1, 2},
+        11: {1, 12},
+        12: {11, 2},
+        2: {10, 12, 3},
+        3: {2},
+        4: set(),
     }
     return SolarSystemMap(security, neighbours)
 
@@ -53,8 +65,13 @@ def _service():
 
 def _courier(cid: int, start: int, end: int, **overrides) -> dict:
     return {
-        **_ship_contract_dict(cid), "type": "courier", "price": 0.0, "reward": 6_000_000.0,
-        "start_location_id": start, "end_location_id": end, **overrides,
+        **_ship_contract_dict(cid),
+        "type": "courier",
+        "price": 0.0,
+        "reward": 6_000_000.0,
+        "start_location_id": start,
+        "end_location_id": end,
+        **overrides,
     }
 
 
@@ -90,7 +107,9 @@ async def test_each_kind_of_route_stores_its_two_counts(db_session: AsyncSession
     }
 
 
-async def test_only_couriers_get_counts_whatever_leads_the_batch(db_session: AsyncSession):
+async def test_only_couriers_get_counts_whatever_leads_the_batch(
+    db_session: AsyncSession,
+):
     """bulk_upsert takes its column set from the first row. A leading row without these keys
     would drop them for every courier behind it."""
     sale = _courier(11, HOME_STATION, HUB_STATION, type="item_exchange")
@@ -109,7 +128,9 @@ async def test_a_courier_stored_before_the_map_existed_gains_counts_when_next_se
     contract, so the first run with a map is enough."""
     service = _service()
     with monkeypatch.context() as without_a_map:
-        without_a_map.setattr(bg_agg, "solar_system_map", lambda: SolarSystemMap({}, {}))
+        without_a_map.setattr(
+            bg_agg, "solar_system_map", lambda: SolarSystemMap({}, {})
+        )
         await service._process_contracts(
             db_session, [_courier(21, HOME_STATION, HUB_STATION)]
         )
@@ -147,7 +168,9 @@ async def test_ingestion_without_the_map_file_stores_unknown_and_says_so_once(
     """The state of every checkout until the full crawl is run."""
     from fastapi_app.services import route_graph
 
-    monkeypatch.setattr(route_graph, "SOLAR_SYSTEMS_FILE", tmp_path / "solar_systems.tsv")
+    monkeypatch.setattr(
+        route_graph, "SOLAR_SYSTEMS_FILE", tmp_path / "solar_systems.tsv"
+    )
     monkeypatch.setattr(bg_agg, "solar_system_map", route_graph.solar_system_map)
     route_graph.solar_system_map.cache_clear()
     try:
@@ -164,4 +187,6 @@ async def test_ingestion_without_the_map_file_stores_unknown_and_says_so_once(
 
     assert persisted == 2
     assert await _stored_counts(db_session) == {41: (None, None), 42: (None, None)}
-    assert len([r for r in caplog.records if "jump counts are unknown" in r.message]) == 1
+    assert (
+        len([r for r in caplog.records if "jump counts are unknown" in r.message]) == 1
+    )

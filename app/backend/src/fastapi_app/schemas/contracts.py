@@ -78,6 +78,18 @@ class BlueprintSummary(BaseModel):
     copy_count: int
 
 
+class RouteSecurityTier(str, Enum):
+    """Which route a courier's `jumps` was counted along.
+
+    Deliberately two values, neither of them "safe": this says whether the route stays in
+    high-sec, not how dangerous it is.
+    """
+
+    high_sec = "high_sec"
+    # The route passes through, or begins or ends in, a system below high-sec.
+    crosses_low_sec = "crosses_low_sec"
+
+
 class ContractListItemSchema(BaseModel):
     """A contract as it appears in a list row: a summary, carrying no item array.
 
@@ -128,6 +140,19 @@ class ContractListItemSchema(BaseModel):
     # reward / volume, the figure haulers compare offers on. NULL when either side
     # is absent or the volume is zero — 0.0 would read as free hauling (§9).
     reward_per_volume: Optional[float] = None
+    # Courier-only: stargate jumps from start to end, along the shortest route that never
+    # leaves high-sec, or along the shortest of any kind where there is no such route.
+    # route_security_tier says which. All four are NULL when the distance is unknown (an
+    # end with no known system, no gate route, or no solar-system map); 0 is a real
+    # distance, a delivery within one system.
+    jumps: Optional[int] = None
+    route_security_tier: Optional[RouteSecurityTier] = None
+    # The shortest route whatever its security. Less than `jumps` when staying in high-sec
+    # means going the long way round.
+    shortest_jumps: Optional[int] = None
+    # reward / jumps. A figure for comparing offers, not a haulage quote. NULL when there
+    # is no reward, or no jumps to divide it by.
+    reward_per_jump: Optional[float] = None
     start_location_name: Optional[str] = None
     end_location_name: Optional[str] = None
     issuer_name: Optional[str] = None
@@ -328,6 +353,8 @@ class SortableContractFields(str, Enum):
     ship_name = "ship_name"
     volume = "volume"
     reward_per_volume = "reward_per_volume"
+    jumps = "jumps"
+    reward_per_jump = "reward_per_jump"
     days_to_complete = "days_to_complete"
     buyout = "buyout"
 
