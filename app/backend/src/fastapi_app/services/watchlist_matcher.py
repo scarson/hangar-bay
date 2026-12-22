@@ -3,7 +3,7 @@
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Optional
+from typing import Callable, Collection, Optional
 
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -115,7 +115,21 @@ class WatchlistMatcherService:
             matches=matched, created=created, pruned=pruned,
         )
 
-    async def _match_and_notify(self, db_session: AsyncSession) -> tuple[int, int]:
+    async def match_contracts(self, contract_ids: Collection[int]) -> int:
+        """Alert on these contracts now, and return how many notifications that created.
+
+        For contracts whose items were just stored, which would otherwise wait for the next
+        full pass. It may overlap that pass, so it takes no lock: the unique index keeps the
+        notifications unique, and the order of the inserts prevents a deadlock.
+        """
+        async with AsyncSessionLocal() as db_session:
+            _, created = await self._match_and_notify(db_session, contract_ids)
+            await db_session.commit()
+        return created
+
+    async def _match_and_notify(
+        self, db_session: AsyncSession, contract_ids: Optional[Collection[int]] = None
+    ) -> tuple[int, int]:
         # Set-based match: enabled users' watchlists vs OUTSTANDING item_exchange/auction contracts
         # carrying an INCLUDED item of the watched type_id, at or under the (optional) max_price.
         stmt = (
@@ -154,6 +168,8 @@ class WatchlistMatcherService:
             )
             .distinct()
         )
+        if contract_ids is not None:
+            stmt = stmt.where(Contract.contract_id.in_(sorted(contract_ids)))
         rows = (await db_session.execute(stmt)).all()
         if not rows:
             return 0, 0
@@ -170,6 +186,10 @@ class WatchlistMatcherService:
             }
             for r in rows
         ]
+
+        # Two overlapping passes that insert the same keys in different orders deadlock, even
+        # though both would do nothing on a conflict. One order for all of them prevents it.
+        payloads.sort(key=lambda p: (p["user_id"], p["contract_id"], p["watch_type_id"]))
 
         created = 0
         for start in range(0, len(payloads), NOTIFICATION_INSERT_CHUNK):
