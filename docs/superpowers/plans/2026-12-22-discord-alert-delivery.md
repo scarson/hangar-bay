@@ -11,7 +11,7 @@
 
 | Task | Status |
 |---|---|
-| 1. Parse webhook URLs | Not started |
+| 1. Parse webhook URLs | Done |
 | 2. Keep webhook tokens out of logs | Not started |
 | 3. Schema | Not started |
 | 4. Send safely | Not started |
