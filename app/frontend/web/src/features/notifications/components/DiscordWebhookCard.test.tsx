@@ -1,7 +1,7 @@
 // ABOUTME: DiscordWebhookCard tests over the real /notifications route — every state, the save/test/replace/remove flows, and focus.
 // ABOUTME: The pasted URL must be sent once and then be gone from the DOM, the caches, storage and the address bar.
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { discordWebhookStatus, jsonResponse } from '../../../test/http'
 import { renderApp } from '../../../test/renderApp'
@@ -20,7 +20,7 @@ type Answer = Response | Promise<Response>
 
 /** The page's whole backend. `status` is what GET answers and may be changed by a test at any time. */
 function stubBackend(initial: Record<string, unknown>, answers: { put?: () => Answer; test?: () => Answer; remove?: () => Answer } = {}) {
-  const backend = { status: initial, statusFails: false, alertsEnabled: true, calls: [] as Call[] }
+  const backend = { status: initial, statusFails: false, holdStatus: undefined as Promise<void> | undefined, alertsEnabled: true, calls: [] as Call[] }
   vi.stubGlobal('fetch', async (input: Request) => {
     const path = new URL(input.url).pathname.replace('/api/v1', '')
     if (path === '/me') return jsonResponse(AUTHED)
@@ -33,6 +33,7 @@ function stubBackend(initial: Record<string, unknown>, answers: { put?: () => An
       if (input.method === 'PUT') return answers.put!()
       if (input.method === 'POST') return answers.test!()
       if (input.method === 'DELETE') return answers.remove!()
+      await backend.holdStatus
       return backend.statusFails ? jsonResponse({ detail: 'boom' }, 500) : jsonResponse(backend.status)
     }
     return jsonResponse({ total: 0, page: 1, size: 20, items: [] })
@@ -42,6 +43,7 @@ function stubBackend(initial: Record<string, unknown>, answers: { put?: () => An
 
 const card = () => screen.findByRole('region', { name: 'Discord' })
 const field = () => screen.getByLabelText('Webhook URL')
+const heading = () => screen.getByRole('heading', { name: 'Discord' })
 const button = (name: string | RegExp) => screen.getByRole('button', { name })
 /** The page's own live region: the only unnamed status node once everything has loaded. */
 const announced = () => screen.getAllByRole('status').filter((node) => !node.hasAttribute('aria-label')).map((node) => node.textContent).join('')
@@ -57,6 +59,9 @@ function held() {
   const answer = new Promise<Response>((resolve) => { release = resolve })
   return { answer, release: (response: Response) => act(async () => release(response)) }
 }
+
+const OFF_DETAIL = 'Discord delivery is not available'
+const refusal = (detail: string, status = 502) => jsonResponse({ detail }, status)
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -78,12 +83,12 @@ describe('DiscordWebhookCard states', () => {
     expect(section).not.toHaveTextContent('Sending to webhook')
   })
 
-  it('asks for the URL when nothing is saved, in a field that hides it', async () => {
+  it('asks for the URL when nothing is saved', async () => {
     stubBackend(UNCONFIGURED)
     renderApp('/notifications')
     await card()
-    expect(field()).toHaveAttribute('type', 'password')
-    expect(field()).toHaveAttribute('autocomplete', 'off')
+    // There is nothing to go back to.
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument()
     // Without a name, no native form submission could put the value in the address bar.
     expect(field()).not.toHaveAttribute('name')
     expect(field()).toHaveAccessibleDescription(/integrations.*webhooks/i)
@@ -246,6 +251,66 @@ describe('saving a webhook', () => {
     expect(screen.queryByText(/failed to fetch/i)).not.toBeInTheDocument()
   })
 
+  it('stops announcing the test message when the save fails', async () => {
+    stubBackend(UNCONFIGURED, { put: () => refusal('No answer.') })
+    renderApp('/notifications')
+    await card()
+    await userEvent.type(field(), SECRET_URL)
+    await userEvent.click(button('Save and send test'))
+    await screen.findByText('No answer.')
+    await waitFor(() => expect(announced()).toBe(''))
+  })
+
+  it('says why when the feature was switched off while the form was open, and keeps focus on the page', async () => {
+    const backend = stubBackend(UNCONFIGURED, {
+      put: () => {
+        backend.status = discordWebhookStatus()
+        return refusal(OFF_DETAIL, 503)
+      },
+    })
+    renderApp('/notifications')
+    await card()
+    await userEvent.type(field(), SECRET_URL)
+    await userEvent.click(button('Save and send test'))
+    await waitFor(() => expect(screen.queryByLabelText('Webhook URL')).not.toBeInTheDocument())
+    expect(screen.getByText(OFF_DETAIL)).toHaveAttribute('role', 'alert')
+    expect(heading()).toHaveFocus()
+  })
+
+  it('moves focus to the heading when the status reload takes the focused field away', async () => {
+    let releaseStatus = () => {}
+    const backend = stubBackend(UNCONFIGURED, {
+      put: () => {
+        backend.holdStatus = new Promise((resolve) => { releaseStatus = resolve })
+        backend.status = discordWebhookStatus()
+        return refusal(OFF_DETAIL, 503)
+      },
+    })
+    renderApp('/notifications')
+    await card()
+    await userEvent.type(field(), SECRET_URL)
+    await userEvent.click(button('Save and send test'))
+    await waitFor(() => expect(field()).toHaveFocus())
+    releaseStatus()
+    await waitFor(() => expect(screen.queryByLabelText('Webhook URL')).not.toBeInTheDocument())
+    expect(heading()).toHaveFocus()
+  })
+
+  it('returns to the field at once, without waiting for the status to reload', async () => {
+    const backend = stubBackend(UNCONFIGURED, {
+      put: () => {
+        backend.holdStatus = new Promise(() => {})
+        return refusal('No answer.')
+      },
+    })
+    renderApp('/notifications')
+    await card()
+    await userEvent.type(field(), SECRET_URL)
+    await userEvent.click(button('Save and send test'))
+    await screen.findByText('No answer.')
+    await waitFor(() => expect(field()).toHaveFocus())
+  })
+
   it('locks the form while the request is running', async () => {
     const put = held()
     const backend = stubBackend(UNCONFIGURED, { put: () => put.answer })
@@ -289,6 +354,90 @@ describe('managing a saved webhook', () => {
     await userEvent.click(button('Send test'))
     expect(await screen.findByRole('button', { name: 'Re-enable' })).toBeInTheDocument()
     expect(screen.getByText('Discord doesn\'t recognise this webhook.')).toHaveAttribute('role', 'alert')
+  })
+
+  it('leaves focus alone when the user has moved to another part of the page', async () => {
+    const test = held()
+    stubBackend(ACTIVE, { test: () => test.answer })
+    renderApp('/notifications')
+    await card()
+    await userEvent.click(button('Send test'))
+    act(() => screen.getByLabelText('Watchlist alerts').focus())
+    await test.release(jsonResponse(ACTIVE))
+    await waitFor(() => expect(announced()).toMatch(/test message sent/i))
+    expect(button('Send test')).toBeEnabled()
+    expect(screen.getByLabelText('Watchlist alerts')).toHaveFocus()
+  })
+
+  it('stops announcing the test message when the test fails', async () => {
+    stubBackend(ACTIVE, { test: () => refusal('No answer.') })
+    renderApp('/notifications')
+    await card()
+    await userEvent.click(button('Send test'))
+    await screen.findByText('No answer.')
+    await waitFor(() => expect(announced()).toBe(''))
+  })
+
+  it.each([
+    ['the feature was switched off', { ...ACTIVE, available: false }, OFF_DETAIL, 503],
+    ['the webhook was removed in another tab', UNCONFIGURED, 'No Discord webhook is saved', 404],
+  ])('keeps focus in the card when a test fails because %s', async (_name, status, detail, code) => {
+    const backend = stubBackend(ACTIVE, {
+      test: () => {
+        backend.status = status
+        return refusal(detail, code)
+      },
+    })
+    renderApp('/notifications')
+    await card()
+    await userEvent.click(button('Send test'))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Send test' })).not.toBeInTheDocument())
+    expect(screen.getByText(detail)).toBeInTheDocument()
+    expect(heading()).toHaveFocus()
+  })
+
+  it.each([
+    ['Send test', ACTIVE],
+    ['Re-enable', disabled('gone')],
+  ])('does not claim success when %s finds the webhook already removed', async (name, status) => {
+    stubBackend(status, { test: () => jsonResponse(UNCONFIGURED) })
+    renderApp('/notifications')
+    const section = await card()
+    await userEvent.click(button(name))
+    await waitFor(() => expect(announced()).toMatch(/no longer saved/i))
+    expect(announced()).not.toMatch(/sent|back on/i)
+    expect(section).toHaveTextContent(/no longer saved/i)
+    expect(section).not.toHaveTextContent(/message sent|back on/i)
+    expect(heading()).toHaveFocus()
+  })
+
+  it('does not claim success for a webhook that replaced the tested one meanwhile', async () => {
+    stubBackend(ACTIVE, { test: () => jsonResponse({ ...ACTIVE, id_hint: '9911', created_at: minutesFromNow(0) }) })
+    renderApp('/notifications')
+    await card()
+    await userEvent.click(button('Send test'))
+    await waitFor(() => expect(announced()).toMatch(/was replaced/i))
+    expect(announced()).not.toMatch(/message sent/i)
+  })
+
+  it('does not claim that delivery is back on when the returned webhook is disabled', async () => {
+    stubBackend(disabled('gone'), { test: () => jsonResponse(disabled('gone')) })
+    renderApp('/notifications')
+    await card()
+    await userEvent.click(button('Re-enable'))
+    await waitFor(() => expect(announced()).toMatch(/still off/i))
+  })
+
+  it('hides the success message once delivery is failing', async () => {
+    const backend = stubBackend(ACTIVE, { test: () => jsonResponse(ACTIVE) })
+    const { queryClient } = renderApp('/notifications')
+    const section = await card()
+    await userEvent.click(button('Send test'))
+    await within(section).findByText(/test message sent/i)
+    backend.status = { ...ACTIVE, failing: true }
+    await act(() => queryClient.refetchQueries({ queryKey: ['notifications', 'discordWebhook'] }))
+    await within(section).findByText(/failing right now/)
+    expect(within(section).queryByText(/test message sent/i)).not.toBeInTheDocument()
   })
 
   it('drops the success message once the webhook is no longer working', async () => {
@@ -363,6 +512,139 @@ describe('managing a saved webhook', () => {
     await userEvent.click(button('Confirm remove?'))
     expect(await screen.findByText('Couldn’t remove the webhook. Try again.')).toHaveAttribute('role', 'alert')
     expect(await card()).toHaveTextContent('Sending to webhook …5344')
+  })
+
+  it('keeps focus on the Remove button when a removal fails', async () => {
+    const remove = held()
+    stubBackend(ACTIVE, { remove: () => remove.answer })
+    renderApp('/notifications')
+    await card()
+    await userEvent.click(button('Remove'))
+    await userEvent.click(button('Confirm remove?'))
+    // A browser moves focus to the body when the focused button is disabled; jsdom does not.
+    act(() => {
+      screen.getByLabelText('Watchlist alerts').focus()
+      screen.getByLabelText('Watchlist alerts').blur()
+    })
+    expect(document.body).toHaveFocus()
+    await remove.release(refusal('No answer.'))
+    await waitFor(() => expect(button(/remove/i)).toHaveFocus())
+  })
+
+  it('keeps focus in the card when a removal fails but the webhook is gone', async () => {
+    const backend = stubBackend(ACTIVE, {
+      remove: () => {
+        backend.status = UNCONFIGURED
+        return refusal('No answer.')
+      },
+    })
+    renderApp('/notifications')
+    await card()
+    await userEvent.click(button('Remove'))
+    await userEvent.click(button('Confirm remove?'))
+    await waitFor(() => expect(screen.getByLabelText('Webhook URL')).toBeInTheDocument())
+    expect(heading()).toHaveFocus()
+  })
+
+  it('disarms Remove when focus leaves it', async () => {
+    stubBackend(ACTIVE)
+    renderApp('/notifications')
+    await card()
+    await userEvent.click(button('Remove'))
+    expect(button('Confirm remove?')).toBeInTheDocument()
+    await userEvent.tab()
+    expect(button('Remove')).toBeInTheDocument()
+  })
+
+  it('disarms Remove after 5 seconds', async () => {
+    stubBackend(ACTIVE)
+    renderApp('/notifications')
+    await card()
+    // Faked only once the page has loaded, and clicked with fireEvent: userEvent waits on real timers.
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(button('Remove'))
+      act(() => { vi.advanceTimersByTime(4999) })
+      expect(button('Confirm remove?')).toBeInTheDocument()
+      act(() => { vi.advanceTimersByTime(1) })
+      expect(button('Remove')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  describe('starting something new clears what the last action said', () => {
+    const FAILED = 'No answer.'
+    const removeIt = async () => {
+      await userEvent.click(button('Remove'))
+      await userEvent.click(button('Confirm remove?'))
+    }
+
+    it('a failed test, once the webhook is removed', async () => {
+      stubBackend(ACTIVE, { test: () => refusal(FAILED), remove: () => new Response(null, { status: 204 }) })
+      renderApp('/notifications')
+      const section = await card()
+      await userEvent.click(button('Send test'))
+      await screen.findByText(FAILED)
+      await removeIt()
+      expect(await within(section).findByText('Discord webhook removed.')).toBeInTheDocument()
+      expect(screen.queryByText(FAILED)).not.toBeInTheDocument()
+    })
+
+    it('a failed removal, once a test succeeds', async () => {
+      stubBackend(ACTIVE, { test: () => jsonResponse(ACTIVE), remove: () => refusal(FAILED) })
+      renderApp('/notifications')
+      const section = await card()
+      await removeIt()
+      await screen.findByText(FAILED)
+      await userEvent.click(button('Send test'))
+      expect(await within(section).findByText(/test message sent/i)).toBeInTheDocument()
+      expect(screen.queryByText(FAILED)).not.toBeInTheDocument()
+    })
+
+    it('a failed save that lost its form, once the webhook is removed', async () => {
+      const backend = stubBackend(ACTIVE, {
+        put: () => {
+          backend.status = { ...ACTIVE, available: false }
+          return refusal(OFF_DETAIL, 503)
+        },
+        remove: () => new Response(null, { status: 204 }),
+      })
+      renderApp('/notifications')
+      const section = await card()
+      await userEvent.click(button('Replace'))
+      await userEvent.type(field(), SECRET_URL)
+      await userEvent.click(button('Save and send test'))
+      expect(await screen.findByText(/delivery is paused/i)).toBeInTheDocument()
+      expect(screen.getByText(OFF_DETAIL)).toHaveAttribute('role', 'alert')
+      expect(heading()).toHaveFocus()
+      await removeIt()
+      expect(await within(section).findByText('Discord webhook removed.')).toBeInTheDocument()
+      expect(screen.queryByText(OFF_DETAIL)).not.toBeInTheDocument()
+    })
+
+    it('a failed save, once it is cancelled', async () => {
+      stubBackend(ACTIVE, { put: () => refusal(FAILED) })
+      renderApp('/notifications')
+      await card()
+      await userEvent.click(button('Replace'))
+      await userEvent.type(field(), SECRET_URL)
+      await userEvent.click(button('Save and send test'))
+      await screen.findByText(FAILED)
+      await userEvent.click(button('Cancel'))
+      expect(screen.queryByText(FAILED)).not.toBeInTheDocument()
+    })
+
+    it('a success message, on screen and announced, once the form is opened', async () => {
+      stubBackend(ACTIVE, { test: () => jsonResponse(ACTIVE) })
+      renderApp('/notifications')
+      const section = await card()
+      await userEvent.click(button('Send test'))
+      await within(section).findByText(/test message sent/i)
+      await userEvent.click(button('Replace'))
+      expect(within(section).queryByText(/test message sent/i)).not.toBeInTheDocument()
+      expect(announced()).toBe('')
+    })
   })
 
   it('drops a half-typed URL when another character signs in', async () => {

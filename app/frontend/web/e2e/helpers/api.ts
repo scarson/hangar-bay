@@ -251,10 +251,15 @@ export async function interceptNotifications(
 
 export interface DiscordWebhookAnswers {
   /** Answers PUT. Default: saved and active, with the last four digits of the submitted webhook id. */
-  save?: ErrorResponse
+  save?: DiscordWebhookRefusal
   /** Answers POST /test. Default: active again. */
-  test?: ErrorResponse
+  test?: DiscordWebhookRefusal
+  /** Answers DELETE. Default: removed. */
+  remove?: DiscordWebhookRefusal
 }
+
+/** `leaves` is what a status request finds after the refusal. Default: the status is unchanged. */
+type DiscordWebhookRefusal = ErrorResponse & { leaves?: WireDiscordWebhook }
 
 /** Intercept /me/discord-webhook, keeping the status across calls as the backend does. Every spec that
  * opens /notifications as a signed-in user needs this: the page always asks for the status, and an
@@ -272,8 +277,9 @@ export async function interceptDiscordWebhook(
     const method = req.method()
     const body = method === 'PUT' ? readBody(route) : undefined
     calls.push({ url: new URL(req.url()), method, body })
-    const refusal = method === 'PUT' ? answers.save : method === 'POST' ? answers.test : undefined
+    const refusal = { PUT: answers.save, POST: answers.test, DELETE: answers.remove }[method]
     if (refusal) {
+      status = refusal.leaves ?? status
       return route.fulfill({ status: refusal.status, contentType: 'application/json', body: JSON.stringify(refusal.body ?? { detail: 'error' }) })
     }
     if (method === 'DELETE') {

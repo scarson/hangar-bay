@@ -122,6 +122,41 @@ test.describe('discord webhook', () => {
     await expect(field).toHaveAccessibleDescription(new RegExp(detail))
   })
 
+  const connected = makeDiscordWebhook({ state: 'active', id_hint: '5344' })
+  const switchedOff = { status: 503, body: { detail: 'Discord delivery is not available' } }
+
+  test('keeps keyboard focus when a removal fails', async ({ page }) => {
+    await interceptDiscordWebhook(page, connected, { remove: { status: 502 } })
+    await page.goto('/notifications')
+    const card = page.getByRole('region', { name: 'Discord' })
+    await card.getByRole('button', { name: 'Remove' }).click()
+    await card.getByRole('button', { name: 'Confirm remove?' }).click()
+    await expect(card.getByRole('alert')).toBeVisible()
+    await expect(card.getByRole('button', { name: /remove/i })).toBeFocused()
+  })
+
+  test('keeps keyboard focus when a test finds the webhook gone', async ({ page }) => {
+    const detail = 'No Discord webhook is saved'
+    await interceptDiscordWebhook(page, connected, { test: { status: 404, body: { detail }, leaves: makeDiscordWebhook() } })
+    await page.goto('/notifications')
+    const card = page.getByRole('region', { name: 'Discord' })
+    await card.getByRole('button', { name: 'Send test' }).click()
+    await expect(card.getByLabel('Webhook URL')).toBeVisible()
+    await expect(card.getByText(detail)).toBeVisible()
+    await expect(card.getByRole('heading', { name: 'Discord' })).toBeFocused()
+  })
+
+  test('keeps keyboard focus when a save finds the feature switched off', async ({ page }) => {
+    await interceptDiscordWebhook(page, makeDiscordWebhook(), { save: { ...switchedOff, leaves: makeDiscordWebhook({ available: false }) } })
+    await page.goto('/notifications')
+    const card = page.getByRole('region', { name: 'Discord' })
+    await card.getByLabel('Webhook URL').fill(WEBHOOK_URL)
+    await card.getByRole('button', { name: 'Save and send test' }).click()
+    await expect(card.getByLabel('Webhook URL')).toHaveCount(0)
+    await expect(card.getByText(switchedOff.body.detail)).toBeVisible()
+    await expect(card.getByRole('heading', { name: 'Discord' })).toBeFocused()
+  })
+
   test('re-enables a disabled webhook', async ({ page }) => {
     const calls = await interceptDiscordWebhook(page, makeDiscordWebhook({ state: 'disabled', disabled_reason: 'gone', id_hint: '5344', failing: true }))
     await page.goto('/notifications')

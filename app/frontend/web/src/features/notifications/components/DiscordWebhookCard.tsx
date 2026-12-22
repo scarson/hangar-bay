@@ -25,6 +25,24 @@ function failureMessage(error: unknown, fallback: string): string | undefined {
   return (error instanceof ApiError && error.detail) || fallback
 }
 
+type Notice = { text: string; state: DiscordWebhookStatus['state']; success: boolean }
+
+/** What to say about an answered save or test. The answer describes the webhook saved by then, which
+ * another tab can have removed or replaced since this one last loaded it. */
+function describeAnswer(answer: DiscordWebhookStatus, successText: string, tested?: DiscordWebhookStatus): Notice {
+  const { state } = answer
+  if (state === 'not_configured') {
+    return { text: 'That webhook is no longer saved. Connect it again to get alerts on Discord.', state, success: false }
+  }
+  if (tested && answer.created_at !== tested.created_at) {
+    return { text: 'The webhook was replaced in the meantime. Send another test to check the new one.', state, success: false }
+  }
+  if (state === 'disabled') {
+    return { text: `Discord delivery is ${tested?.state === 'disabled' ? 'still' : 'now'} off.`, state, success: false }
+  }
+  return { text: successText, state, success: true }
+}
+
 export function DiscordWebhookCard({ announce }: { announce: (message: string) => void }) {
   const { data: status, isError } = useDiscordWebhook()
   const { data: settings } = useNotificationSettings()
@@ -33,26 +51,33 @@ export function DiscordWebhookCard({ announce }: { announce: (message: string) =
   const remove = useRemoveDiscordWebhook()
   const [replacing, setReplacing] = useState(false)
   // Shown only while the state it reports still holds: a later refetch can find the webhook disabled.
-  const [notice, setNotice] = useState<{ text: string; state: DiscordWebhookStatus['state'] }>()
+  const [notice, setNotice] = useState<Notice>()
 
   const card = useRef<HTMLElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const urlField = useRef<HTMLInputElement>(null)
   const testButton = useRef<HTMLButtonElement>(null)
   const replaceButton = useRef<HTMLButtonElement>(null)
+  const removeButton = useRef<HTMLButtonElement>(null)
 
   const busy = save.isPending || test.isPending || remove.isPending
 
   // Buttons lose focus when they are disabled or replaced, so each action names where focus goes
-  // next. It moves once that element is on screen and enabled, and only if the user has not moved
-  // on to another part of the page meanwhile.
+  // next. It moves once the action has finished, and only if the user has not moved on to another
+  // part of the page meanwhile.
   const focusNext = useRef<RefObject<HTMLElement | null> | null>(null)
+  // The element in the card that has focus. A status reload can take it off the page.
+  const focused = useRef<Element | null>(null)
   useEffect(() => {
-    if (busy || !focusNext.current) return
-    const target = focusNext.current.current
-    focusNext.current = null
     const active = document.activeElement
-    if (active === document.body || card.current?.contains(active)) target?.focus()
+    if (!busy && focusNext.current) {
+      const target = focusNext.current.current ?? heading.current
+      focusNext.current = null
+      if (active === document.body || card.current?.contains(active)) target?.focus()
+    } else if (focused.current && !focused.current.isConnected) {
+      focused.current = null
+      if (active === document.body) heading.current?.focus()
+    }
   })
 
   if (!status) {
@@ -70,18 +95,18 @@ export function DiscordWebhookCard({ announce }: { announce: (message: string) =
     setNotice(undefined)
     announce(announcement)
   }
-  const succeed = (text: string, state: DiscordWebhookStatus['state']) => {
-    setNotice({ text, state })
-    announce(text)
+  const report = (outcome: Notice) => {
+    setNotice(outcome)
+    announce(outcome.text)
   }
 
   const submitUrl = () => {
     begin('Sending a test message…')
     save.mutate(() => urlField.current?.value ?? '', {
-      onSuccess: () => {
+      onSuccess: (saved) => {
         setReplacing(false)
         focusNext.current = heading
-        succeed('Discord is connected. Check your channel for the test message.', 'active')
+        report(describeAnswer(saved, 'Discord is connected. Check your channel for the test message.'))
       },
       onError: () => {
         announce('')
@@ -91,27 +116,25 @@ export function DiscordWebhookCard({ announce }: { announce: (message: string) =
   }
 
   const sendTest = () => {
-    const reenabling = status.state === 'disabled'
+    const successText =
+      status.state === 'disabled'
+        ? 'Discord delivery is back on. Check your channel for the test message.'
+        : 'Test message sent. Check your channel.'
     begin('Sending a test message…')
     focusNext.current = testButton
     test.mutate(undefined, {
-      onSuccess: () =>
-        succeed(
-          reenabling
-            ? 'Discord delivery is back on. Check your channel for the test message.'
-            : 'Test message sent. Check your channel.',
-          'active',
-        ),
+      onSuccess: (answer) => report(describeAnswer(answer, successText, status)),
       onError: () => announce(''),
     })
   }
 
   const removeWebhook = () => {
     begin('')
+    focusNext.current = removeButton
     remove.mutate(undefined, {
       onSuccess: () => {
         focusNext.current = heading
-        succeed('Discord webhook removed.', 'not_configured')
+        report({ text: 'Discord webhook removed.', state: 'not_configured', success: true })
       },
     })
   }
@@ -135,12 +158,18 @@ export function DiscordWebhookCard({ announce }: { announce: (message: string) =
     failureMessage(remove.error, 'Couldn’t remove the webhook. Try again.') ??
     (askingForUrl ? undefined : saveFailure)
 
-  const currentNotice = notice?.state === status.state ? notice.text : undefined
+  const currentNotice = notice?.state === status.state && !status.failing ? notice : undefined
 
   if (!status.available && !configured && !currentNotice && !failure) return null
 
   return (
-    <section ref={card} aria-labelledby="discord-heading" className="mt-2 flex flex-col gap-2 rounded-md border border-line bg-surface px-4 py-3">
+    <section
+      ref={card}
+      aria-labelledby="discord-heading"
+      onFocus={(event) => { focused.current = event.target }}
+      onBlur={() => { focused.current = null }}
+      className="mt-2 flex flex-col gap-2 rounded-md border border-line bg-surface px-4 py-3"
+    >
       <h2 ref={heading} id="discord-heading" tabIndex={-1} className="self-start text-sm font-medium text-ink">
         Discord
       </h2>
@@ -173,14 +202,14 @@ export function DiscordWebhookCard({ announce }: { announce: (message: string) =
               <Button ref={replaceButton} onClick={openReplacement} disabled={busy}>Replace</Button>
             </>
           ) : null}
-          <RemoveButton onConfirm={removeWebhook} disabled={busy} />
+          <RemoveButton buttonRef={removeButton} onConfirm={removeWebhook} disabled={busy} />
         </div>
       ) : null}
 
       {failure ? (
         <p role="alert" aria-live="polite" className="text-xs text-danger">{failure}</p>
       ) : currentNotice ? (
-        <p className="text-xs text-ok">{currentNotice}</p>
+        <p className={`text-xs ${currentNotice.success ? 'text-ok' : 'text-ink-dim'}`}>{currentNotice.text}</p>
       ) : null}
     </section>
   )
@@ -271,7 +300,15 @@ function WebhookUrlForm({
   )
 }
 
-function RemoveButton({ onConfirm, disabled }: { onConfirm: () => void; disabled: boolean }) {
+function RemoveButton({
+  buttonRef,
+  onConfirm,
+  disabled,
+}: {
+  buttonRef: RefObject<HTMLButtonElement | null>
+  onConfirm: () => void
+  disabled: boolean
+}) {
   const [confirming, setConfirming] = useState(false)
 
   // Auto-disarm after 5s so a stray first click can't leave the button armed indefinitely (blur also
@@ -283,10 +320,10 @@ function RemoveButton({ onConfirm, disabled }: { onConfirm: () => void; disabled
   }, [confirming])
 
   return confirming ? (
-    <Button className="text-danger" disabled={disabled} onClick={onConfirm} onBlur={() => setConfirming(false)}>
+    <Button ref={buttonRef} className="text-danger" disabled={disabled} onClick={onConfirm} onBlur={() => setConfirming(false)}>
       Confirm remove?
     </Button>
   ) : (
-    <Button className="text-danger" disabled={disabled} onClick={() => setConfirming(true)}>Remove</Button>
+    <Button ref={buttonRef} className="text-danger" disabled={disabled} onClick={() => setConfirming(true)}>Remove</Button>
   )
 }
