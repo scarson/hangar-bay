@@ -29,8 +29,8 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-7 | §4.C |
-| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6 | §5.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-7, ESI-9 | §4.C |
+| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8 | §5.C |
 | 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
 | A | [Historical Changelog](#appendix-a-historical-changelog) | Provenance, validation dates, review process meta-observations | — | — |
@@ -437,6 +437,20 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Bit Us:** Found by review on 2026-12-22, before anyone traced a missing contract to it. Two live reads across an expiry that day both mixed generations. In The Forge, pages 1 to 20 came from one and 21 to 32 from the next. In a four-page region, pages 1 and 2 came from 15:05:44 and pages 3 and 4 from 15:35:44, with `X-Pages: 4` throughout. The new list was served on every page tried within three seconds of expiry. Fixed in `core/esi_client_class.py` (`_sweep_region`).
 
+### ESI-9: An httpx timeout limits each read, not the whole call
+
+**The Flaw:** `httpx.AsyncClient(timeout=20)` allows 20 s for each connect, read and write. A server that sends one byte every 19 s never meets it, so one request can run for hours. The retries, backoff and `Retry-After` waits built on top add to that, and none of them knows how long the caller can wait.
+
+**Why It Matters:** Ingestion is one job behind one lock. A single trickling response holds it past the lock's TTL and past the next scheduled run, while the site serves stale contracts. For a user request the same response holds the connection open for as long as ESI likes.
+
+**The Fix:**
+*   Give the work a `Deadline` (`core/deadline.py`) and let `ESIClient` apply it. `_send` puts `asyncio.timeout` around the whole attempt, and `_sleep` refuses a wait that would end too late. Do not call `asyncio.sleep` or the HTTP client directly in that class.
+*   Treat `ESIDeadlineExceededError` as "nothing learned", never as a failed or empty answer. Leave what was stored for that contract alone, and do not write a half-looked-up row over it.
+*   Keep time back for the steps that make earlier work worth storing. Items are useless without their type lookups, so item fetching stops first.
+*   Database and Valkey calls are outside the deadline. Give them their own limits if they need one.
+
+**Where It Bit Us:** Found by review while planning the ingestion governor on 2026-12-22, and reproduced against a local server that sent one byte every 50 ms: with a 0.5 s httpx timeout the request ended only when the deadline cut it off. No production incident has been traced to it.
+
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
 **The Flaw:** `Number('   ')` is `0`. A junk filter written as `typeof v === 'string' && v !== '' ? Number(v) : NaN` therefore lets a whitespace-only value through as a legitimate zero. Where 0 is itself a valid value for the field — every numeric query param here: `min_price`, `max_price`, `min_runs`, `min_me`, `min_te` and their maxima — nothing downstream can tell the accident from a deliberate zero.
@@ -463,6 +477,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
 - [ ] **A multi-page ESI read returns one whole generation or raises** — pages matched by `Last-Modified` and `X-Pages`, no repeated id, and no empty, 404, 204 or 304 page read as the end — wherever absence from the list means something (ESI-7)
+- [ ] **Every new ESI call and wait goes through `ESIClient._send` and `_sleep`**, and a call stopped by its deadline leaves stored data as it was (ESI-9)
 
 ---
 
@@ -550,6 +565,18 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 
 ---
 
+### DEPLOY-8: `scheduler.shutdown()` does not wait, so a deploy kills a job before it can clean up
+
+**The flaw:** APScheduler's `AsyncIOScheduler.shutdown()` only arranges for running jobs to be cancelled, and returns at once, even with `wait=True`. uvicorn ends the process as soon as the application's shutdown code returns. A job's `except CancelledError` and `finally` blocks therefore never finish: its Valkey lock stays held, its outcome is not recorded, and the next process skips its first run.
+
+**Why it matters:** the leaked lock lasts until its TTL, 65 minutes for ingestion. Every deploy that interrupted a run cost the following run too, with one "already running" warning as the only sign.
+
+**The fix:** stop the scheduler through `stop_scheduler` (`core/scheduler.py`), which waits up to 10 s for the running jobs. Every job entry point in `services/scheduled_jobs.py` needs the `@_awaited_on_shutdown` decorator, or shutdown does not know about it.
+
+**How to test it:** a test that cancels a task and then awaits it proves only that the cleanup code is right. Go through the application's lifespan, as `test_the_application_waits_for_its_running_job_before_it_exits` does, or send SIGTERM to a real server.
+
+---
+
 ### §5.C — Review Checklist
 
 - [ ] **`DATABASE_URL` reaches the engine driver-qualified** — the Settings validator normalizes `postgresql://`; no code assumes the platform sends `+asyncpg` (DEPLOY-1)
@@ -559,6 +586,7 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 - [ ] **`alembic heads` prints exactly one revision** — work split across parallel tasks authored its schema changes as a single migration up front, rather than one per task (DEPLOY-5)
 - [ ] **The backend lock was audited directly (OSV or pip-audit over a `pdm export`), not inferred clean from Dependabot** — Dependabot does not index `pdm.lock`, so its silence covers only the npm tree (DEPLOY-6)
 - [ ] **The rollback target contains every migration already applied to production** — a rollback runs `alembic upgrade head` first and aborts on a revision it cannot find (DEPLOY-7)
+- [ ] **Every scheduled job is one that shutdown waits for** — a job without `@_awaited_on_shutdown` is killed mid-cleanup by a deploy and leaves its lock held (DEPLOY-8)
 
 ---
 
@@ -649,6 +677,14 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 ---
 
 # Appendix A: Historical Changelog
+
+## 2026-12-22 — DEPLOY-8 added: a deploy kills a job before it can clean up
+
+- Added DEPLOY-8. An independent review of the ingestion deadlines stopped a real server mid-run with SIGTERM. Eight times out of eight the lock stayed held and nothing was recorded, although every cancellation test passed: they awaited the cancelled task, which production never did.
+
+## 2026-12-22 — ESI-9 added: an httpx timeout limits each read, not the whole call
+
+- Added ESI-9. Found while planning the ingestion governor. Fixed by the same plan's deadline slice.
 
 ## 2026-12-22 — ESI-7 added: a paged list can change between two of its pages
 
@@ -812,6 +848,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-4 | No `X-Compatibility-Date` pins the client to the oldest published date | MEDIUM | VALIDATED | External Integrations (ESI) |
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
 | ESI-7 | A paged ESI list can change between two of its pages | HIGH | VALIDATED | External Integrations (ESI) |
+| ESI-9 | An httpx timeout limits each read, not the whole call | HIGH | VALIDATED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |
@@ -819,6 +856,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-5 | Parallel tasks each authoring a migration leave two alembic heads; `upgrade head` aborts the deploy | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | DEPLOY-6 | Dependabot does not index pdm.lock; backend deps need a direct OSV/pip-audit pass | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-7 | Rolling back to a SHA that lacks an applied migration aborts the deploy with the faulty code live | HIGH | UNIMPLEMENTED | Deployment & Platform |
+| DEPLOY-8 | APScheduler's shutdown does not wait for cancelled jobs, so a deploy leaves their locks held | HIGH | VALIDATED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
 | ORCH-1 | Analysis Dispatches Must Persist Findings | HIGH | VALIDATED | Orchestration |
 

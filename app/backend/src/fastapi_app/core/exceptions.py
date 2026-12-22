@@ -18,3 +18,11 @@ class ESIRequestFailedError(ESIException):
 
 class ESISweepInconsistentError(ESIRequestFailedError):
     """Raised when the pages of one paginated list came from different generations of it."""
+
+
+class ESIWorkStoppedError(ESIRequestFailedError):
+    """Raised when a limit of our own ended an ESI call. It says nothing about what was asked for."""
+
+
+class ESIDeadlineExceededError(ESIWorkStoppedError):
+    """Raised when an ESI call cannot finish before its caller's deadline."""
