@@ -459,6 +459,32 @@ describe('page correction belongs to the response it was computed from', () => {
     expect(screen.queryByText('Tristan page 1')).not.toBeInTheDocument()
   })
 
+  it('counts each of two quick Next clicks before any new rows arrive', async () => {
+    // Only the page differs from the request the held rows answer, so their
+    // total still holds and the pager can follow the URL.
+    stubFetch(
+      withTaxonomy(
+        anonymousMe((url) => {
+          const page = Number(params(url).get('page'))
+          return page === 1 ? labelledPage('Tristan', 200, 1) : new Promise<Response>(() => {})
+        }),
+      ),
+    )
+    const { router } = renderApp('/contracts?search=Tristan')
+    await screen.findByText('Tristan page 1')
+    const pager = screen.getByRole('navigation', { name: 'Pagination' })
+    const next = screen.getByRole('button', { name: /Next/ })
+
+    await userEvent.click(next)
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ page: 2 }))
+    await waitFor(() => expect(pager).toHaveTextContent('Page 2 of 4 · 200 contracts'))
+    await userEvent.click(next)
+
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ page: 3 }))
+    expect(pager).toHaveTextContent('Page 3 of 4 · 200 contracts')
+    expect(screen.getByText('Tristan page 1')).toBeInTheDocument()
+  })
+
   it('keeps the held rows readable through the debounce window after Back', async () => {
     // The narrow search's rows are a settled response, not placeholder data, for
     // the whole window. Judging them against the restored page would swap them

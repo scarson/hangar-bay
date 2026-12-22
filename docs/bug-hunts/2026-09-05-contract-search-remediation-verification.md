@@ -40,7 +40,7 @@ No assertion, timeout or retry setting was changed. The likely remedy is a longe
 
 ## Fixes after the independent review
 
-- **Pager.** The page number and the total now come from the same response, so Back no longer shows "Page 3 of 1" while the earlier rows load.
+- **Pager.** The page number and the total now describe the same search, so Back no longer shows "Page 3 of 1" while the earlier rows load. Quick clicks on Next still add up.
 - **Saved rows.** The answer to a cancelled rename is ignored, so it cannot close a reopened form or hide a delete failure. When a rename and a delete both fail, both messages show.
 - **Save form.** Editing the name clears a failure about it.
 - **Keyboard focus.** The name field takes the focus when the save form opens. After a failed save, rename or delete, the focus returns to the name field or the delete button, unless the user has moved it. Checked in Chromium at both screen sizes, because jsdom does not drop focus from a disabled button.

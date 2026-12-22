@@ -124,6 +124,15 @@ function EmptyResults({
 const sameRequest = (a: ContractSearch, b: ContractSearch) =>
   hashKey([toApiQuery(a)]) === hashKey([toApiQuery(b)])
 
+/**
+ * The page the pager names beside the total of the rows on screen. A total
+ * outlives a change of page alone, so the pager then follows the URL at once and
+ * quick clicks add up. Rows held from any other request are counted under that
+ * request, so the pager names their page (WEB-1).
+ */
+const pagerPage = (search: ContractSearch, countsSearch: ContractSearch) =>
+  sameRequest({ ...countsSearch, page: search.page }, search) ? search.page : countsSearch.page
+
 export function ContractsPage({ search, from }: { search: ContractSearch; from: '/contracts/' }) {
   const navigate = useNavigate({ from })
   const {
@@ -365,10 +374,8 @@ export function ContractsPage({ search, from }: { search: ContractSearch; from: 
                   onSort={handleSort}
                   isRefreshing={isFetching}
                 />
-                {/* The page and the total come from one response: rows held from
-                    another request belong to that request's page (WEB-1). */}
                 <Pagination
-                  page={data.countsSearch.page}
+                  page={pagerPage(search, data.countsSearch)}
                   size={data.size ?? DEFAULT_SIZE}
                   total={data.total}
                   onPage={goToPage}
