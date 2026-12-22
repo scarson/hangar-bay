@@ -17,7 +17,7 @@ The cost to watch is linear growth in lookups. Each reads about three to eight b
 
 ## Method
 
-The [diagnostic source](2026-09-05-contract-search-sort-performance.py) is kept beside this note and outside test discovery. It loads the previous service from git (`79b65b7`) next to the current one and calls both on the same database, alternating which goes first. Each case has one unrecorded warm-up per version, then five recorded calls to `get_contracts`. The page and count statements are captured from the driver and replayed once each with their real parameters under `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`.
+The [diagnostic source](2026-09-05-contract-search-sort-performance.py) is kept beside this note and outside test discovery. It loads the previous service from git (`66b8c27`) next to the current one and calls both on the same database, alternating which goes first. Each case has one unrecorded warm-up per version, then five recorded calls to `get_contracts`. The page and count statements are captured from the driver and replayed once each with their real parameters under `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`.
 
 The corpus is one fifth item-less couriers; the rest carry 1, 8 or 32 items in equal shares. That gives 10,915, 109,315 and 656,000 items for 1,000, 10,000 and 60,000 contracts. "Later page" is halfway through the results at 50 rows a page. `search` and `type` both match the same 53% of contracts, through 26,662 item rows at the 10,000 size.
 
@@ -112,7 +112,7 @@ The later pages spilled 1,059 temporary blocks while sorting; the previous plan 
 
 ## Reproducing it
 
-From `app/backend`, copy the diagnostic to `src/fastapi_app/tests/services/test_contract_sort_performance.py`, then remove it afterward. Set `PERF_DATABASE_URL` to an empty disposable database, `PERF_CONTRACTS` to the corpus size, `PERF_OUTPUT` to a JSON path, and `PERF_BASELINE_SOURCE` to a file holding `git show 79b65b7:app/backend/src/fastapi_app/services/contract_service.py`. Set `AGGREGATION_REGION_IDS=[10000002,10000043,10000030,10000032,10000042]` so the listing watermark is computed as it is for ingested regions. `PERF_FILTERS` limits a run to a comma-separated subset. The 60,000 ships-only run took about 90 seconds including seeding; the others took under 45.
+From `app/backend`, copy the diagnostic to `src/fastapi_app/tests/services/test_contract_sort_performance.py`, then remove it afterward. Set `PERF_DATABASE_URL` to an empty disposable database, `PERF_CONTRACTS` to the corpus size, `PERF_OUTPUT` to a JSON path, and `PERF_BASELINE_SOURCE` to a file holding `git show 66b8c27:app/backend/src/fastapi_app/services/contract_service.py`. Set `AGGREGATION_REGION_IDS=[10000002,10000043,10000030,10000032,10000042]` so the listing watermark is computed as it is for ingested regions. `PERF_FILTERS` limits a run to a comma-separated subset. The 60,000 ships-only run took about 90 seconds including seeding; the others took under 45.
 
 ## Limits
 

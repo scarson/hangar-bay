@@ -3,7 +3,7 @@
 
 # Contract search remediation: verification
 
-Verification of the [remediation plan](../plans/2026-09-05-contract-search-bug-hunt-remediation-plan.md) for the six bugs, the fixture issue and the Name-sort decision in the [consolidated findings](2026-09-05-contract-search-consolidated.md). Run 2026-12-22 on `claude/contract-search-remediation`, whose last product change is `499f661`. Nothing here has been merged or deployed.
+Verification of the [remediation plan](../plans/2026-09-05-contract-search-bug-hunt-remediation-plan.md) for the six bugs, the fixture issue and the Name-sort decision in the [consolidated findings](2026-09-05-contract-search-consolidated.md). Run 2026-12-22 on `claude/contract-search-remediation`, whose last product change is `66767a2`. Nothing here has been merged or deployed.
 
 ## Result
 
