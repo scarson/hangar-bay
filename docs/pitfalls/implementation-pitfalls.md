@@ -451,20 +451,21 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Bit Us:** Found by review while planning the ingestion governor on 2026-12-22, and reproduced against a local server that sent one byte every 50 ms: with a 0.5 s httpx timeout the request ended only when the deadline cut it off. No production incident has been traced to it.
 
-### ESI-10: Each ESI response reports only its own server's error count
+### ESI-10: ESI's responses disagree about how many errors are left
 
-**The Flaw:** `X-Esi-Error-Limit-Remain` looks like one number for our address, but ESI's servers count separately. Code that keeps the latest value lets a server that saw no errors hide another that is about to refuse.
+**The Flaw:** `X-Esi-Error-Limit-Remain` looks like one number for our address, but consecutive responses disagree about it, as if ESI's servers counted separately. Code that keeps the latest value lets a high figure hide a low one.
 
 **Why It Matters:** Past 100 errors in a minute ESI answers 420 on every route, according to its documentation. The error budget is shared by ingestion and user requests, so ingestion can make a watchlist add fail.
 
 **The Fix:**
 *   Keep the **lowest** figure reported within one window. `EsiGovernor` (`core/esi_governor.py`) does this; do not read the headers anywhere else.
 *   Tell windows apart by when they end. They are fixed clock minutes and `X-Esi-Error-Limit-Reset` counts down to the next one, rounded up to whole seconds.
+*   Do not hold back healthy requests because the figure is low. Render shares our outbound addresses with other services, so the errors may not be ours, and a successful request costs no budget. Limit the errors we cause, and leave the reported figure to a low floor.
 *   Send every request through `ESIClient._send`, so that it is both counted and held back.
 *   A 420 has no `Retry-After`. Wait for `X-Esi-Error-Limit-Reset`; retrying sooner is refused again.
 *   Treat `ESIBudgetExhaustedError` as "not asked", like a deadline: it says nothing about the contract or type.
 
-**Where It Bit Us:** Found while building the governor on 2026-12-22, before release. Within 10 seconds of one window, live responses reported 98, 99 and 100 left, in no order. That each server keeps its own count is our reading of those figures; CCP does not document it. The plan had said to store the latest figure.
+**Where It Bit Us:** Found while building the governor on 2026-12-22, before release. Within 10 seconds of one window, live responses reported 98, 99 and 100 left, in no order. The cause is not certain: ESI's servers may count separately, or the requests may have left from different addresses. CCP documents neither. The plan had said to store the latest figure, and to stop enrichment at 50 left; a simulation of others spending 60 errors a minute then fetched 35 of 230 healthy contracts in a run.
 
 ### JS-1: `Number()` coerces a whitespace-only string to 0, not NaN
 
@@ -694,7 +695,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 
 # Appendix A: Historical Changelog
 
-## 2026-12-22 — ESI-10 added: each response reports only its own server's error count
+## 2026-12-22 — ESI-10 added: ESI's responses disagree about how many errors are left
 
 - Added ESI-10. Found by reading the live headers while building the ingestion governor, which avoids it from the start.
 
@@ -869,7 +870,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
 | ESI-7 | A paged ESI list can change between two of its pages | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-9 | An httpx timeout limits each read, not the whole call | HIGH | VALIDATED | External Integrations (ESI) |
-| ESI-10 | Each ESI response reports only its own server's error count | MEDIUM | VALIDATED | External Integrations (ESI) |
+| ESI-10 | ESI's responses disagree about how many errors are left | MEDIUM | VALIDATED | External Integrations (ESI) |
 | DEPLOY-1 | Managed platforms inject postgresql:// URLs; async stack needs +asyncpg | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-2 | uvicorn stays --workers 1 (in-process scheduler) | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-3 | Durable coordination state must not live in an evicting cache | HIGH | VALIDATED | Deployment & Platform |

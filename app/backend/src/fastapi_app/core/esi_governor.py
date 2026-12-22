@@ -128,7 +128,7 @@ class EsiGovernor:
     def _note_error_budget(self, remaining: int, window_ends: float) -> None:
         """Keep the lowest figure reported in one error window.
 
-        ESI's servers count separately, so responses in the same second can say 98 and 100.
+        Responses in the same second can disagree, saying 98 and 100 (pitfall ESI-10).
         Each figure names its window by when it ends, in whole seconds; one ending more than
         half a window later belongs to the next.
         """

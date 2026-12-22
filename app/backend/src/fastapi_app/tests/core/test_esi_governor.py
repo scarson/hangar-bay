@@ -209,8 +209,8 @@ def test_the_budget_reopens_when_the_window_ends(
 def test_the_lowest_figure_of_a_window_is_the_one_kept(
     governor: EsiGovernor, clock: _Seconds
 ):
-    """ESI's servers count errors separately, so one that saw none still reports 100 while
-    another is about to refuse. Both figures belong to one window, though the seconds they
+    """Responses disagree about what is left, so one can still report 100 when another has
+    said that ESI is about to refuse. Both figures belong to one window, though the seconds they
     give for its end differ slightly."""
     governor.observe(Lane.ENRICHMENT, "contract_items", 404, _budget("15", "30"))
     clock.now += 0.4
