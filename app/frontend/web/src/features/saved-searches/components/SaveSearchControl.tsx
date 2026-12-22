@@ -111,6 +111,13 @@ export function SaveSearchControl({ search }: { search: ContractSearch }) {
     create.reset()
   }
 
+  const editName = (event: React.ChangeEvent<HTMLInputElement>) => {
+    // Only a failure is cleared: resetting a save still in flight would drop
+    // the pending state that keeps it from being sent twice.
+    if (create.isError) create.reset()
+    setName(event.target.value)
+  }
+
   const submit = (event: React.FormEvent) => {
     event.preventDefault()
     if (create.isPending) return
@@ -131,7 +138,7 @@ export function SaveSearchControl({ search }: { search: ContractSearch }) {
       <Input
         id="save-search-name"
         value={name}
-        onChange={(event) => setName(event.target.value)}
+        onChange={editName}
         placeholder="Name this search"
       />
       <Button type="submit" variant="primary" disabled={create.isPending || name.trim().length === 0 || restrictions.length > 0}>

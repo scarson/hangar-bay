@@ -193,6 +193,44 @@ describe('SaveSearchControl', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  it('drops a failure about the name once the name is edited', async () => {
+    stubFetch((url) => {
+      if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (/\/me\/saved-searches\//.test(url)) return jsonResponse({ detail: 'duplicate' }, 409)
+      return jsonResponse(EMPTY_PAGE)
+    })
+    renderApp('/contracts')
+    await userEvent.click(await screen.findByRole('button', { name: /save search/i }))
+    await userEvent.type(screen.getByLabelText(/search name/i), 'Dupe')
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await screen.findByRole('alert')
+
+    await userEvent.type(screen.getByLabelText(/search name/i), 's')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByLabelText(/search name/i)).toHaveValue('Dupes')
+  })
+
+  it('keeps blocking a second save while the name is edited mid-request', async () => {
+    let failSave: (() => void) | undefined
+    stubFetch((url, call) => {
+      if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+      if (/\/me\/saved-searches\//.test(url) && call.method === 'POST') {
+        return new Promise<Response>((resolve) => { failSave = () => resolve(jsonResponse({ detail: 'duplicate' }, 409)) })
+      }
+      return jsonResponse(EMPTY_PAGE)
+    })
+    renderApp('/contracts')
+    await userEvent.click(await screen.findByRole('button', { name: /save search/i }))
+    await userEvent.type(screen.getByLabelText(/search name/i), 'Dupe')
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(failSave).toBeDefined())
+
+    await userEvent.type(screen.getByLabelText(/search name/i), 's')
+    expect(screen.getByRole('button', { name: /^save$/i })).toBeDisabled()
+    failSave!()
+    expect(await screen.findByRole('alert')).toHaveTextContent('A saved search with that name already exists.')
+  })
+
   it('sends one request when the form is submitted again before the answer', async () => {
     let answerSave: (() => void) | undefined
     const calls = stubFetch((url, call) => {
