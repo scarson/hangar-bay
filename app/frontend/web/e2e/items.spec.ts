@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import {
+  bigDataset,
   makeBpcItem,
   makeContract,
   makeItem,
@@ -137,5 +138,27 @@ test.describe('blueprint and composition cells', () => {
     await expect(trapRow.getByRole('cell', { name: '1 plus requested items', exact: true })).toBeVisible()
     await expect(trapRow.getByText('+ items')).toBeInViewport()
     await expect(page.getByRole('row', { name: /Myrmidon/ }).getByText('+ items')).toHaveCount(0)
+  })
+
+  test('a note far down a full page does not stretch the document', async ({ page }) => {
+    // The note's screen-reader text is absolutely positioned. Unless the table's
+    // scroll box contains it, a row below the fold adds blank page under the content.
+    const contracts = bigDataset(50).map((contract, index) =>
+      index === 44 ? { ...contract, requested_item_row_count: 1 } : contract,
+    )
+    await interceptCurrentUser(page, { status: 401 })
+    await interceptContractList(page, pageOf(contracts))
+
+    await page.goto('/contracts')
+    await expect(page.getByText('+ items')).toHaveCount(1)
+
+    const contentBottom = await page
+      .getByRole('main')
+      .evaluate((main) => main.getBoundingClientRect().bottom + window.scrollY)
+    const { documentHeight, viewportHeight } = await page.evaluate(() => ({
+      documentHeight: document.documentElement.scrollHeight,
+      viewportHeight: window.innerHeight,
+    }))
+    expect(documentHeight).toBeLessThanOrEqual(Math.ceil(Math.max(contentBottom, viewportHeight)))
   })
 })
