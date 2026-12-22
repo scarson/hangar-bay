@@ -2,12 +2,9 @@
 # ABOUTME: contracts; dedup via a partial unique index (ON CONFLICT); defensive age-based prune.
 import logging
 import time
-import uuid
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
-import redis.asyncio as aioredis
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +17,7 @@ from ..models.contracts import Contract, ContractItem
 from ..models.user import User
 from ..schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
 from .contract_service import still_listed_by_esi
+from .job_lock import ConcurrencyLockError, job_lock
 
 logger = logging.getLogger(__name__)
 slog = get_logger(__name__)
@@ -35,12 +33,6 @@ WATCHLIST_MATCH_LOCK_TTL_MARGIN_SECONDS = 300
 # asyncpg caps a statement at 32767 bind params; ~7 params/row keeps 1000 comfortably safe.
 NOTIFICATION_INSERT_CHUNK = 1000
 
-# Compare-and-delete: release only if THIS runner still holds the token (guards TTL-expiry-then-reacquire).
-_RELEASE_LOCK_LUA = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] then "
-    "return redis.call('del', KEYS[1]) else return 0 end"
-)
-
 # One label per item-bearing contract type. The set must equal
 # ITEM_BEARING_CONTRACT_TYPES, which is DERIVED from the enum — so a new ContractType
 # member widens the matcher's gate to admit it while this hand-written table stays put,
@@ -51,10 +43,6 @@ _SHIP_TYPE_LABELS = {
     ContractType.item_exchange.value: "an item exchange",
     ContractType.auction.value: "an auction",
 }
-
-
-class ConcurrencyLockError(Exception):
-    """Raised when the watchlist-match lock cannot be acquired (another run holds it)."""
 
 
 def _render_message(type_name: str, contract_type: str, price, location: Optional[str]) -> str:
@@ -96,32 +84,11 @@ class WatchlistMatcherService:
             + WATCHLIST_MATCH_LOCK_TTL_MARGIN_SECONDS
         )
 
-    @asynccontextmanager
-    async def _concurrency_lock(self):
-        redis_client = aioredis.from_url(str(self.settings.CACHE_URL))
-        lock_ttl = self._lock_ttl_seconds()
-        lock_token = uuid.uuid4().hex
-        lock_acquired = False
-        try:
-            lock_acquired = await redis_client.set(
-                WATCHLIST_MATCH_LOCK_KEY, lock_token,
-                nx=True, ex=lock_ttl,
-            )
-            if not lock_acquired:
-                raise ConcurrencyLockError("Could not acquire watchlist-match lock.")
-            yield
-        finally:
-            if lock_acquired:
-                released = await redis_client.eval(
-                    _RELEASE_LOCK_LUA, 1, WATCHLIST_MATCH_LOCK_KEY, lock_token
-                )
-                if not released:
-                    logger.warning(
-                        "Watchlist-match lock token mismatch on release: the %ss TTL likely "
-                        "expired mid-run and was reacquired by another runner. Leaving it intact.",
-                        lock_ttl,
-                    )
-            await redis_client.aclose()
+    def _concurrency_lock(self):
+        """Hold the matcher's lock for one run, or raise ConcurrencyLockError if it is taken."""
+        return job_lock(
+            self.settings, WATCHLIST_MATCH_LOCK_KEY, self._lock_ttl_seconds(), "watchlist-match"
+        )
 
     async def run_matching(self) -> None:
         started = time.monotonic()

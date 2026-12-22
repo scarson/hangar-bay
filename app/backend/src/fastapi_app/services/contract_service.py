@@ -29,7 +29,7 @@ from ..schemas.contracts import (
     TaxonomyGroup,
     TaxonomyResponse,
 )
-from .background_aggregation import ENRICHMENT_VERSION
+from .enrichment_version import ENRICHMENT_VERSION
 
 # Initialize logger for this module
 logger = get_logger(__name__)

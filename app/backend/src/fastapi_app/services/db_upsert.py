@@ -1,9 +1,22 @@
-from typing import AbstractSet, Any, Dict, List, Optional
+from typing import AbstractSet, Any, Dict, Iterable, Iterator, List, Optional
 
 from sqlalchemy import func, inspect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+# asyncpg caps a statement at 32767 bind parameters; a single UPDATE ... WHERE
+# contract_id IN (<all ids>) over a whole run (production scale ~35k contracts)
+# blows that ceiling and rolls back the entire aggregation transaction. Chunk the
+# id-list UPDATEs so no statement ever exceeds the cap.
+UPDATE_ID_CHUNK_SIZE = 1000
+
+
+def chunk_ids(ids: Iterable[int]) -> Iterator[list[int]]:
+    """Yield id-list slices capped at UPDATE_ID_CHUNK_SIZE (asyncpg bind limit)."""
+    id_list = list(ids)
+    for start in range(0, len(id_list), UPDATE_ID_CHUNK_SIZE):
+        yield id_list[start : start + UPDATE_ID_CHUNK_SIZE]
 
 
 async def bulk_upsert(
