@@ -6,13 +6,13 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from fastapi_app.core import token_cipher as tc
 from fastapi_app.core.config import settings
 from fastapi_app.db import Base
-from fastapi_app.models import User
+from fastapi_app.models import DiscordWebhook, Notification, User
 from fastapi_app.services import auth_service
 from fastapi_app.services.sso import VerifiedIdentity
 
@@ -251,3 +251,115 @@ async def test_concurrent_first_login_both_succeed_single_row():
             await conn.run_sync(Base.metadata.drop_all)
         await engine_a.dispose()
         await engine_b.dispose()
+
+
+# ---------- the Discord webhook does not follow a character to a new owner ----------
+
+async def _login(db, owner_hash):
+    ident = VerifiedIdentity(
+        character_id=91000001, character_name="Sesta Hound", owner_hash=owner_hash
+    )
+    return await auth_service.upsert_user(db, ident, _tokens())
+
+
+def _webhook(user_id):
+    return DiscordWebhook(user_id=user_id, credential_ciphertext="c", id_hint="0001")
+
+
+def _queued(user_id, contract_id=1, state="pending"):
+    return Notification(
+        user_id=user_id, type="watchlist_match", message="m", contract_id=contract_id,
+        watch_type_id=1, discord_state=state,
+    )
+
+
+async def _discord_rows(db):
+    webhooks = await db.scalar(select(func.count()).select_from(DiscordWebhook))
+    states = await db.scalars(
+        select(Notification.discord_state).order_by(Notification.contract_id)
+    )
+    return webhooks, list(states)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "next_owner, expected",
+    [("OWN1", (1, ["pending", "delivered", None])), ("OWN2", (0, ["dropped", "delivered", None]))],
+    ids=["same owner", "new owner"],
+)
+async def test_a_login_removes_the_webhook_only_if_the_owner_changed(
+    db_session, next_owner, expected
+):
+    user = await _login(db_session, "OWN1")
+    db_session.add_all([
+        _webhook(user.id), _queued(user.id, 1), _queued(user.id, 2, "delivered"),
+        _queued(user.id, 3, None),
+    ])
+    await db_session.flush()
+    await _login(db_session, next_owner)
+    assert await _discord_rows(db_session) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_transfer_leaves_other_users_webhooks_alone(db_session):
+    await _login(db_session, "OWN1")
+    other = User(character_id=91000002, character_name="Other", owner_hash="OWN1")
+    db_session.add(other)
+    await db_session.flush()
+    db_session.add_all([_webhook(other.id), _queued(other.id)])
+    await db_session.flush()
+    await _login(db_session, "OWN2")
+    assert await _discord_rows(db_session) == (1, ["pending"])
+
+
+async def _wait_until_blocked(sessions):
+    """Returns once some connection is waiting for a lock, so no test relies on a sleep."""
+    async with sessions() as db:
+        for _ in range(500):
+            waiting = await db.scalar(text(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE wait_event_type = 'Lock' AND datname = current_database()"
+            ))
+            await db.rollback()    # the view is frozen within a transaction
+            if waiting:
+                return
+            await asyncio.sleep(0.01)
+    raise AssertionError("nothing is waiting for a lock")
+
+
+@pytest.mark.asyncio
+async def test_a_webhook_saved_while_the_new_owner_logs_in_is_still_removed(committed_sessions):
+    """The previous owner's save holds the user row; the login must wait, then see the webhook."""
+    from fastapi_app.services import discord_webhook_service
+
+    async with committed_sessions.begin() as db:
+        user = await _login(db, "OWN1")
+
+    async def transfer():
+        async with committed_sessions.begin() as db:
+            await _login(db, "OWN2")
+
+    async with committed_sessions() as saving:
+        assert await discord_webhook_service._lock_unchanged_owner(saving, user.id, "OWN1")
+        saving.add(_webhook(user.id))
+        await saving.flush()
+        login = asyncio.create_task(transfer())
+        await _wait_until_blocked(committed_sessions)
+        await saving.commit()
+    await asyncio.wait_for(login, 10)
+
+    async with committed_sessions() as db:
+        assert (await _discord_rows(db))[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_login_does_not_wait_for_a_running_matcher(committed_sessions):
+    """Inserting a notification takes a foreign-key lock on the user for the whole match run."""
+    async with committed_sessions.begin() as db:
+        user = await _login(db, "OWN1")
+    async with committed_sessions() as matching:
+        matching.add(_queued(user.id))
+        await matching.flush()
+        async with committed_sessions.begin() as db:
+            await asyncio.wait_for(_login(db, "OWN2"), 5)
+        await matching.rollback()
