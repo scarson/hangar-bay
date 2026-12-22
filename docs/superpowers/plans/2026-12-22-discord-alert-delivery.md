@@ -19,7 +19,7 @@
 | 6. Webhook API | Done |
 | 7. Queue new matches, drop webhooks on transfer | Done |
 | 8. Delivery run | Done |
-| 9. Schedule and measure | Not started |
+| 9. Schedule and measure | Done |
 | 10–13. UI, end-to-end specs, documentation, rollout | Not started; separate branch |
 
 ## Ground rules
