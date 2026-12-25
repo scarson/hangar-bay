@@ -2,62 +2,45 @@ import asyncio
 import json
 import logging
 import time
-from collections import Counter
-from contextlib import asynccontextmanager, contextmanager
-from typing import Iterator, List
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import List
 from datetime import datetime, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings  # Settings type for hinting
 from ..core.deadline import Deadline
 from ..core.esi_client_class import ESIClient  # ESIClient class for type hint
 from ..core.metrics import (
-    ITEM_FETCH_RESULTS,
     contracts_skipped_total,
     ingest_run_duration_seconds,
-    ingest_stage_duration_seconds,
     last_ingest_success_timestamp,
 )
 
 from ..db import AsyncSessionLocal
-from ..models.contracts import Contract, ContractItem  # Models
+from ..models.contracts import Contract  # Models
 # Removed incorrect import: from ..services.esi_client import ESIClient as ESIClientService
-from .contract_enrichment import ContractEnrichmentService
 from .db_upsert import bulk_upsert, chunk_ids  # Upsert utility
 from .esi_lookups import resolve_esi_objects
+from .ingestion_stage import ingest_stage
+from .job_limits import DISCOVERY_LIMITS, time_limit
 from .job_lock import ConcurrencyLockError, job_lock
 
 logger = logging.getLogger(__name__)
 
-# Lock key for Redis to ensure only one aggregation job runs at a time.
-AGGREGATION_LOCK_KEY = "hangar-bay:aggregation:lock"
-# Margin added to the scheduler interval to form the lock TTL (see _lock_ttl_seconds):
-# the TTL must strictly exceed the interval so a run that outlasts its own interval
-# still holds the lock when the overlapping tick fires, and the margin keeps it held
-# through that tick's acquisition attempt.
-AGGREGATION_LOCK_TTL_MARGIN_SECONDS = 300
-# The most of the scheduler interval that a run may spend on ESI. What is left covers its
-# database work, so that a run normally ends before the next one is due.
-MAX_RUN_BUDGET_SHARE_OF_INTERVAL = 0.75
-# Item fetching stops this long before the run's deadline, or a third of the run's budget
-# before it if that is less. Items are worth storing only once their types are looked up,
-# which comes afterwards.
-ITEM_FETCH_RESERVE_SECONDS = 300
-# Freshness record for the last aggregation run (design spec §8.2): JSON
+# Lock key for Redis to ensure only one discovery job runs at a time.
+DISCOVERY_LOCK_KEY = "hangar-bay:discovery:lock"
+# Freshness record for the last discovery run (design spec §8.2): JSON
 # {finished_at, outcome, regions_ok, regions_failed, last_success_at}, no TTL —
 # overwritten each run; lost on cache restart, which self-heals within one tick.
 INGEST_LAST_RUN_KEY = "hangar-bay:ingest:last_run"
 
 # Rows per upsert statement, sized against the same 32767 bind-parameter ceiling.
-# Two constants rather than one because the two writers bind different widths:
-# contract rows supply ~26 columns (500 rows binds ~13,000 parameters), item rows
-# ~17 (~8,500) — 12 mapped from the ESI payload plus the five keys enrichment adds
-# before the upsert. They coincide at 500 today; tying them together would mean a
-# headroom change forced by one row shape silently resizing the other.
+# Contract rows supply ~26 columns, so 500 rows bind ~13,000 parameters. Item rows are of
+# another width and have a constant of their own (services/contract_enrichment.py).
 CONTRACT_UPSERT_BATCH_SIZE = 500
-ITEM_UPSERT_BATCH_SIZE = 500
 
 # EVE assigns NPC stations (and the conquerable outposts sharing their ESI route) ids
 # in [60,000,000, 64,000,000). GET /v2/universe/stations/ answers for those without a
@@ -66,22 +49,6 @@ ITEM_UPSERT_BATCH_SIZE = 500
 # budget (100 errors/60s buys a 420) on a location it still could not resolve.
 NPC_STATION_ID_MIN = 60_000_000
 NPC_STATION_ID_MAX = 64_000_000
-
-
-@contextmanager
-def _stage(name: str) -> Iterator[None]:
-    """Record how long one stage of a run took, whether it finished or raised.
-
-    Logged as well as observed because production has no metrics scraper: the log is
-    where these timings can be read.
-    """
-    started_at = time.perf_counter()
-    try:
-        yield
-    finally:
-        duration = time.perf_counter() - started_at
-        ingest_stage_duration_seconds.labels(name).observe(duration)
-        logger.info("Ingest stage finished: stage=%s duration=%.1fs", name, duration)
 
 
 class MalformedContractDate(ValueError):
@@ -292,10 +259,27 @@ def _build_one_contract_row(
     )
 
 
+@dataclass
+class _DiscoveryRun:
+    """What one discovery run has done so far, for reporting it however it ends."""
+
+    started_at: float
+    regions_ok: int = 0
+    regions_failed: int = 0
+    # "not started", "interrupted" while the commit is in progress, or "done".
+    commit_state: str = "not started"
+    ingested_nothing: bool = False
+
+
 class ContractAggregationService:
     """
     Service responsible for aggregating public contract data from the ESI API
     and storing it in the local database.
+
+    It stores the contracts alone. ContractEnrichmentService fetches their items, in a job
+    of its own that may run at the same time. Both update rows of `contracts`, in different
+    orders, which would deadlock. The asyncio.Lock they share prevents that, and is enough
+    only because one process runs them both (pitfall DEPLOY-2).
     """
 
     def __init__(
@@ -304,78 +288,33 @@ class ContractAggregationService:
         # cache: Redis, # Removed cache client from constructor
         esi_client: ESIClient,
         settings: Settings,  # Settings will now be injected
+        write_lock: asyncio.Lock,
     ):
         # self.session_factory = session_factory # Removed
         # self.cache = cache # Removed cache client attribute
         self.esi_client = esi_client
         self.settings = settings  # Assign the injected settings
-        # When the current run must be done with ESI. None until the first run, which sets
-        # no limit. A finished run's deadline stays until the next run replaces it. Kept
-        # here as well as on the client, whose deadline moves during the run.
-        self._run_deadline: Deadline | None = None
-        self.enrichment = ContractEnrichmentService(esi_client=esi_client, settings=settings)
-
-    def _lock_ttl_seconds(self) -> int:
-        """Mutual-exclusion window for one aggregation run: the scheduler interval
-        plus a margin. A fixed TTL shorter than a real run expires mid-run, at which
-        point the next tick can legally start a concurrent run — deriving from the
-        interval keeps the window ahead of any run the schedule can overlap."""
-        return (
-            self.settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS
-            + AGGREGATION_LOCK_TTL_MARGIN_SECONDS
-        )
-
-    def _run_budget_seconds(self) -> float:
-        """How long one run may spend on ESI. Clamped, because refusing a bad setting at
-        startup would take the site down with it. Zero or less leaves only the clamp: taken
-        literally it would stop ingestion for good."""
-        longest = (
-            MAX_RUN_BUDGET_SHARE_OF_INTERVAL
-            * self.settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS
-        )
-        budget = self.settings.AGGREGATION_RUN_BUDGET_SECONDS
-        return min(budget, longest) if budget > 0 else longest
-
-    def _start_run_deadline(self) -> None:
-        """Give the run that is starting its own ESI allowance."""
-        self._run_deadline = Deadline.after(self._run_budget_seconds())
-        self.esi_client.deadline = self._run_deadline
-
-    @contextmanager
-    def _item_fetch_deadline(self) -> Iterator[None]:
-        """Hold ESI calls to the earlier deadline that item fetching has, for one block.
-
-        Moving the client's own deadline is what keeps the reserve whole. A check between
-        contracts would let one slow contract use up the time kept for type lookups.
-        """
-        if self._run_deadline is None:
-            yield
-            return
-        reserve = min(ITEM_FETCH_RESERVE_SECONDS, self._run_budget_seconds() / 3)
-        self.esi_client.deadline = self._run_deadline.earlier_by(reserve)
-        try:
-            yield
-        finally:
-            self.esi_client.deadline = self._run_deadline
+        # Held while writing contracts, and by the enrichment job while it does the same.
+        self._write_lock = write_lock
 
     @asynccontextmanager
     async def _concurrency_lock(self):
         """
-        Hold the aggregation lock for one run, or raise ConcurrencyLockError if it is taken.
+        Hold the discovery lock for one run, or raise ConcurrencyLockError if it is taken.
         """
         try:
             async with job_lock(
-                self.settings, AGGREGATION_LOCK_KEY, self._lock_ttl_seconds(), "aggregation"
+                self.settings, DISCOVERY_LOCK_KEY, DISCOVERY_LIMITS.lock_ttl_seconds, "discovery"
             ) as redis_client:
-                logger.info("Concurrency lock acquired for contract aggregation.")
+                logger.info("Concurrency lock acquired for contract discovery.")
                 # The live client is yielded so run-outcome recording (freshness) can
                 # happen INSIDE the lock context, before release closes the client.
                 try:
                     yield redis_client
                 finally:
-                    logger.info("Releasing concurrency lock for contract aggregation.")
+                    logger.info("Releasing concurrency lock for contract discovery.")
         except ConcurrencyLockError:
-            logger.warning("Contract aggregation job is already running. Skipping this run.")
+            logger.warning("Contract discovery job is already running. Skipping this run.")
             raise
 
     def _usable_region_ids(self) -> List[int] | None:
@@ -453,159 +392,127 @@ class ContractAggregationService:
                 return contracts[:limit]
         return contracts
 
-    async def run_aggregation(self):
-        """
-        Runs the full public contract aggregation and ingestion process.
-        Uses a database session from the session factory.
+    async def run_discovery(self) -> bool:
+        """Read every configured region's contracts and store them. Never raises.
+
+        True when the contracts were committed, which is when there may be new ones for the
+        enrichment job. No database session is open while it waits for ESI.
         """
         current_region_ids = self._usable_region_ids()
         if current_region_ids is None:
-            return
+            return False
 
         try:
             async with self._concurrency_lock() as redis_client:  # Handles concurrent job runs
-                started_at = time.perf_counter()
-                item_fetch_results: Counter[str] = Counter()
-                regions_ok = 0
-                regions_failed = 0
-                ingested_nothing = False
-                commit_state = "not started"
-                self._start_run_deadline()
-                try:
-                    # Use the ESIClient as a context manager to ensure its http_client is initialized.
-                    async with self.esi_client:
-                        logger.info("Concurrency lock acquired. Starting public contract aggregation run.")
-
-                        async with AsyncSessionLocal() as db_session:  # Obtain a new session for this run
-                            logger.info(f"Processing contracts for region IDs: {current_region_ids}")
-
-                            with _stage("sweep"):
-                                all_contracts_data, regions_ok, regions_failed = await self._fetch_regions(
-                                    current_region_ids
-                                )
-
-                            if not all_contracts_data:
-                                logger.info("No new contracts found across all specified regions.")
-                                # No need to commit or process further if no data was fetched.
-                            else:
-                                all_contracts_data = self._apply_dev_limit(all_contracts_data)
-
-                                persisted = await self._process_contracts(
-                                    db_session, all_contracts_data, item_fetch_results
-                                )
-
-                                commit_state = "interrupted"
-                                await db_session.commit()
-                                commit_state = "done"
-                                self.enrichment.awaiting_lookups = (
-                                    self.enrichment.unresolved_after_run
-                                )
-                                logger.info("Public contract aggregation run finished successfully and changes committed.")
-
-                                # Fetched contracts but stored none: the run ingested
-                                # nothing, whatever the reason, and reporting success
-                                # would freshen the staleness clock over an empty
-                                # write. The realistic cause of wholesale rejection is
-                                # an upstream FORMAT change, which corrupts every
-                                # contract at once rather than one — so this is the
-                                # shape a silent outage would actually take.
-                                if persisted == 0:
-                                    ingested_nothing = True
-                                    logger.error(
-                                        "Fetched %s contracts and persisted none; "
-                                        "recording this run as a failure.",
-                                        len(all_contracts_data),
-                                    )
-
-                except asyncio.CancelledError:
-                    # A shutdown. The transaction is stored whole or not at all, and only a
-                    # commit seen to finish counts as stored: one that was interrupted may
-                    # have landed, but claiming so could freshen the staleness clock over
-                    # data that was dropped.
-                    logger.warning(
-                        "Aggregation run cancelled; commit of its database changes: %s.",
-                        commit_state,
-                    )
-                    await self._record_run_outcome(
-                        redis_client, regions_ok, regions_failed,
-                        started_at=started_at,
-                        item_fetch_results=item_fetch_results,
-                        forced_failure=ingested_nothing or commit_state != "done",
-                    )
-                    raise
-                except Exception:
-                    # Any processing/commit/top-level abort is a failed run no matter
-                    # what the fetch counters say; record while the lock is still held.
-                    await self._record_run_outcome(
-                        redis_client, regions_ok, regions_failed,
-                        started_at=started_at,
-                        item_fetch_results=item_fetch_results,
-                        forced_failure=True,
-                    )
-                    raise
-                else:
-                    # The shared transaction committed (or completed as a valid
-                    # no-op — no region had any contract); outcome derives from the
-                    # counters. Outside the try, so that a cancellation arriving here
-                    # does not report the run a second time.
-                    await self._record_run_outcome(
-                        redis_client, regions_ok, regions_failed,
-                        started_at=started_at,
-                        item_fetch_results=item_fetch_results,
-                        forced_failure=ingested_nothing,
-                    )
-
+                return await self._run_under_lock(redis_client, current_region_ids)
         except ConcurrencyLockError:
             # This is expected if another job is running, so we just log and return.
-            logger.info("Aggregation job did not run due to existing concurrency lock.")
-            return
+            logger.info("Discovery job did not run due to existing concurrency lock.")
         except Exception as e:
-            logger.error(f"An unexpected error occurred during the aggregation process: {e}", exc_info=True)
-            # Rollback should happen within the session context if it was established
-            # However, if error is before session_factory() or in _concurrency_lock, db_session might not exist.
-            # The session context manager itself handles rollback on unhandled exceptions within its block.
-            logger.info("Aggregation run failed. Database changes (if any within an active session) should be rolled back by session context manager.")
-            # No explicit rollback here as the session context manager handles it.
-            # If the error was in _concurrency_lock, no db_session was active yet.
-            return
+            logger.error(f"An unexpected error occurred during contract discovery: {e}", exc_info=True)
+            logger.info("Discovery run failed. Its database changes, if any, were rolled back.")
+        return False
+
+    async def _run_under_lock(self, redis_client, region_ids: List[int]) -> bool:
+        """Run discovery within its hard limit and record how it went. True if it committed."""
+        run = _DiscoveryRun(started_at=time.perf_counter())
+        self.esi_client.deadline = Deadline.after(DISCOVERY_LIMITS.esi_budget_seconds)
+        try:
+            async with time_limit(DISCOVERY_LIMITS.hard_limit_seconds) as hard_limit:
+                await self._discover(region_ids, run)
+        except asyncio.CancelledError:
+            # A shutdown. The transaction is stored whole or not at all, and only a
+            # commit seen to finish counts as stored: one that was interrupted may
+            # have landed, but claiming so could freshen the staleness clock over
+            # data that was dropped.
+            logger.warning(
+                "Discovery run cancelled; commit of its database changes: %s.",
+                run.commit_state,
+            )
+            await self._record_run_outcome(
+                redis_client, run,
+                forced_failure=run.ingested_nothing or run.commit_state != "done",
+            )
+            raise
+        except Exception:
+            # Any processing/commit/top-level abort is a failed run no matter
+            # what the fetch counters say; record while the lock is still held.
+            if hard_limit.expired():
+                logger.error(
+                    "Discovery run cut off after %ss; commit of its database changes: %s.",
+                    DISCOVERY_LIMITS.hard_limit_seconds, run.commit_state,
+                )
+            await self._record_run_outcome(redis_client, run, forced_failure=True)
+            raise
+        # The transaction committed (or completed as a valid no-op — no region had any
+        # contract); outcome derives from the counters. Outside the try, so that a
+        # cancellation arriving here does not report the run a second time.
+        await self._record_run_outcome(
+            redis_client, run, forced_failure=run.ingested_nothing
+        )
+        return run.commit_state == "done"
+
+    async def _discover(self, region_ids: List[int], run: _DiscoveryRun) -> None:
+        """Sweep the regions, look up names and stations, and store every contract at once."""
+        # Use the ESIClient as a context manager to ensure its http_client is initialized.
+        async with self.esi_client:
+            logger.info(f"Starting contract discovery for region IDs: {region_ids}")
+            with ingest_stage("sweep"):
+                contracts, run.regions_ok, run.regions_failed = await self._fetch_regions(region_ids)
+
+            if not contracts:
+                logger.info("No new contracts found across all specified regions.")
+                return
+            contracts = self._apply_dev_limit(contracts)
+            with ingest_stage("resolve_names"):
+                contract_values = await self._look_up_contract_rows(contracts)
+            run.ingested_nothing = not contract_values
+
+        # One transaction for all of them. The first contract stamped moves its region's
+        # watermark, and until the rest are stamped too they would read as delisted.
+        async with self._write_lock, AsyncSessionLocal() as db_session:
+            await self._persist_contracts(db_session, contract_values)
+            run.commit_state = "interrupted"
+            await db_session.commit()
+            run.commit_state = "done"
+        logger.info("Public contract discovery run finished successfully and changes committed.")
+
+        # Fetched contracts but stored none: the run ingested nothing, whatever the reason,
+        # and reporting success would freshen the staleness clock over an empty write. The
+        # realistic cause of wholesale rejection is an upstream FORMAT change, which
+        # corrupts every contract at once rather than one — so this is the shape a silent
+        # outage would actually take.
+        if run.ingested_nothing:
+            logger.error(
+                "Fetched %s contracts and persisted none; recording this run as a failure.",
+                len(contracts),
+            )
 
     async def _record_run_outcome(
         self,
         redis_client,
-        ok: int,
-        failed: int,
+        run: _DiscoveryRun,
         *,
-        started_at: float,
-        item_fetch_results: Counter[str],
         forced_failure: bool = False,
     ) -> None:
         """Report the finished run, write the freshness record (INGEST_LAST_RUN_KEY) and
         advance the success gauge.
 
-        The run's duration and log line come first and do not depend on the cache. The
-        line carries the item-fetch tally because a failed item fetch never fails the
-        run: were every one of them to fail, the outcome would still read success.
+        The run's duration and log line come first and do not depend on the cache.
 
         last_success_at survives failure records unchanged so staleness is always
         measured against the last real refresh. A failure of the outcome WRITE itself
         is logged and swallowed — freshness recording must never turn a successful
         ingest into a failed job.
         """
+        ok, failed = run.regions_ok, run.regions_failed
         if forced_failure:
             outcome = "failure"
         else:
             outcome = "success" if failed == 0 and ok > 0 else ("partial" if ok > 0 else "failure")
-        duration = time.perf_counter() - started_at
-        ingest_run_duration_seconds.labels("aggregation", outcome).observe(duration)
-        logger.info(
-            "Aggregation run finished: outcome=%s duration=%.1fs %s",
-            outcome,
-            duration,
-            " ".join(
-                f"item_fetches_{result}={item_fetch_results[result]}"
-                for result in ITEM_FETCH_RESULTS
-            ),
-        )
+        duration = time.perf_counter() - run.started_at
+        ingest_run_duration_seconds.labels("discovery", outcome).observe(duration)
+        logger.info("Discovery run finished: outcome=%s duration=%.1fs", outcome, duration)
         try:
             now = datetime.now(timezone.utc).isoformat()
             prior_raw = await redis_client.get(INGEST_LAST_RUN_KEY)
@@ -632,17 +539,10 @@ class ContractAggregationService:
         except Exception:
             logger.warning("failed to record ingest outcome", exc_info=True)
 
-    async def _process_contracts(
-        self,
-        db_session: AsyncSession,
-        contracts: List[dict],
-        item_fetch_results: Counter[str] | None = None,
-    ) -> int:
-        """
-        Processes a list of contracts, fetches their items, and upserts them using the provided db_session.
+    async def _look_up_contract_rows(self, contracts: List[dict]) -> List[dict]:
+        """The database rows of a batch of contracts, with the names and systems they refer to.
 
-        item_fetch_results, when given, is filled in as fetches happen rather than
-        returned, so a run that aborts later can still report the ones it made.
+        A contract that cannot be read is left out, so the rows may be fewer.
         """
         # Step 1: Collect all unique IDs from the current batch of contracts.
         all_ids_to_resolve = _collect_resolvable_ids(contracts)
@@ -656,131 +556,33 @@ class ContractAggregationService:
 
         # Step 3: Resolve start locations to solar systems, then transform contracts
         # into the format for the database model, enriching with names and systems.
-        station_to_system = await self._resolve_station_systems(db_session, contracts)
-        contract_values = _build_contract_rows(contracts, id_to_name_map, station_to_system)
+        station_to_system = await self._resolve_station_systems(contracts)
+        return _build_contract_rows(contracts, id_to_name_map, station_to_system)
 
-        # A dropped contract must leave the RUN, not just this upsert.
-        # `contract_items.contract_id` is a foreign key onto `contracts`, so carrying a
-        # skipped payload on into item enrichment inserts children for a parent that was
-        # never written — PostgreSQL aborts the transaction and every healthy sibling
-        # rolls back with it. That is the whole-run blast radius this policy removes,
-        # restored one layer further down and wearing an IntegrityError instead.
-        #
-        # Derived from what actually persisted rather than from a second list of skips,
-        # so any future reason a row is dropped excludes it downstream automatically.
-        persisted_ids = {row["contract_id"] for row in contract_values}
-        contracts = [c for c in contracts if c.get("contract_id") in persisted_ids]
-
+    async def _persist_contracts(
+        self, db_session: AsyncSession, contract_values: List[dict]
+    ) -> None:
+        """Upsert the rows of a whole sweep, in the caller's transaction."""
         batch_size = CONTRACT_UPSERT_BATCH_SIZE
         total_contracts = len(contract_values)
         logger.info(f"Upserting {total_contracts} contracts in batches of {batch_size}.")
 
-        with _stage("persist_contracts"):
+        with ingest_stage("persist_contracts"):
             for i in range(0, total_contracts, batch_size):
                 batch = contract_values[i:i + batch_size]
                 logger.info(f"Processing batch {i // batch_size + 1}/{(total_contracts + batch_size - 1) // batch_size} ({len(batch)} contracts)")
                 await bulk_upsert(
                     db_session, Contract, batch,
                     preserve_on_null=NAME_COLUMNS_PRESERVED_ON_NULL,
+                    # An older sweep can commit after a newer one, from another process.
+                    # Lowering the stamps would hide every contract but the newest.
+                    never_lowered={"last_seen_at"},
                 )
                 logger.info(f"Successfully upserted batch {i // batch_size + 1}.")
 
         logger.info(f"Finished upserting all {total_contracts} contracts.")
 
-        already_enriched = await self.enrichment.select_already_enriched(db_session, contracts)
-        stored_items = await self.enrichment.select_items_awaiting_lookups(db_session, contracts)
-        stored_contract_ids = {item["contract_id"] for item in stored_items}
-
-        with _stage("fetch_items"), self._item_fetch_deadline():
-            all_items, processed_contract_ids = await self.enrichment.fetch_item_rows(
-                contracts, already_enriched | stored_contract_ids, item_fetch_results
-            )
-        # Counts the EFFECT, not the intent: a skip that silently stopped working still
-        # reports what it meant to skip, so the fetched count is what the log has to
-        # carry for the run to be verifiable from its output alone.
-        logger.info(
-            f"Fetched items for {len(processed_contract_ids)} contracts "
-            f"({len(already_enriched)} skipped as already enriched)."
-        )
-        if stored_contract_ids:
-            logger.info(
-                f"Looking up the types of {len(stored_contract_ids)} contracts whose items "
-                "are already stored."
-            )
-        all_items += stored_items
-        processed_contract_ids |= stored_contract_ids
-
-        # Enrich items with static type data BEFORE upserting so a single
-        # write carries names/categories, and collect which contracts hold an
-        # included ship (fills the gap that left is_ship_contract permanently
-        # False — "will be updated later" never happened; found during the
-        # /impeccable design phase when the ships-only default matched nothing).
-        stopped_contract_ids: set[int] = set()
-        with _stage("enrich"):
-            ship_contract_ids, unresolved_category_contract_ids, group_info = (
-                await self.enrichment.enrich_items_and_find_ships(all_items, stopped_contract_ids)
-            )
-        if stopped_contract_ids:
-            # Nothing was asked about these types, so nothing was learned that could change
-            # their contracts. Left out entirely, the contracts keep their rows, status and
-            # ship flag, and stay in the re-fetch set.
-            logger.warning(
-                "The items of %s contracts were not stored, because looking up their types "
-                "was stopped; they are tried again next run.",
-                len(stopped_contract_ids),
-            )
-            all_items = [
-                item for item in all_items if item["contract_id"] not in stopped_contract_ids
-            ]
-            processed_contract_ids -= stopped_contract_ids
-            ship_contract_ids -= stopped_contract_ids
-            unresolved_category_contract_ids -= stopped_contract_ids
-        unresolved_contract_ids = unresolved_category_contract_ids | {
-            item["contract_id"] for item in all_items if item["type_name"] is None
-        }
-        self.enrichment.unresolved_after_run = (
-            self.enrichment.awaiting_lookups - processed_contract_ids
-        ) | unresolved_contract_ids
-        await self.enrichment.keep_stored_lookups(db_session, all_items)
-        await self.enrichment.upsert_taxonomy_names(db_session, group_info)
-
-        with _stage("persist_items"):
-            if all_items:
-                logger.info(f"Preparing to upsert {len(all_items)} contract items in batches.")
-                BATCH_SIZE = ITEM_UPSERT_BATCH_SIZE
-                for i in range(0, len(all_items), BATCH_SIZE):
-                    batch_items = all_items[i:i + BATCH_SIZE]
-                    logger.info(f"Upserting batch of {len(batch_items)} contract items (items {i + 1}-{i + len(batch_items)} of {len(all_items)}).")
-                    await bulk_upsert(db_session, ContractItem, batch_items)
-                logger.info(f"Finished upserting all {len(all_items)} contract items.")
-            else:
-                logger.info("No new contract items to process.")
-
-        for chunk in chunk_ids(ship_contract_ids):
-            await db_session.execute(
-                update(Contract)
-                .where(Contract.contract_id.in_(chunk))
-                .values(is_ship_contract=True)
-            )
-        if ship_contract_ids:
-            logger.info(f"Flagged {len(ship_contract_ids)} contracts as ship contracts.")
-
-        await self.enrichment.update_item_processing_status(
-            db_session,
-            processed_contract_ids,
-            all_items,
-            ship_contract_ids,
-            unresolved_contract_ids,
-        )
-
-        # How many contracts this run actually persisted. The caller needs it to tell a
-        # run that ingested nothing from one that ingested normally: skipping per
-        # contract removed the abort that used to make a systemic failure loud.
-        return len(contract_values)
-
-    async def _resolve_station_systems(
-        self, db_session: AsyncSession, contracts: List[dict]
-    ) -> dict[int, int]:
+    async def _resolve_station_systems(self, contracts: List[dict]) -> dict[int, int]:
         """Map the batch's NPC stations — start and end alike — to their solar system ids.
 
         ESI's public contract payload carries a location id and no system id, so
@@ -796,7 +598,8 @@ class ContractAggregationService:
         if not station_ids:
             return {}
 
-        station_to_system = await self._select_known_station_systems(db_session, station_ids)
+        async with AsyncSessionLocal() as db_session:
+            station_to_system = await self._select_known_station_systems(db_session, station_ids)
         unresolved = station_ids - station_to_system.keys()
         if not unresolved:
             return station_to_system

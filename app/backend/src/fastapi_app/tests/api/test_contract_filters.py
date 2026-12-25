@@ -2045,15 +2045,15 @@ async def test_taxonomy_serves_name_sorted_flat_lists_with_each_group_naming_its
 
 @pytest.mark.parametrize(
     "population, unstamped, expected",
-    [(200, 1, "complete"), (100, 5, "partial")],
-    ids=["0.995-clears", "0.95-does-not"],
+    [(100, 5, "complete"), (100, 6, "partial")],
+    ids=["0.95-clears", "0.94-does-not"],
 )
-async def test_the_readiness_ratio_gates_the_signal_at_ninety_nine_percent(
+async def test_the_readiness_ratio_gates_the_signal_at_ninety_five_percent(
     client: AsyncClient, db_session: AsyncSession, population, unstamped, expected
 ):
     """The corpus is resweept contract by contract after a version bump, so the
     signal has to tolerate a tail without opening on a mostly-stale corpus. These
-    two populations sit either side of the 0.99 threshold.
+    two populations sit either side of the 0.95 threshold.
     """
     seen = datetime.now(timezone.utc)
     db_session.add_all([

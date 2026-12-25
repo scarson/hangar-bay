@@ -1241,7 +1241,8 @@ async def test_an_item_page_recovers_within_the_retry_budget():
 
 ESI_REQUESTS = "hangar_bay_esi_requests_total"
 ESI_ROUTES = {
-    "contract_items", "region_contracts", "universe_static", "universe_resolve", "other",
+    "contract_items", "region_contracts", "universe_static", "universe_stations",
+    "universe_resolve", "other",
 }
 ESI_OUTCOMES = {
     "ok", "not_modified", "client_error", "rate_limited", "server_error", "network_error",
@@ -1394,7 +1395,7 @@ ID_IN_PATH = 60003760
         (lambda c: c.get_universe_type(ID_IN_PATH), "universe_static"),
         (lambda c: c.get_universe_group(ID_IN_PATH), "universe_static"),
         (lambda c: c.get_universe_category(ID_IN_PATH), "universe_static"),
-        (lambda c: c.get_universe_station(ID_IN_PATH), "universe_static"),
+        (lambda c: c.get_universe_station(ID_IN_PATH), "universe_stations"),
         (lambda c: c.resolve_ids_to_names([ID_IN_PATH]), "universe_resolve"),
         (lambda c: c.resolve_names(["Rifter"]), "universe_resolve"),
         (lambda c: c.get_esi_data_with_etag_caching(f"/v1/killmails/{ID_IN_PATH}/"), "other"),

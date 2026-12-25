@@ -16,7 +16,7 @@ from fastapi_app.services.ingestion_backlog import (
     measure_enrichment_backlog,
     publish_enrichment_backlog,
 )
-from fastapi_app.services.scheduled_jobs import run_aggregation_job
+from fastapi_app.services.scheduled_jobs import run_enrichment_job
 from fastapi_app.tests.conftest import TEST_DATABASE_URL
 from fastapi_app.tests.metric_samples import metric_value
 
@@ -24,7 +24,7 @@ pytestmark = pytest.mark.asyncio
 
 REGION = 10000002
 NOW = datetime.now(timezone.utc)
-STATES = ("pending", "incomplete", "stale_version")
+STATES = ("pending", "incomplete", "stale_version", "repeatedly_failing")
 
 
 def _contract(
@@ -35,6 +35,7 @@ def _contract(
     contract_type: str = "item_exchange",
     expires_in: timedelta = timedelta(days=7),
     seen_at: datetime = NOW,
+    attempts: int = 0,
 ) -> Contract:
     """A contract as ingestion leaves it: listed by the latest sweep unless told otherwise."""
     return Contract(
@@ -53,6 +54,7 @@ def _contract(
         item_processing_status=status,
         enrichment_version=version,
         last_seen_at=seen_at,
+        item_fetch_attempts=attempts,
     )
 
 
@@ -95,18 +97,23 @@ async def test_backlog_counts_each_state_and_excludes_dead_and_courier_rows(
             # Three pending: never enriched, whatever version their row carries.
             _contract(1, "PENDING_ITEMS"),
             _contract(2, "PENDING_ITEMS", contract_type="auction"),
-            _contract(3, "PENDING_ITEMS", version=current),
+            _contract(3, "PENDING_ITEMS", version=current, attempts=7),
             # Two incomplete. The second keeps the stamp of an earlier success, which says
             # nothing about its items now.
             _contract(4, "ENRICHMENT_INCOMPLETE"),
             _contract(5, "ENRICHMENT_INCOMPLETE", version=current),
             # One enriched by an earlier version of the enrichment code.
             _contract(6, "COMPLETED", version=previous),
+            # Four that fail again and again, whatever else is true of them.
+            _contract(11, "PENDING_ITEMS", attempts=8),
+            _contract(12, "ENRICHMENT_INCOMPLETE", attempts=9),
+            _contract(13, "COMPLETED", version=previous, attempts=30),
+            _contract(14, "PENDING_ITEMS", attempts=8),
             # Done.
             _contract(7, "COMPLETED", version=current),
             # Never revisited, so never backlog: expired, delisted, and types without items.
             _contract(8, "PENDING_ITEMS", expires_in=timedelta(hours=-1)),
-            _contract(9, "PENDING_ITEMS", seen_at=NOW - timedelta(hours=1)),
+            _contract(9, "PENDING_ITEMS", seen_at=NOW - timedelta(hours=1), attempts=8),
             _contract(10, "PENDING_ITEMS", contract_type="courier"),
         ]
     )
@@ -116,6 +123,7 @@ async def test_backlog_counts_each_state_and_excludes_dead_and_courier_rows(
         "pending": 3,
         "incomplete": 2,
         "stale_version": 1,
+        "repeatedly_failing": 4,
     }
 
 
@@ -133,7 +141,11 @@ async def test_backlog_resets_an_emptied_state_to_zero(committed_sessions, caplo
             [_contract(1, "PENDING_ITEMS"), _contract(2, "ENRICHMENT_INCOMPLETE")]
         )
     await publish_enrichment_backlog()
-    assert _published_depths() == {"pending": 1, "incomplete": 1, "stale_version": 0}
+    assert _published_depths() == {
+        **dict.fromkeys(STATES, 0),
+        "pending": 1,
+        "incomplete": 1,
+    }
 
     async with committed_sessions.begin() as session:
         await session.execute(
@@ -162,12 +174,12 @@ async def test_the_job_publishes_the_backlog_after_every_run(
         if run_result is not None:
             raise run_result
 
-    service.run_aggregation = run_and_leave_one_pending
+    service.run_enrichment = run_and_leave_one_pending
     ingestion_backlog.ingest_queue_depth.labels("pending").set(99)
 
-    await run_aggregation_job(service)
+    await run_enrichment_job(service)
 
-    assert _published_depths() == {"pending": 1, "incomplete": 0, "stale_version": 0}
+    assert _published_depths() == {**dict.fromkeys(STATES, 0), "pending": 1}
     assert _loud_records(caplog) == (
         []
         if run_result is None
@@ -175,7 +187,7 @@ async def test_the_job_publishes_the_backlog_after_every_run(
             (
                 "fastapi_app.services.scheduled_jobs",
                 "ERROR",
-                "An error occurred during the scheduled aggregation job: simulated run failure",
+                "An error occurred during the scheduled enrichment job: simulated run failure",
             )
         ]
     )
@@ -192,11 +204,11 @@ async def test_backlog_failure_does_not_fail_the_job(
 
     monkeypatch.setattr(ingestion_backlog, "AsyncSessionLocal", refuse_a_session)
     service = MagicMock()
-    service.run_aggregation = AsyncMock()
+    service.run_enrichment = AsyncMock()
 
-    await run_aggregation_job(service)  # must not raise
+    await run_enrichment_job(service)  # must not raise
 
-    service.run_aggregation.assert_awaited_once_with()
+    service.run_enrichment.assert_awaited_once_with()
     assert _loud_records(caplog) == [
         (
             "fastapi_app.services.ingestion_backlog",
