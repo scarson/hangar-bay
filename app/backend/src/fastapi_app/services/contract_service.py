@@ -679,6 +679,11 @@ async def _fetch_page_joined(
     sort_column,
     descending: bool,
 ) -> list[Contract]:
+    # Also used for text search, which joins nothing. PostgreSQL cannot estimate
+    # how many contracts a search matches, so it would read them in sort order
+    # expecting to fill the page early, and a search with few matches would read
+    # the whole table. Grouping makes it find every match before it sorts.
+    #
     # Paginating the joined query directly would offset/limit over
     # joined (duplicated) rows, producing short pages and contracts
     # skipped or repeated across page boundaries. Paginate over
@@ -1180,6 +1185,12 @@ async def get_contracts(
         query = _apply_contract_filters(query, filters)
         query = _apply_item_filters(query, filters)
 
+        if filters.search:
+            # A connection that has searched a few times would reuse one plan for any
+            # text. That plan holds every matching item in memory, and a broad pattern
+            # matches most of the table. SET LOCAL lasts until the transaction ends.
+            await db.execute(text("SET LOCAL plan_cache_mode = force_custom_plan"))
+
         # --- Count Query ---
         # One grouped aggregate serves both the segment labels and the page total,
         # so a request costs the same one corpus-scale count it always did.
@@ -1239,7 +1250,7 @@ async def get_contracts(
 
         descending = filters.sort_direction == SortDirection.desc
 
-        if needs_item_join:
+        if needs_item_join or filters.search:
             contracts = await _fetch_page_joined(db, query, filters, sort_column, descending)
         else:
             contracts = await _fetch_page_simple(db, query, filters, sort_column, descending)

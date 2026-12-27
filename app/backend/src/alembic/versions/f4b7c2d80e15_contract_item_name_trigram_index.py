@@ -3,7 +3,8 @@
 """contract item name trigram index
 
 Building the index blocks writes to contract_items, not reads, so the site keeps
-answering while an ingestion run waits or gives up.
+answering while an ingestion run waits or gives up. That holds only when no
+migration before it in the same upgrade locks contracts: they share a transaction.
 
 The downgrade leaves the extension: dropping it would break anything else that
 came to use it, and unused it costs nothing.
