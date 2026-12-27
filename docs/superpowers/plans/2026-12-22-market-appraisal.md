@@ -50,7 +50,8 @@ the function on request. Later, the job stores results in their own table so the
 ### Discoveries
 - **Pull time.** Two full pulls on a development machine on 2026-12-27 took 43 s and 113 s for 293
   pages, 255,000 Jita sell orders and 17,183 types, one page at a time. The spec estimated 6 to 16
-  minutes. The slower one followed a pause and is unexplained.
+  minutes. The difference is
+  unexplained.
 - **Memory, measured before merging.** One process that ingested contracts and pulled prices at the same
   time peaked at 260 MB, against the 400 MB limit in task 1.4. It loaded the whole application but
   served no requests. `render.yaml` puts the service on the starter plan.
