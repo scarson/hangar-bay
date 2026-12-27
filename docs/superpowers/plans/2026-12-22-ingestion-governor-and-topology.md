@@ -21,7 +21,7 @@
 | 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-deadlines` (stacked on Slice 2) | [PR #225](https://github.com/scarson/hangar-bay/pull/225) |
 | 4 | Shared rate-limit governor, and the failed-lookup fix | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-governor` (stacked on Slice 3) | [PR #227](https://github.com/scarson/hangar-bay/pull/227) |
 | 5a | Extract enrichment and lock code, no behaviour change | Routine | 🚧 code complete on `claude/extract-item-enrichment` (stacked on Slice 4) | not opened yet |
-| 5b-schema | Retry columns only: migration and model fields | Review (schema) | ⬜ after 5a | none |
+| 5b-schema | Retry columns only: migration and model fields | Review (schema) | 🚧 code complete on `claude/item-fetch-retry-columns` (stacked on 5a); must be deployed before 5b is merged | not opened yet |
 | 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | ⬜ after 5b-schema | none |
 | 6 | `Expires`-driven discovery, explicit staleness setting | Review (`/ready` contract) | ⬜ after 5b | none |
 
@@ -492,7 +492,11 @@ class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_cod
 
 **Why alone:** 5b is the riskiest slice, so it must be possible to roll it back. A rollback target has to contain every applied migration (see [Rules for every slice](#rules-for-every-slice)), so the migration ships first and 5b rolls back to this commit.
 
-**Migration** (`contracts`; follow the lock-timeout pattern in `c7e2a9b41d36_contracts_last_seen_at.py`): `item_fetch_attempts INTEGER NOT NULL DEFAULT 0` with `server_default="0"`, and `next_item_fetch_at TIMESTAMPTZ NULL`. Add the matching model fields. No index, no backfill, and nothing reads either column yet. Check `alembic heads` before merging (DEPLOY-5: two heads abort the deploy) and deploy when no run is active (DEPLOY-4).
+**Migration** (`contracts`; follow the lock-timeout pattern in `c7e2a9b41d36_contracts_last_seen_at.py`): `item_fetch_attempts INTEGER NOT NULL DEFAULT 0` with `server_default="0"`, and `next_item_fetch_at TIMESTAMPTZ NULL`. Add the matching model fields. No index, no backfill, and nothing reads either column yet.
+
+**Merge order:** the migration is `b83f6a1c9d27`, on parent `a7c44d19e582`. PR #219 and PR #220 each add a migration on that same parent, so this is the third. Whichever of the three lands later must first change its `down_revision` to the head it finds on `dev` (pitfall DEPLOY-5, one migration head at a time). The three touch different tables or columns, so any order works.
+
+Check `alembic heads` before merging (DEPLOY-5: two heads abort the deploy) and deploy when no run is active (DEPLOY-4).
 
 **Tests first:** `test_rediscovery_does_not_reset_retry_state`: a second sweep through the real writer leaves hand-set values in both columns alone (SQLA-5, TEST-26). Extend `tests/test_migrations.py` as earlier migrations did. **Rollback:** redeploying an older SHA cannot undo this slice, for the reason above. Fix forward, or downgrade the database from the current release first, which is Sam's step. **Merge class:** Review, schema.
 

@@ -1841,6 +1841,33 @@ async def test_re_sighting_a_contract_advances_its_last_seen_at(
 
     assert row.last_seen_at >= before
 
+
+async def test_rediscovery_does_not_reset_retry_state(db_session: AsyncSession):
+    """When a contract's items are next due is not something its region's list can say.
+
+    The columns are maintained by enrichment, so the discovery upsert must leave them out
+    of its row (SQLA-5). Writing them would make every failing contract due again on every
+    sweep, which is what the waiting time exists to stop.
+    """
+    service = _make_service()
+    await service._process_contracts(db_session, [_ship_contract_dict(890102)])
+    state = select(
+        Contract.item_fetch_attempts, Contract.next_item_fetch_at, Contract.price
+    ).where(Contract.contract_id == 890102)
+    assert tuple((await db_session.execute(state)).one()) == (0, None, 1_000_000)
+
+    due = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    await db_session.execute(
+        update(Contract)
+        .where(Contract.contract_id == 890102)
+        .values(item_fetch_attempts=5, next_item_fetch_at=due)
+    )
+    # The price changes, so that the row is known to have gone through the upsert.
+    await service._process_contracts(db_session, [{**_ship_contract_dict(890102), "price": 7}])
+
+    assert tuple((await db_session.execute(state)).one()) == (5, due, 7)
+
+
 async def test_an_issuer_id_above_int32_survives_the_writer(db_session: AsyncSession):
     """A CCP id beyond 2^31 must ingest, end to end.
 
