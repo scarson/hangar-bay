@@ -1,4 +1,5 @@
 from sqlalchemy import (
+    DDL,
     BigInteger,
     Column,
     DateTime,
@@ -9,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Numeric,
+    event,
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy import JSON
@@ -214,7 +216,22 @@ class ContractItem(Base):
         Index('ix_contract_items_runs', 'runs'),
         Index('ix_contract_items_material_efficiency', 'material_efficiency'),
         Index('ix_contract_items_time_efficiency', 'time_efficiency'),
+        # Serves the text search, which looks for a word anywhere in the name.
+        Index(
+            'ix_contract_items_type_name_trigrams',
+            'type_name',
+            postgresql_using='gin',
+            postgresql_ops={'type_name': 'gin_trgm_ops'},
+        ),
     )
 
     def __repr__(self):
         return f"<ContractItem(record_id={self.record_id}, type_id={self.type_id}, quantity={self.quantity})>"
+
+
+# The name index needs this extension wherever the tables are created without migrations.
+event.listen(
+    ContractItem.__table__,
+    'before_create',
+    DDL('CREATE EXTENSION IF NOT EXISTS pg_trgm'),
+)
