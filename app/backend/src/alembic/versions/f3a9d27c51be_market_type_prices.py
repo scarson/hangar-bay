@@ -8,7 +8,7 @@ A new table, so the previous release runs unchanged against this schema. The
 downgrade drops data that the next refresh rebuilds, so it needs no refusal guard.
 
 Revision ID: f3a9d27c51be
-Revises: e48b5d2096c1
+Revises: f4b7c2d80e15
 Create Date: 2026-12-27 00:00:00.000000
 
 """
@@ -21,7 +21,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'f3a9d27c51be'
-down_revision: Union[str, None] = 'e48b5d2096c1'
+down_revision: Union[str, None] = 'f4b7c2d80e15'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
