@@ -22,7 +22,7 @@ the function on request. Later, the job stores results in their own table so the
 
 | Phase | Ships | Status | Commits / PR |
 |---|---|---|---|
-| 1, first PR — Prices and rules (tasks 1.1–1.5) | Nothing visible; prices collected and measured in production | ⬜ Ready to start. The spec's decisions were settled on 2026-12-27 | — |
+| 1, first PR — Prices and rules (tasks 1.1–1.5) | Nothing visible; prices collected and measured in production | 🟡 Built and measured locally; waiting for review and release | branch `claude/jita-price-collection` |
 | 1, second PR — Detail page (tasks 1.6–1.7) | A value or a reason on each contract's page | ⬜ Blocked on the first PR running in production for 72 hours | — |
 | 2 — List column | "vs Jita sell" on the ships view, not sortable | ⬜ Blocked on Phase 1 | — |
 | 3 — Audit | Evidence only | ⬜ Blocked on Phase 2 live for 7 days | — |
@@ -48,7 +48,20 @@ the function on request. Later, the job stores results in their own table so the
   as they already do for the item filters.
 
 ### Discoveries
-- _None yet._
+- **Pull time.** Two full pulls on a development machine on 2026-12-27 took 43 s and 113 s for 293
+  pages, 255,000 Jita sell orders and 17,183 types, one page at a time. The spec estimated 6 to 16
+  minutes. The slower one followed a pause and is unexplained.
+- **Memory, measured before merging.** One process that ingested contracts and pulled prices at the same
+  time peaked at 260 MB, against the 400 MB limit in task 1.4. It loaded the whole application but
+  served no requests. `render.yaml` puts the service on the starter plan.
+- **Event loop.** The longest hold during a pull was 213 ms, with ingestion running.
+- **Table size.** 4.4 MB when first filled, and 8.9 MB after a second pull replaced every row, because
+  PostgreSQL reuses the old space only later. The spec estimated 2.2 MB, with one price per type.
+- **Movement.** Of 17,182 types priced in both pulls, 109 moved more than 2% in the 8 minutes between
+  them.
+- **First coverage figure, too small to judge by.** Only 16 live ship contracts had their items. 10 were
+  complete, and all 10 could be compared. `price_disputed` rejected 19 rows, more than every other
+  reason together. Watch that share in production.
 
 **Keep this current.** Update the table when a phase starts, ships (commit and PR) or is deferred
 (reason and what unblocks it). Record any departure from the plan under Deviations and in the
