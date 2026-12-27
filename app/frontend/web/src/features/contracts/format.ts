@@ -31,6 +31,15 @@ export function formatIsk(value: number | null | undefined): string {
   return value == null ? '—' : ISK.format(value)
 }
 
+/**
+ * Whether a contract asks for items on top of its price, so the price alone is
+ * not what it costs. An absent count means no item data is held, which is not a
+ * claim either way and so says nothing.
+ */
+export function requestsItems(contract: Contract): boolean {
+  return (contract.requested_item_row_count ?? 0) > 0
+}
+
 // Cargo is measured across nine orders of magnitude — a blueprint copy is
 // 0.01 m³ and a freighter load is hundreds of thousands — so one fixed
 // precision cannot serve both. Two decimals below 100, none above.
@@ -60,6 +69,23 @@ export function formatVolume(value: number | null | undefined): string {
 /** Reward per m³. NULL arrives whenever there was no volume to divide by (§9). */
 export function formatRewardPerVolume(value: number | null | undefined): string {
   return value == null ? '—' : RATE.format(value)
+}
+
+/** A courier's distance. Zero is a delivery within one system; absent is unknown. */
+export function formatJumps(jumps: number | null | undefined): string {
+  return jumps == null ? '—' : ISK.format(jumps)
+}
+
+/** Below this, a reward per jump keeps its fraction; above it, the fraction is noise. */
+const JUMP_RATE_PRECISION_THRESHOLD = 100
+
+/**
+ * Reward per jump, as the server derived it. Absent when the distance is unknown,
+ * when there are no jumps to divide by, or when the contract states no reward.
+ */
+export function formatRewardPerJump(value: number | null | undefined): string {
+  if (value == null) return '—'
+  return (value < JUMP_RATE_PRECISION_THRESHOLD ? RATE : ISK).format(value)
 }
 
 /** A courier's delivery window, in whole days. Absent is not zero (ESI-3). */
@@ -127,7 +153,7 @@ function endpointLabel(name: string | null | undefined): string {
  * and the honest reading of an unresolvable endpoint is that it is unknown.
  */
 export function routeLabel(contract: Contract): string {
-  return `${endpointLabel(contract.start_location_name)} → ${endpointLabel(contract.end_location_name)}`
+  return `${endpointLabel(contract.start_location_name)}\n→ ${endpointLabel(contract.end_location_name)}`
 }
 
 /**

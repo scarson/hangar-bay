@@ -68,6 +68,10 @@ class Settings(BaseSettings):
 
     # Aggregation
     AGGREGATION_SCHEDULER_INTERVAL_SECONDS: int = 3600
+    # The most of a run's time that ESI may take, waits included. A run never uses more
+    # than three quarters of the scheduler interval whatever this says, so that the rest is
+    # left for the database before the next run is due. Zero or less means no limit of its own.
+    AGGREGATION_RUN_BUDGET_SECONDS: int = 2700
     AGGREGATION_REGION_IDS: List[int] = Field(default_factory=lambda: [10000002])
     AGGREGATION_DEV_CONTRACT_LIMIT: int | None = Field(  # DO NOT REMOVE UNLESS INSTRUCTED BY USER
         default=100,
@@ -80,6 +84,12 @@ class Settings(BaseSettings):
     MAX_WATCHLIST_ITEMS_PER_USER: int = 200
     WATCHLIST_MATCH_INTERVAL_SECONDS: int = 900        # 15 min; also derives the matcher lock TTL
     NOTIFICATION_RETENTION_DAYS: int = 90              # prune window (matcher §4.4 step 5)
+
+    # --- Discord delivery of watchlist alerts ---
+    # Off by default, and the kill switch: the settings API then refuses to save or test a
+    # webhook, and the delivery job sends nothing.
+    DISCORD_DELIVERY_ENABLED: bool = False
+    DISCORD_DELIVERY_INTERVAL_SECONDS: int = 60
 
     # Database + cache
     DATABASE_URL: str = Field(..., description="SQLAlchemy database connection string.")

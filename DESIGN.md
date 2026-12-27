@@ -59,6 +59,11 @@ uppercase). Feature components under `src/features/contracts/components/`.
 Every interactive element has default/hover/focus-visible/active/disabled;
 loading is skeletons (`.skeleton` shimmer), never spinners.
 
+A field that takes a credential (`DiscordWebhookCard` in
+`src/features/notifications/components/`) is masked, because players stream
+their screens. It is never prefilled, and the saved value is identified by a
+short hint, never shown. An optional feature that is switched off shows no card.
+
 ## Motion
 
 150/200ms, `--ease-out-quart`, color/opacity transitions only. Skeleton sweep

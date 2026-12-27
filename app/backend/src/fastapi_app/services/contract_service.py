@@ -1,6 +1,6 @@
 import asyncio
 import time
-from sqlalchemy import and_, case, func, or_, text
+from sqlalchemy import String, and_, case, cast, func, literal, or_, text
 from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -22,6 +22,7 @@ from ..schemas.contracts import (
     CoverageInfo,
     ITEM_BEARING_CONTRACT_TYPES,
     ITEMLESS_CONTRACT_TYPES,
+    RouteSecurityTier,
     SortDirection,
     SortableContractFields,
     TaxonomyCategory,
@@ -29,7 +30,7 @@ from ..schemas.contracts import (
     TaxonomyGroup,
     TaxonomyResponse,
 )
-from .background_aggregation import ENRICHMENT_VERSION
+from .enrichment_version import ENRICHMENT_VERSION
 
 # Initialize logger for this module
 logger = get_logger(__name__)
@@ -37,6 +38,64 @@ logger = get_logger(__name__)
 # Distinct alias so the per-region watermark subquery can reference the contracts table
 # without colliding with the outer query's own reference to it.
 _ContractWatermark = aliased(Contract)
+
+# The distance a courier is shown and ranked by: the all-high-sec count, or the shortest
+# where no such route exists. _jumps is the same rule for a loaded row.
+_JUMPS = func.coalesce(Contract.high_sec_jumps, Contract.shortest_jumps)
+
+# Every character str.strip() removes, for trimming titles in SQL the way
+# _primary_label trims them in Python. btrim() alone removes only spaces.
+_TITLE_WHITESPACE = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _primary_label_sort_key():
+    """The headline _primary_label displays, as an expression the database can order by.
+
+    Restates that function's selection rule because rows have to be ordered before a
+    page of them is loaded. The two must agree row for row; the parity tests in
+    tests/services/test_contract_service.py hold them together.
+
+    The item is found through its own alias, correlated to the contract alone, so a
+    search or type filter that joins the items table decides which contracts are
+    listed and never which item names them.
+    """
+    item = aliased(ContractItem, name="headline_item")
+    item_name = (
+        select(item.type_name)
+        .where(
+            item.contract_id == Contract.contract_id,
+            item.is_included.is_(True),
+            item.type_name.is_not(None),
+            item.type_name != "",
+        )
+        .order_by(
+            case((item.category == "ship", 0), else_=1),
+            item.record_id.asc(),
+        )
+        .limit(1)
+        .correlate(Contract)
+        .scalar_subquery()
+    )
+    title = func.nullif(func.btrim(Contract.title, _TITLE_WHITESPACE), "")
+    untitled = case(
+        (
+            Contract.type == ContractType.courier.value,
+            case(
+                (
+                    func.nullif(Contract.end_location_name, "").is_not(None),
+                    literal("Courier to ") + Contract.end_location_name,
+                ),
+                else_=literal("Courier"),
+            ),
+        ),
+        else_=literal("Contract ") + cast(Contract.contract_id, String),
+    )
+    return func.coalesce(item_name, title, untitled)
+
 
 # This SORT_MAP is a critical security feature. It prevents arbitrary column sorting
 # by mapping API-facing sort keys to the actual, safe SQLAlchemy model columns.
@@ -46,8 +105,8 @@ SORT_MAP = {
     SortableContractFields.price: Contract.price,
     SortableContractFields.collateral: Contract.collateral,
     SortableContractFields.volume: Contract.volume,
-    # Note: Sorting by ship_name joins the items table.
-    SortableContractFields.ship_name: ContractItem.type_name,
+    # The Name column shows the headline, so that is what it sorts by.
+    SortableContractFields.ship_name: _primary_label_sort_key(),
     SortableContractFields.buyout: Contract.buyout,
     SortableContractFields.days_to_complete: Contract.days_to_complete,
     # Computed in SQL so the ratio sorts without loading the corpus into the
@@ -55,24 +114,26 @@ SORT_MAP = {
     SortableContractFields.reward_per_volume: (
         Contract.reward / func.nullif(Contract.volume, 0.0)
     ),
+    SortableContractFields.jumps: _JUMPS,
+    SortableContractFields.reward_per_jump: Contract.reward / func.nullif(_JUMPS, 0),
 }
 
 # Sorts whose column can be NULL: buyout belongs to auctions, days_to_complete
-# to couriers, the ratio needs both a reward and a volume, volume and price are
-# nullable columns (ESI marks both optional on the public route), and ship_name
-# resolves to ContractItem.type_name across an outer join, so an item-less
-# contract has no name at all. A missing value is not a low one — a contract
-# with no reward per m3 must not lead the best-value sort, and one with no
-# asking price is not the cheapest thing on the board — so NULL goes to the end
-# whichever way the sort runs. The remaining three sorts (date_issued,
-# date_expired, collateral) are non-null columns and keep their existing order
-# expressions.
+# to couriers, the ratio needs both a reward and a volume, and volume and price
+# are nullable columns (ESI marks both optional on the public route). The two
+# distance sorts are NULL for every non-courier and for a courier whose route is
+# unknown. A missing value is not a low one — a contract with no reward per m3
+# must not lead the best-value sort, and one with no asking price is not the
+# cheapest thing on the board — so NULL goes to the end whichever way the sort
+# runs. The remaining sorts have no NULL to place: date_issued, date_expired and
+# collateral are non-null columns, and every contract has a headline for ship_name.
 NULLABLE_SORTS = frozenset({
     SortableContractFields.buyout,
     SortableContractFields.days_to_complete,
     SortableContractFields.reward_per_volume,
+    SortableContractFields.jumps,
+    SortableContractFields.reward_per_jump,
     SortableContractFields.volume,
-    SortableContractFields.ship_name,
     SortableContractFields.price,
 })
 
@@ -80,19 +141,15 @@ NULLABLE_SORTS = frozenset({
 def _needs_item_join(filters: ContractFilters) -> bool:
     """
     Determine if a JOIN on the ContractItem table is necessary. A join is
-    required if we need to filter or sort on item attributes.
+    required if we need to filter on item attributes row by row.
     """
-    return bool(
-        filters.search
-        or filters.type_ids
-        # Add sorting by ship name to the condition
-        or filters.sort_by == SortableContractFields.ship_name
-    )
+    return bool(filters.search or filters.type_ids)
     # is_bpc, the runs/ME/TE ranges, and the category/group family are deliberately
     # absent: each asks a question about the contract as a whole ("does it hold an
     # item like this?"), which a correlated EXISTS answers without multiplying rows.
     # See _has_blueprint_copy_item, _offered_item_range_exists, and the taxonomy
-    # clause in _apply_item_filters.
+    # clause in _apply_item_filters. The ship_name sort is absent for the same reason:
+    # _primary_label_sort_key reads its one item through a correlated subquery.
 
 
 def still_listed_by_esi():
@@ -167,6 +224,20 @@ def still_listed_by_esi():
             ),
             else_=Contract.last_seen_at >= newest_in_region,
         ),
+    )
+
+
+def outstanding_contract():
+    """Can this contract still be accepted? Unexpired, not completed, and still listed by ESI.
+
+    The matcher, its prune, and Discord delivery must agree on this: a prune with a narrower
+    idea would delete notifications the next match run recreates, and a delivery with a wider
+    one would post contracts that are gone.
+    """
+    return and_(
+        Contract.date_expired > func.now(),
+        Contract.date_completed.is_(None),
+        still_listed_by_esi(),
     )
 
 
@@ -596,9 +667,15 @@ async def _fetch_page_joined(
     # Ordering uses an aggregate of the sort column (min/max picks
     # the sort-direction-appropriate representative when a contract
     # has multiple items) with contract_id as a deterministic
-    # tiebreaker.
-    sort_aggregate = func.max(sort_column) if descending else func.min(sort_column)
-    order_expr = sort_aggregate.desc() if descending else sort_aggregate.asc()
+    # tiebreaker. The ship_name headline is one value per contract already
+    # and depends on nothing but the grouping key, so it is ordered as it
+    # stands: inside an aggregate it would be looked up again for every
+    # joined item row.
+    if filters.sort_by == SortableContractFields.ship_name:
+        sort_value = sort_column
+    else:
+        sort_value = func.max(sort_column) if descending else func.min(sort_column)
+    order_expr = sort_value.desc() if descending else sort_value.asc()
     if filters.sort_by in NULLABLE_SORTS:
         order_expr = order_expr.nulls_last()
     id_query = (
@@ -673,6 +750,20 @@ def _offered_items(contract: Contract) -> list[ContractItem]:
     )
 
 
+def _requested_item_row_count(contract: Contract) -> int | None:
+    """How many item rows the contract asks for in addition to its price.
+
+    NULL when the contract holds no item rows at all: its items are not fetched yet, or
+    its type never has any, and neither is evidence that nothing is requested. Item rows
+    are written only from a fetch that returned them, with `is_included` taken directly
+    from ESI, so holding any is enough to state the figure — an ENRICHMENT_INCOMPLETE
+    contract is missing a name or a category, not a side of the trade.
+    """
+    if not contract.items:
+        return None
+    return sum(1 for item in contract.items if not item.is_included)
+
+
 def _reward_per_volume(contract: Contract) -> float | None:
     """Reward per m3, the figure haulers compare offers on.
 
@@ -682,6 +773,29 @@ def _reward_per_volume(contract: Contract) -> float | None:
     if contract.reward is None or not contract.volume:
         return None
     return float(contract.reward) / float(contract.volume)
+
+
+def _jumps(contract: Contract) -> int | None:
+    """The distance to show for a courier (see _JUMPS). Zero is a distance, not unknown."""
+    if contract.high_sec_jumps is not None:
+        return contract.high_sec_jumps
+    return contract.shortest_jumps
+
+
+def _route_security_tier(contract: Contract) -> RouteSecurityTier | None:
+    if contract.high_sec_jumps is not None:
+        return RouteSecurityTier.high_sec
+    if contract.shortest_jumps is not None:
+        return RouteSecurityTier.crosses_low_sec
+    return None
+
+
+def _reward_per_jump(contract: Contract) -> float | None:
+    """Undefined without a reward, and within one system, where there are no jumps."""
+    jumps = _jumps(contract)
+    if contract.reward is None or not jumps:
+        return None
+    return float(contract.reward) / jumps
 
 
 def _primary_label(contract: Contract, offered: list[ContractItem]) -> str:
@@ -804,6 +918,10 @@ def _contract_fields(contract: Contract, names: dict[int, str]) -> dict:
         "buyout": contract.buyout,
         "days_to_complete": contract.days_to_complete,
         "reward_per_volume": _reward_per_volume(contract),
+        "jumps": _jumps(contract),
+        "route_security_tier": _route_security_tier(contract),
+        "shortest_jumps": contract.shortest_jumps,
+        "reward_per_jump": _reward_per_jump(contract),
         "start_location_name": contract.start_location_name,
         "end_location_name": contract.end_location_name,
         "issuer_name": contract.issuer_name,
@@ -816,6 +934,7 @@ def _contract_fields(contract: Contract, names: dict[int, str]) -> dict:
         "primary_label": _primary_label(contract, offered),
         "composition": _composition(contract, offered, names),
         "blueprint_summary": _blueprint_summary(offered),
+        "requested_item_row_count": _requested_item_row_count(contract),
     }
 
 
@@ -839,7 +958,7 @@ def _detail_item(contract: Contract, names: dict[int, str]) -> ContractDetailSch
     )
 
 
-def _live_item_bearing_contracts():
+def live_item_bearing_contracts():
     """The population the readiness signal measures, as filter criteria.
 
     Expired and delisted rows are out because ingestion never revisits them: their
@@ -877,7 +996,7 @@ async def _enrichment_is_current(db: AsyncSession) -> bool:
             ),
         )
         .select_from(Contract)
-        .where(*_live_item_bearing_contracts())
+        .where(*live_item_bearing_contracts())
     )
     live, enriched = counts.one()
     return live > 0 and enriched / live >= _ENRICHMENT_READINESS_RATIO
@@ -897,7 +1016,7 @@ async def _live_category_ids(db: AsyncSession) -> set[int]:
     rows = await db.execute(
         select(ContractItem.category_id)
         .join(Contract, Contract.contract_id == ContractItem.contract_id)
-        .where(*_live_item_bearing_contracts(), ContractItem.category_id.is_not(None))
+        .where(*live_item_bearing_contracts(), ContractItem.category_id.is_not(None))
         .distinct()
     )
     return set(rows.scalars())

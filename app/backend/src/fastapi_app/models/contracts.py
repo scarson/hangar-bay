@@ -78,8 +78,7 @@ class Contract(Base):
     start_location_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     start_location_system_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     # NULL where the destination is a player structure (no tokenless resolution
-    # route) — measured ~5% of Forge couriers. Written by ingestion for the
-    # reward-per-jump follow-on; nothing in F008 reads it.
+    # route) — measured ~5% of Forge couriers. The jump counts below need it.
     end_location_system_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     start_location_region_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     end_location_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # Optional for courier contracts
@@ -95,6 +94,14 @@ class Contract(Base):
     buyout: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     # Courier-only: contracted days to deliver once accepted.
     days_to_complete: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Courier-only: stargate jumps from start to end, by the shortest route and by the
+    # shortest one that never leaves high-sec. Zero is a real distance (both ends in one
+    # system); NULL is not a distance. high_sec_jumps alone is NULL when no all-high-sec
+    # route exists. Both are NULL when the count is unknown: an end never resolved to a
+    # system, no stargates join the two, or there is no solar-system map to count over.
+    # Neither count uses Zarzakh as a through-route, because haulers cannot cross it.
+    shortest_jumps: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    high_sec_jumps: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     # Denormalized data for search performance
     start_location_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
@@ -109,6 +116,11 @@ class Contract(Base):
     # Only meaningful while item_processing_status = 'COMPLETED': an ENRICHMENT_INCOMPLETE
     # row keeps whatever version it last stamped, which says nothing about its items.
     enrichment_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    # Attempts in a row that did not complete this contract's items, and when the next one
+    # is due (NULL means now). Written by item enrichment alone: in the discovery upsert's
+    # row they would be reset on every sighting (SQLA-5).
+    item_fetch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    next_item_fetch_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     items_last_fetched_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     contract_esi_etag: Mapped[Optional[str]] = mapped_column(String, nullable=True)
 

@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { screen, waitFor, waitForElementToBeRemoved, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { jsonResponse } from '../../../test/http'
+import { discordWebhookStatus, jsonResponse } from '../../../test/http'
 import { renderApp } from '../../../test/renderApp'
 import { minutesFromNow } from '../../../test/dates'
 
@@ -29,6 +29,7 @@ function stubFetch(handler: (url: string, call: Call) => Response): Call[] {
 function notificationsHandler(unread: typeof N extends never ? never : ReturnType<typeof N>[], settings = { watchlist_alerts_enabled: true }) {
   return (url: string): Response | null => {
     if (/\/me\/notification-settings/.test(url)) return jsonResponse(settings)
+    if (/\/me\/discord-webhook/.test(url)) return jsonResponse(discordWebhookStatus())
     if (/\/me\/notifications\/mark-all-read/.test(url)) return new Response(null, { status: 204 })
     if (/\/me\/notifications\/\d+\/mark-read/.test(url)) return new Response(null, { status: 204 })
     if (/is_read=false&size=1/.test(url) || /size=1&is_read=false/.test(url)) return jsonResponse({ total: unread.length, page: 1, size: 1, items: [] })
@@ -131,6 +132,7 @@ describe('NotificationsPage', () => {
     stubFetch((url) => {
       if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
       if (/\/me\/notification-settings/.test(url)) return jsonResponse({ watchlist_alerts_enabled: true })
+      if (/\/me\/discord-webhook/.test(url)) return jsonResponse(discordWebhookStatus())
       if (/is_read=false&size=1/.test(url) || /size=1&is_read=false/.test(url)) return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
       if (/\/me\/notifications\//.test(url)) {
         const u = new URL(url)
@@ -156,6 +158,7 @@ describe('NotificationsPage', () => {
       if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
       // Settings GET never resolves → useNotificationSettings stays isPending → the checkbox is disabled.
       if (/\/me\/notification-settings/.test(url)) return new Promise<Response>(() => {})
+      if (/\/me\/discord-webhook/.test(url)) return jsonResponse(discordWebhookStatus())
       if (/\/me\/notifications\//.test(url)) return jsonResponse({ total: 1, page: 1, size: 20, items: [N()] })
       return jsonResponse({}, 404)
     })

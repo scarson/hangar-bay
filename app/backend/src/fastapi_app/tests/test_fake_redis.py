@@ -121,3 +121,19 @@ async def test_default_clock_is_real_time_and_does_not_immediately_expire():
     r = FakeRedis()
     await r.set("k", "v", ex=60)
     assert await r.get("k") == "v"
+
+
+@pytest.mark.asyncio
+async def test_incr_counts_from_zero_and_keeps_the_ttl():
+    now = {"t": 1000.0}
+    fake = FakeRedis(clock=lambda: now["t"])
+    assert await fake.incr("k") == 1
+    assert fake.ttl_for("k") is None
+    assert await fake.expire("k", 60, nx=True) is True
+    now["t"] += 30
+    assert await fake.incr("k") == 2
+    # NX leaves a running TTL alone, so counting again does not extend the window.
+    assert await fake.expire("k", 60, nx=True) is False
+    now["t"] += 30
+    assert await fake.get("k") is None
+    assert await fake.incr("k") == 1

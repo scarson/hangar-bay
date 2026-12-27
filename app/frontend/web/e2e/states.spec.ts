@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import { SEVEN_SHIPS, makeContractDetail, makeShipItem, pageOf } from './fixtures/contracts'
-import { interceptContractDetail, interceptContractList, interceptCurrentUser, interceptTaxonomy } from './helpers/api'
+import { gate, interceptContractDetail, interceptContractList, interceptCurrentUser, interceptTaxonomy } from './helpers/api'
 import { openFiltersIfCollapsed, rowLinks } from './helpers/ui'
 
 /**
@@ -20,15 +20,6 @@ import { openFiltersIfCollapsed, rowLinks } from './helpers/ui'
 
 const LIST_URL = /\/api\/v1\/contracts\/(\?|$)/
 const DETAIL_URL = /\/api\/v1\/contracts\/\d+$/
-
-/** A promise plus its resolver, so a route handler can block until released. */
-function gate() {
-  let release!: () => void
-  const opened = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  return { opened, release }
-}
 
 async function jsonFulfill(route: import('@playwright/test').Route, body: unknown) {
   await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
