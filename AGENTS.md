@@ -373,11 +373,11 @@ After a backend schema change, regenerate the client end-to-end: `pdm run export
 | Testing | pytest | vitest + Playwright |
 | Packaging | PDM | npm |
 
-CI/CD: none yet.
+CI/CD: GitHub Actions, in `.github/workflows/`. CI runs on every PR and on pushes to `dev` and `main`; once CI passes on `main`, the deploy workflow releases that commit to Render.
 
 ## Architecture (Key Points)
 
-- **Aggregation pipeline.** An APScheduler job drives an `ESIClient` that fetches EVE contract data, using ETag + Valkey caching to avoid refetching unchanged pages, and writes normalized rows into PostgreSQL. This runs on startup and on a schedule.
+- **Aggregation pipeline.** An APScheduler job drives an `ESIClient` that fetches EVE contract data and writes normalized rows into PostgreSQL. Contract lists and contract items are always read in full from ESI, uncached: a list that changes partway through is read again, never stored in part (**ESI-7**). Valkey caches only single-object lookups that rarely change, such as item types and stations. This runs on startup and on a schedule.
 - **API layer.** Routers are mounted **bare** (their `APIRouter(prefix="/contracts")` etc., no `/api/v1`). The `/api/v1` prefix is owned by the Vite dev proxy and the deploy edge, which strip it before the request reaches FastAPI — **PROXY-1**. There is **no CORS** config: the frontend is same-origin with the backend through that proxy.
 - **Schemas & client.** Request/response models are Pydantic v2 in `fastapi_app/schemas/`. The OpenAPI schema is exported (`pdm run export-openapi`) and codegen'd into a typed TS client (`openapi-typescript` → `schema.d.ts`, consumed via `openapi-fetch`).
 - **Dev-destructive startup.** Every backend boot drops+recreates all tables and re-ingests — **ENV-2/ENV-3**. An empty contract list right after startup is expected, not a bug; data appears a few minutes in.
