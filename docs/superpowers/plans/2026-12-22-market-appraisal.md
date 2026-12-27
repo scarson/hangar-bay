@@ -40,8 +40,8 @@ the function on request. Later, the job stores results in their own table so the
   interval, database work included (pitfall ESI-9, httpx timeouts do not limit a whole call). A pull is
   also discarded if ESI sends no averages, which would make every price `price_disputed`, or if a page
   within the total is empty.
-- **Task 1.4, 2026-12-27.** A request whose connection breaks is sent up to three times. The ESI client
-  repeats timeouts and server errors itself, but not a connection that ESI closed.
+- **Task 1.4, 2026-12-27.** A request that gets no answer is sent up to three times. The ESI client repeats
+  server errors, refused connections and slow answers itself, but not a connection that ESI closed.
 - **Task 1.5, 2026-12-27.** The measurement after a pull reads one `REPEATABLE READ` snapshot, so an
   ingestion commit cannot mix two sweeps in its counts. It may take at most 5 minutes.
 - **Task 1.4, 2026-12-27.** Only the first run of a process is skipped for prices under an hour old.

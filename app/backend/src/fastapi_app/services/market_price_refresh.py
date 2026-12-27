@@ -190,10 +190,10 @@ async def _read_supply(client: ESIClient) -> tuple[dict[int, TypeSupply], dict[s
 async def _with_reconnects[**P, T](
     request: Callable[P, Awaitable[T]], *args: P.args, **kwargs: P.kwargs
 ) -> T:
-    """Repeat a request whose connection broke, CONNECTION_ATTEMPTS times in all.
+    """Repeat a request that got no answer, CONNECTION_ATTEMPTS times in all.
 
-    The client repeats timeouts and server errors by itself, but not a connection that ESI
-    closed.
+    The client itself repeats a server error, a refused connection and an answer that is slow
+    to come. This adds the rest, chiefly a connection that ESI closed or was slow to open.
     """
     for _ in range(CONNECTION_ATTEMPTS - 1):
         try:
