@@ -143,12 +143,12 @@ def _needs_item_join(filters: ContractFilters) -> bool:
     Determine if a JOIN on the ContractItem table is necessary. A join is
     required if we need to filter on item attributes row by row.
     """
-    return bool(filters.search or filters.type_ids)
-    # is_bpc, the runs/ME/TE ranges, and the category/group family are deliberately
+    return bool(filters.type_ids)
+    # search, is_bpc, the runs/ME/TE ranges, and the category/group family are deliberately
     # absent: each asks a question about the contract as a whole ("does it hold an
     # item like this?"), which a correlated EXISTS answers without multiplying rows.
-    # See _has_blueprint_copy_item, _offered_item_range_exists, and the taxonomy
-    # clause in _apply_item_filters. The ship_name sort is absent for the same reason:
+    # See _has_item_named_like, _has_blueprint_copy_item, _offered_item_range_exists, and
+    # the taxonomy clause in _apply_item_filters. The ship_name sort is absent for the same reason:
     # _primary_label_sort_key reads its one item through a correlated subquery.
 
 
@@ -256,6 +256,29 @@ def _newest_in(region_id: int):
     )
 
 
+def _has_item_named_like(pattern: str):
+    """Contract-level classification: at least one item, offered or requested, whose name
+    matches `pattern`.
+
+    An EXISTS rather than a join, because PostgreSQL can answer it from
+    ix_contract_items_type_name_trigrams. Joined, the pattern sits in an OR across two
+    tables, which no index can serve, and every search reads every item ever stored.
+
+    Not `contract_id IN (SELECT ...)`: once a common word matches more ids than fit in
+    work_mem, PostgreSQL re-reads the whole list for each contract, and "blueprint" ran for
+    minutes on a production-sized table.
+    """
+    return (
+        select(ContractItem.record_id)
+        .where(
+            ContractItem.contract_id == Contract.contract_id,
+            ContractItem.type_name.ilike(pattern),
+        )
+        .correlate(Contract)
+        .exists()
+    )
+
+
 def _has_blueprint_copy_item():
     """Correlated EXISTS: does this contract carry an item that is a blueprint copy?
 
@@ -343,12 +366,8 @@ def _apply_contract_filters(query, filters: ContractFilters):
     # 1. Text search (on contract title or item name)
     if filters.search:
         search_term = f"%{filters.search}%"
-        # This OR condition requires the join to be present.
         query = query.filter(
-            or_(
-                Contract.title.ilike(search_term),
-                ContractItem.type_name.ilike(search_term),
-            )
+            or_(Contract.title.ilike(search_term), _has_item_named_like(search_term))
         )
 
     # 2. Price and Collateral filters

@@ -25,7 +25,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 
 from datetime import datetime, timedelta, timezone
@@ -74,6 +74,44 @@ async def test_search_by_contract_title(db_session: AsyncSession, setup_contract
 
     assert result.total == 1
     assert result.items[0].contract_id == 103
+
+
+async def test_item_name_search_can_use_the_name_index(db_session: AsyncSession, setup_contracts):
+    """A search reads the matching items, not every item ever stored.
+
+    The test tables are too small for PostgreSQL to prefer an index, so sequential
+    scans are priced out. A query that cannot use the index still scans.
+    """
+    await db_session.execute(text("SET LOCAL enable_seqscan = off"))
+    connection = await db_session.connection()
+    query = contract_service._apply_contract_filters(
+        select(Contract.contract_id), ContractFilters(search="Tristan")
+    )
+    statement = query.compile(
+        dialect=connection.dialect, compile_kwargs={"literal_binds": True}
+    )
+
+    plan = (await connection.exec_driver_sql(f"EXPLAIN {statement}")).scalars().all()
+
+    assert any("ix_contract_items_type_name_trigrams" in line for line in plan), "\n".join(plan)
+
+
+async def test_a_type_filter_and_a_search_may_be_met_by_different_items(
+    db_session: AsyncSession, setup_contracts
+):
+    """Each filter asks about the contract, so one item need not satisfy both."""
+    db_session.add(ContractItem(
+        record_id=990001, contract_id=101, type_id=990001, quantity=1,
+        is_included=True, is_singleton=False, type_name="Warp Core Stabilizer",
+    ))
+    await db_session.flush()
+
+    result = await get_contracts(
+        db=db_session, filters=ContractFilters(search="Tristan", type_ids=[990001])
+    )
+
+    assert [c.contract_id for c in result.items] == [101]
+    assert result.total == 1
 
 
 async def test_filter_by_min_price(db_session: AsyncSession, setup_contracts):
