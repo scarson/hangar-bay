@@ -1,3 +1,5 @@
+import asyncio
+import functools
 import logging
 
 from ..core.cache import CacheManager
@@ -10,7 +12,35 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+# The jobs running now, so that a shutdown can wait for them. The scheduler has no public
+# way to ask: its own shutdown cancels them and returns at once.
+_running: set[asyncio.Task] = set()
 
+
+def _awaited_on_shutdown(job):
+    """Include a job's task in what `wait_for_running_jobs` waits for."""
+
+    @functools.wraps(job)
+    async def tracked(*args, **kwargs):
+        task = asyncio.current_task()
+        _running.add(task)
+        try:
+            return await job(*args, **kwargs)
+        finally:
+            _running.discard(task)
+
+    return tracked
+
+
+async def wait_for_running_jobs(timeout: float) -> int:
+    """Wait for the jobs running now to end, and return how many still have not."""
+    if not _running:
+        return 0
+    _, still_running = await asyncio.wait(_running, timeout=timeout)
+    return len(still_running)
+
+
+@_awaited_on_shutdown
 async def run_aggregation_job(aggregation_service: ContractAggregationService):
     """
     A top-level, importable function to run the contract aggregation service.
@@ -28,6 +58,7 @@ async def run_aggregation_job(aggregation_service: ContractAggregationService):
     await publish_enrichment_backlog()
 
 
+@_awaited_on_shutdown
 async def run_watchlist_matcher_job(matcher_service):
     """Scheduler job entrypoint for the watchlist matcher; never propagates exceptions."""
     logger.info("Executing scheduled job: run_watchlist_matcher_job")

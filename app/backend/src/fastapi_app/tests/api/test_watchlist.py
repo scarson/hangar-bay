@@ -1,5 +1,6 @@
 # ABOUTME: HTTP-level tests for the /me/watchlist-items surface (F006) — add pipeline, CRUD, auth.
 # ABOUTME: ESI is mocked at the app.state.http_client seam (base http://sso.test) via pytest-httpx.
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +11,7 @@ from sqlalchemy import select
 from fastapi_app.main import app as real_app
 from fastapi_app.models import WatchlistItem
 from fastapi_app.core.config import settings
+from fastapi_app.tests.clock_double import Clock
 
 
 ESI = "http://sso.test"
@@ -107,6 +109,55 @@ async def test_add_esi_5xx_is_502(authed_user, httpx_mock, db_session):
     with patch("asyncio.sleep", new=AsyncMock()):
         resp = await client.post("/me/watchlist-items/", json={"type_id": 587})
     assert resp.status_code == 502
+    assert (await db_session.execute(select(WatchlistItem))).first() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_per_call, status", [(4.9, 201), (5, 502)])
+async def test_the_esi_calls_of_one_add_share_ten_seconds(
+    authed_user, httpx_mock, db_session, monkeypatch, seconds_per_call, status
+):
+    # Resolving the name and the type leaves 0.2 s for the group lookup, or nothing.
+    user, client = authed_user
+    clock = Clock(monkeypatch)
+
+    def after_a_pause(payload):
+        def respond(request):
+            clock.advance(seconds_per_call)
+            return httpx.Response(200, json=payload)
+        return respond
+
+    httpx_mock.add_callback(
+        after_a_pause({"inventory_types": [{"id": 587, "name": "Rifter"}]}), url=IDS_URL
+    )
+    httpx_mock.add_callback(after_a_pause(_published_ship("Rifter", 25)), url=_type_url(587))
+    if status == 201:
+        httpx_mock.add_response(url=_group_url(25), json=_ship_group(25))
+
+    resp = await client.post("/me/watchlist-items/", json={"type_name": "Rifter"})
+
+    assert resp.status_code == status
+    assert len(httpx_mock.get_requests()) == (3 if status == 201 else 2)
+    stored = (await db_session.execute(select(WatchlistItem.type_name))).scalars().all()
+    assert stored == (["Rifter"] if status == 201 else [])
+
+
+@pytest.mark.asyncio
+async def test_add_is_502_when_esi_holds_the_response_past_the_deadline(
+    authed_user, httpx_mock, db_session, monkeypatch
+):
+    user, client = authed_user
+    monkeypatch.setattr("fastapi_app.core.dependencies.REQUEST_DEADLINE_SECONDS", 0.05)
+
+    async def never_answer(request):
+        await asyncio.Event().wait()
+
+    httpx_mock.add_callback(never_answer, url=_type_url(587))
+
+    resp = await client.post("/me/watchlist-items/", json={"type_id": 587})
+
+    assert resp.status_code == 502
+    assert resp.json() == {"detail": "Ship metadata service is unavailable; try again."}
     assert (await db_session.execute(select(WatchlistItem))).first() is None
 
 

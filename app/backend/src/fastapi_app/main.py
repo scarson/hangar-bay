@@ -14,7 +14,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from .core.config import settings
 from .core.cache import init_cache, close_cache
 from .core.http_client import init_http_client, close_http_client
-from .core.scheduler import add_aggregation_job, add_watchlist_matcher_job, create_scheduler
+from .core.scheduler import add_aggregation_job, add_watchlist_matcher_job, create_scheduler, stop_scheduler
 from .core.logging import setup_logging, RequestIDMiddleware
 from .core.token_cipher import is_token_cipher_configured
 from .db import async_engine, Base
@@ -66,7 +66,7 @@ async def lifespan(app: FastAPI):
 
     # Shutdown logic
     if hasattr(app.state, "scheduler") and app.state.scheduler.running:
-        app.state.scheduler.shutdown()
+        await stop_scheduler(app.state.scheduler)
         logging.info("Scheduler has been shut down.")
     await close_http_client(app)
     await close_cache(app)
