@@ -12,17 +12,17 @@
 ## Execution Status
 
 **Plan review:** two author rounds and one independent round done ([Review record](#review-record)). The independent round changed Slices 1 to 6 and added decisions 8 and 9.
-**Overall:** 0/8 PRs shipped.
+**Overall:** 6/8 PRs merged into `dev` on 2026-12-27. None is deployed yet; production follows `main`.
 
 | Slice | PR scope | Merge class | Status | SHA / PR |
 |---|---|---|---|---|
-| 1 | Ingestion metrics | Routine | 🚧 in review, code complete on `claude/ingestion-metrics` (stacked on the item-fetch branch) | [PR #218](https://github.com/scarson/hangar-bay/pull/218) |
-| 2 | Complete, consistent region sweeps | Review (data integrity) | 🚧 in review, code complete on `claude/consistent-region-sweeps` (stacked on Slice 1) | [PR #222](https://github.com/scarson/hangar-bay/pull/222) |
-| 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-deadlines` (stacked on Slice 2) | [PR #225](https://github.com/scarson/hangar-bay/pull/225) |
-| 4 | Shared rate-limit governor, and the failed-lookup fix | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-governor` (stacked on Slice 3) | [PR #227](https://github.com/scarson/hangar-bay/pull/227) |
-| 5a | Extract enrichment and lock code, no behaviour change | Routine | 🚧 code complete on `claude/extract-item-enrichment` (stacked on Slice 4) | not opened yet |
-| 5b-schema | Retry columns only: migration and model fields | Review (schema) | 🚧 code complete on `claude/item-fetch-retry-columns` (stacked on 5a); must be deployed before 5b is merged | not opened yet |
-| 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | 🚧 code complete on `claude/separate-discovery-and-enrichment` (stacked on 5b-schema). **Before it is merged:** deploy 5b-schema, and compare production's stage timings with the budgets (the slice's gate) | not opened yet |
+| 1 | Ingestion metrics | Routine | ✅ SHIPPED 2026-12-27 to `dev` | `9c19fcd`, [PR #218](https://github.com/scarson/hangar-bay/pull/218) |
+| 2 | Complete, consistent region sweeps | Review (data integrity) | ✅ SHIPPED 2026-12-27 to `dev` | `32158d6`, [PR #222](https://github.com/scarson/hangar-bay/pull/222) |
+| 3 | Attempt, request and run deadlines | Review (data integrity) | ✅ SHIPPED 2026-12-27 to `dev` | `54b8f43`, [PR #225](https://github.com/scarson/hangar-bay/pull/225) |
+| 4 | Shared rate-limit governor, and the failed-lookup fix | Review (data integrity) | ✅ SHIPPED 2026-12-27 to `dev` | `e6cfe47`, [PR #227](https://github.com/scarson/hangar-bay/pull/227) |
+| 5a | Extract enrichment and lock code, no behaviour change | Routine | ✅ SHIPPED 2026-12-27 to `dev` | `8bd2ce1`, [PR #231](https://github.com/scarson/hangar-bay/pull/231) |
+| 5b-schema | Retry columns only: migration and model fields | Review (schema) | ✅ SHIPPED 2026-12-27 to `dev`; must be deployed before 5b is merged | `51ceeb1`, [PR #232](https://github.com/scarson/hangar-bay/pull/232) |
+| 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | 🚧 code complete on `claude/separate-discovery-and-enrichment`. **Before it is merged:** deploy 5b-schema, and compare production's stage timings with the budgets (the slice's gate) | [PR #233](https://github.com/scarson/hangar-bay/pull/233), open |
 | 6 | `Expires`-driven discovery, explicit staleness setting | Review (`/ready` contract) | ⬜ after 5b | none |
 
 **Keep this table true.** On claim: set 🚧 with a UTC timestamp and branch. On ship: record the SHA and PR in a separate commit after the work. On deviation or discovery: add one line below and the detail in the slice. All slices edit the same two or three files, so they run one after another. Merge classes come from [git strategy, Merge authority](../../git-strategy.md#merge-authority). A Routine slice still waits for any open Review PR it overlaps.
@@ -150,7 +150,7 @@ Checked against the code at `bd96099`, not against the older documents.
 | Step 4: governor | Not shipped. `_wait_out_rate_limit_or_give_up` waits per request only; nothing reads `X-Esi-Error-Limit-*` |
 | Step 5: split jobs. Step 6: `Expires` scheduling | Not shipped. One job, one transaction, fixed 3600 s interval |
 | Step 7: Discord delivery | Separate track ("Plan C"), being built on a sibling branch |
-| Uncached, complete-or-raise item reads; `ESINotModifiedError` removal | In progress: [item-fetch integrity plan](../../plans/2026-09-05-ingestion-item-fetch-integrity-plan.md). **Must merge before Slice 1** |
+| Uncached, complete-or-raise item reads; `ESINotModifiedError` removal | Shipped in [PR #213](https://github.com/scarson/hangar-bay/pull/213) ([item-fetch integrity plan](../../plans/2026-09-05-ingestion-item-fetch-integrity-plan.md)) |
 | Ingestion metrics | Not shipped. `core/metrics.py` has a last-success gauge and a skipped-contract counter |
 | Handoff claim: queue scans need no new index | Confirmed, for a different reason. Couriers stay `PENDING_ITEMS` forever, so the status index is a poor fit, but `ix_contracts_date_expired` serves the query: 9 ms for 600,000 synthetic rows with 30,000 live, on a dev machine |
 

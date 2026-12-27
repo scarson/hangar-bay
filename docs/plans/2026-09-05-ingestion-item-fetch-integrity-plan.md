@@ -104,12 +104,12 @@ notes and commit messages.
      in the Deviations / Discoveries subsections below it — never above the table. -->
 
 **Plan review:** ✅ COMPLETED 2026-09-05 — 5 rounds, terminating round independent (cold read, GPT-6 Astra high)
-**Overall:** 0/2 phases shipped; 0 deferred. Both tasks are implemented on `claude/item-fetch-integrity`; the PR, its reviews and integration into `dev` remain.
+**Overall:** 2/2 phases shipped; 0 deferred. Merged into `dev` as `547cf3d` on 2026-12-27 ([PR #213](https://github.com/scarson/hangar-bay/pull/213)).
 
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
-| 1 — Complete uncached item reads | 🚧 In progress | — (branch commit `fae8172`, not yet integrated) | Task 1 implemented and verified; 1/1 tasks complete |
-| 2 — Actual 304 and failure boundaries | 🚧 In progress | — (branch commit `6bdd97c`, not yet integrated) | Task 2 implemented and verified; publication open |
+| 1 — Complete uncached item reads | ✅ SHIPPED 2026-12-27 | `fae8172`, merged in `547cf3d` | Task 1 implemented and verified; 1/1 tasks complete |
+| 2 — Actual 304 and failure boundaries | ✅ SHIPPED 2026-12-27 | `6bdd97c`, merged in `547cf3d` | Task 2 implemented and verified |
 
 ### Deviations
 
@@ -166,7 +166,7 @@ The worktree-local `--basetemp` avoids an observed host-temp permissions failure
 
 ## Phase 1 — Complete uncached item reads
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:32Z on branch `claude/item-fetch-integrity`. Implemented in `fae8172` (2026-12-22); full backend suite 898 passed, flake8 clean. Awaiting integration into `dev`.
+**Execution Status:** ✅ SHIPPED 2026-12-27 — claimed 2026-12-22T14:21:32Z on branch `claude/item-fetch-integrity`. Implemented in `fae8172` (2026-12-22); full backend suite 898 passed, flake8 clean. Merged into `dev` as `547cf3d`.
 
 ### Task 1: Return complete item pages without a cache dependency
 
@@ -322,7 +322,7 @@ Include the response request path in each message. Do not log bodies. No cache c
 
 ## Phase 2 — Actual 304 and failure boundaries
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:30:33Z on branch `claude/item-fetch-integrity`. Implemented in `6bdd97c` (2026-12-22); full backend suite 899 passed, flake8 clean. Awaiting PR review and integration into `dev`.
+**Execution Status:** ✅ SHIPPED 2026-12-27 — claimed 2026-12-22T14:30:33Z on branch `claude/item-fetch-integrity`. Implemented in `6bdd97c` (2026-12-22); full backend suite 899 passed, flake8 clean. Merged into `dev` as `547cf3d`.
 
 ### Task 2: Remove the unreachable exception and preserve real cached-region behavior
 
