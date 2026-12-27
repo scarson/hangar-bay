@@ -22,7 +22,7 @@ the function on request. Later, the job stores results in their own table so the
 
 | Phase | Ships | Status | Commits / PR |
 |---|---|---|---|
-| 1, first PR — Prices and rules (tasks 1.1–1.5) | Nothing visible; prices collected and measured in production | 🟨 Built, not merged. Memory beside a running ingestion, in task 1.4, is not measured | branch `claude/appraisal-prices` |
+| 1, first PR — Prices and rules (tasks 1.1–1.5) | Nothing visible; prices collected and measured in production | 🟨 In review, not merged. Memory beside a running ingestion, in task 1.4, is estimated from production figures, not measured | [#243, prices and rules](https://github.com/scarson/hangar-bay/pull/243) |
 | 1, second PR — Detail page (tasks 1.6–1.7) | A value or a reason on each contract's page | ⬜ Blocked on the first PR running in production for 72 hours | — |
 | 2 — List column | "vs Jita sell" on the ships view, not sortable | ⬜ Blocked on Phase 1 | — |
 | 3 — Audit | Evidence only | ⬜ Blocked on Phase 2 live for 7 days | — |
@@ -167,6 +167,8 @@ successful run updates existing rows (TEST-26); a write larger than one batch (T
 the pull; the movement count and its denominator; disabled by default.
 
 **Measure before merging:** peak memory of the container during a full pull with ingestion running.
+(Estimated on 2026-12-27: production held about 180 MB through hourly ingestion on the build of 6 August,
+and a pull adds 91 to 131 MB. Confirm on Render's graph after the first pull there.)
 The simulation added about 70 MB; stop and report if the total exceeds 400 MB of the starter
 instance's 512 MB. Confirm that instance size first.
 
