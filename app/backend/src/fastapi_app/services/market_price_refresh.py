@@ -1,20 +1,25 @@
 # ABOUTME: Hourly job that reads The Forge's sell orders from ESI and replaces the stored Jita prices.
 # ABOUTME: A pull either replaces every price in one transaction or changes nothing.
 import time
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import delete, func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from ..core.config import Settings
 from ..core.deadline import Deadline
 from ..core.esi_client_class import ESIClient
 from ..core.logging import get_logger, log_key_event
 from ..db import AsyncSessionLocal
+from ..models.contracts import Contract
 from ..models.market import MarketTypePrice
+from .appraisal import AppraisalStatus, ItemReason, appraise
+from .contract_service import live_item_bearing_contracts
 from .market_pricing import PriceLevel, SellOrderBook, TypeSupply
 
 slog = get_logger(__name__)
@@ -24,6 +29,12 @@ FORGE_REGION_ID = 10000002
 
 # The most of the refresh interval that a pull may take, so that it ends before the next one.
 MAX_PULL_SHARE_OF_INTERVAL = 0.75
+
+# Contracts appraised at a time, which limits how many are in memory at once.
+APPRAISAL_BATCH_SIZE = 500
+
+# The rules that can deny an item a price. An excluded rig is not one of them.
+_REJECTIONS = [reason for reason in ItemReason if reason is not ItemReason.RIG_NOT_COUNTED]
 
 
 class PullRejectedError(Exception):
@@ -62,6 +73,30 @@ class MarketPriceRefreshService:
             return
         log_key_event(
             slog, "market_price_refresh", success=True,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            **figures,
+        )
+        await self._report_appraisal_coverage(started_at)
+
+    async def _report_appraisal_coverage(self, prices_as_of: datetime) -> None:
+        """Log how the appraisal rules fare on every live ship contract. Never raises.
+
+        An observation about the prices just stored, so failing to take it is not a failure
+        of the refresh.
+        """
+        started = time.perf_counter()
+        try:
+            figures = await _measure_appraisal_coverage(prices_as_of, self._now())
+        except Exception as error:  # noqa: BLE001 — see the docstring
+            log_key_event(
+                slog, "market_appraisal_coverage", success=False,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                error_message=f"{type(error).__name__}: {error}",
+                exc_info=True,
+            )
+            return
+        log_key_event(
+            slog, "market_appraisal_coverage", success=True,
             duration_ms=(time.perf_counter() - started) * 1000,
             **figures,
         )
@@ -177,3 +212,70 @@ def _movement(
 
 def _moved(old_price: Decimal, new_price: Decimal) -> bool:
     return 100 * abs(new_price - old_price) > 2 * old_price
+
+
+async def _measure_appraisal_coverage(prices_as_of: datetime, now: datetime) -> dict[str, object]:
+    """Counts over live ship contracts: all, complete, comparable, and item rows per rejection."""
+    contracts = complete = comparable = 0
+    rejected: Counter[ItemReason] = Counter()
+    async with AsyncSessionLocal() as session:
+        async for batch in _live_ship_contracts(session):
+            prices = await _prices_of(
+                session, {item.type_id for contract in batch for item in contract.items}
+            )
+            for contract in batch:
+                result = appraise(
+                    contract=contract,
+                    items=contract.items,
+                    prices=prices,
+                    prices_as_of=prices_as_of,
+                    still_listed=True,  # the query selects no others
+                    now=now,
+                )
+                contracts += 1
+                complete += result.status is AppraisalStatus.COMPLETE
+                comparable += (
+                    result.ask_to_value is not None or result.buyout_to_value is not None
+                )
+                rejected.update(item.unpriced_reason for item in result.items.values())
+    return {
+        "contracts": contracts,
+        "complete": complete,
+        "comparable": comparable,
+        "rejected_rows": {reason.value: rejected[reason] for reason in _REJECTIONS},
+    }
+
+
+async def _live_ship_contracts(session: AsyncSession) -> AsyncIterator[Sequence[Contract]]:
+    """Every live ship contract with its items, a batch at a time."""
+    last_id = 0
+    while True:
+        batch = (
+            await session.scalars(
+                select(Contract)
+                .where(
+                    *live_item_bearing_contracts(),
+                    Contract.is_ship_contract.is_(True),
+                    Contract.contract_id > last_id,
+                )
+                .order_by(Contract.contract_id)
+                .limit(APPRAISAL_BATCH_SIZE)
+                .options(selectinload(Contract.items))
+            )
+        ).all()
+        if not batch:
+            return
+        last_id = batch[-1].contract_id
+        yield batch
+        session.expunge_all()
+
+
+async def _prices_of(
+    session: AsyncSession, type_ids: Iterable[int]
+) -> dict[int, MarketTypePrice]:
+    # Bound as one array, because a batch has no limit on its types and asyncpg has one on
+    # the values in a statement.
+    rows = await session.scalars(
+        select(MarketTypePrice).where(MarketTypePrice.type_id == func.any(list(type_ids)))
+    )
+    return {row.type_id: row for row in rows}

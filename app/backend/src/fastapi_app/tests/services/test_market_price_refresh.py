@@ -15,7 +15,7 @@ import fastapi_app.services.market_price_refresh as refresh_mod
 from fastapi_app.core.config import Settings, settings
 from fastapi_app.core.esi_client_class import ESIClient
 from fastapi_app.core.scheduler import add_market_price_refresh_job, create_scheduler
-from fastapi_app.models import MarketTypePrice
+from fastapi_app.models import Contract, ContractItem, MarketTypePrice
 from fastapi_app.services.market_price_refresh import MarketPriceRefreshService
 from fastapi_app.services.scheduled_jobs import run_market_price_refresh_job
 from fastapi_app.tests.clock_double import Clock
@@ -324,6 +324,103 @@ async def test_movement_counts_types_whose_cheapest_unit_moved_over_two_percent(
     world.market.sell({1: 102, 2: 98, 3: 102.01, 4: 97.99, 6: 500})
     second = await world.refresh()
     assert (second["types_moved"], second["types_compared"]) == (2, 4)
+
+
+# --- how the appraisal rules fare on live contracts -------------------------------
+
+
+def _ship_contract(contract_id: int, *items: dict, **overrides) -> Contract:
+    fields = {
+        "contract_id": contract_id, "type": "item_exchange", "status": "unknown",
+        "issuer_id": 1, "issuer_corporation_id": 1, "for_corporation": False,
+        "collateral": 0, "price": 100, "start_location_region_id": 10000002,
+        "date_issued": NOW - timedelta(days=1), "date_expired": NOW + timedelta(days=3650),
+        "last_seen_at": NOW, "is_ship_contract": True, "item_processing_status": "COMPLETED",
+    }
+    rows = [
+        ContractItem(
+            record_id=contract_id * 10 + number,
+            **{
+                "quantity": 1, "is_included": True, "is_singleton": False,
+                "category_id": 6, "group_id": 25, "market_group_id": 1,
+            } | item,
+        )
+        for number, item in enumerate(items)
+    ]
+    return Contract(**fields | overrides, items=rows)
+
+
+async def _refresh_with(world: _World, contracts: list[Contract]) -> dict:
+    """Store the contracts, refresh, and return the event about the appraisal rules."""
+    async with world.sessions() as session:
+        session.add_all(contracts)
+        await session.commit()
+    world.market.pages = [[_order(587, 100, 20) for _ in range(5)] + [_order(588, 100, 20)]]
+    world.market.averages = [{"type_id": 587, "average_price": 100}]
+    with capture_logs() as logs:
+        await world.service.run_refresh()
+    assert [log["success"] for log in logs if log.get("event_name") == "market_price_refresh"] == [
+        True
+    ]
+    events = [log for log in logs if log.get("event_name") == "market_appraisal_coverage"]
+    assert len(events) == 1, logs
+    return events[0]
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_reports_what_the_rules_make_of_live_ship_contracts(world):
+    hull = {"type_id": 587}
+    copy = {"type_id": 691, "category_id": 9, "is_blueprint_copy": True}
+    abyssal = {"type_id": 47408, "category_id": 7, "market_group_id": None}
+    event = await _refresh_with(world, [
+        _ship_contract(1, hull),
+        _ship_contract(2, hull, type="auction", buyout=120),
+        _ship_contract(3, hull, {"type_id": 44992, "is_included": False}),
+        _ship_contract(4, hull, copy, copy, abyssal),
+        _ship_contract(5, {"type_id": 588}),
+        _ship_contract(6, {"type_id": 999}),
+        # Left out: expired, sold, and not a ship contract.
+        _ship_contract(7, hull, date_expired=NOW - timedelta(days=300)),
+        _ship_contract(8, hull, last_seen_at=NOW - timedelta(hours=2)),
+        _ship_contract(9, hull, is_ship_contract=False),
+    ])
+    assert event["success"] is True
+    assert (event["contracts"], event["complete"], event["comparable"]) == (6, 3, 2)
+    assert event["rejected_rows"] == {
+        "blueprint": 2, "not_on_market": 1, "no_jita_sell_orders": 1, "thin_market": 1,
+        "price_disputed": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_every_live_ship_contract_is_measured_when_they_fill_several_batches(
+    world, monkeypatch
+):
+    monkeypatch.setattr(refresh_mod, "APPRAISAL_BATCH_SIZE", 2)
+    event = await _refresh_with(
+        world, [_ship_contract(number, {"type_id": 587}) for number in range(1, 6)]
+    )
+    assert (event["contracts"], event["complete"]) == (5, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_measurement_does_not_fail_the_refresh(world, monkeypatch):
+    def broken(**_):
+        raise RuntimeError("simulated rule failure")
+
+    monkeypatch.setattr(refresh_mod, "appraise", broken)
+    event = await _refresh_with(world, [_ship_contract(1, {"type_id": 587})])
+    assert event["success"] is False
+    assert event["error_message"] == "RuntimeError: simulated rule failure"
+    assert set(await world.prices()) == {587, 588}
+
+
+@pytest.mark.asyncio
+async def test_a_discarded_pull_measures_nothing(world):
+    world.market.answers["averages"] = httpx.Response(500)
+    with capture_logs() as logs:
+        await world.service.run_refresh()
+    assert not [log for log in logs if log.get("event_name") == "market_appraisal_coverage"]
 
 
 # --- when it runs ---------------------------------------------------------------
