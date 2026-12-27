@@ -22,17 +22,35 @@ the function on request. Later, the job stores results in their own table so the
 
 | Phase | Ships | Status | Commits / PR |
 |---|---|---|---|
-| 1, first PR — Prices and rules (tasks 1.1–1.5) | Nothing visible; prices collected and measured in production | ⬜ Ready to start. The spec's decisions were settled on 2026-12-27 | — |
+| 1, first PR — Prices and rules (tasks 1.1–1.5) | Nothing visible; prices collected and measured in production | 🟨 Built, not merged. The memory measurement in task 1.4 is still owed | branch `claude/appraisal-prices` |
 | 1, second PR — Detail page (tasks 1.6–1.7) | A value or a reason on each contract's page | ⬜ Blocked on the first PR running in production for 72 hours | — |
 | 2 — List column | "vs Jita sell" on the ships view, not sortable | ⬜ Blocked on Phase 1 | — |
 | 3 — Audit | Evidence only | ⬜ Blocked on Phase 2 live for 7 days | — |
 | 4 — Sort and filter | Sort by the gap, filter by it, ships only | ⬜ Blocked on the audit | — |
 
 ### Deviations
-- _None yet._
+- **Task 1.3, 2026-12-27.** The ESI client gained deadlines and a shared rate-limit governor after
+  this plan was written. The order fetch is named `get_region_sell_orders_page` because it asks for
+  sell orders only. The refresh has an `ESIClient` of its own, since a client holds its job's deadline.
+- **Task 1.4, 2026-12-27.** "Stop at a 420 or 429" is a client whose `rate_limit_wait_budget` is 0. It
+  also ends a pull that the governor would hold back. Market routes use the governor's discovery lane:
+  in the enrichment lane, item errors caused by ingestion could end a pull that ESI never refused.
+- **Task 1.4, 2026-12-27.** Two rules were added. A pull may take at most three quarters of the
+  interval (pitfall ESI-9, httpx timeouts do not limit a whole call). An empty averages list discards
+  the pull, because it would make every price `price_disputed`.
+- **Task 1.4, 2026-12-27.** Only the first run of a process is skipped for prices under an hour old.
+  Applied to every run, the check would skip every second one.
 
 ### Discoveries
-- _None yet._
+- **2026-12-27, live probe.** Asking for `order_type=sell` gives 293 pages. The 426 in the spec counts
+  buy orders too. A page costs 2 tokens of 12,000 per 15 minutes, so a pull uses about 5%.
+- **2026-12-27, live probe.** `/markets/{region_id}/orders/` sends `X-Ratelimit-*` headers and no error
+  budget. The governor logs its token-bucket warning for this route once per process; that is expected.
+  `/markets/prices/` still reports the shared error budget.
+- **2026-12-27, from ESI.** 17 groups of the Module category have a name starting "Rig ". They are
+  `RIG_GROUP_IDS` in `services/appraisal.py`. "Rig Anchor" and "Rig Synchronizer" were checked by type
+  and do fill a rig slot. The IDs came from ESI because production did not serve
+  `/contracts/taxonomy` yet.
 
 **Keep this current.** Update the table when a phase starts, ships (commit and PR) or is deferred
 (reason and what unblocks it). Record any departure from the plan under Deviations and in the
@@ -98,10 +116,11 @@ unchanged.
 
 **Files:** modify `core/esi_client_class.py`; extend its tests
 
-- `get_region_orders_page(region_id, page)` returns the page and the page count.
+- `get_region_sell_orders_page(region_id, page)` returns the page and the page count.
 - `get_market_prices()` returns ESI's averages.
 - Both use the existing retry and version-prefix conventions and **must not write to Valkey**. Test
-  that against the fake Redis: zero keys after a fetch.
+  that no cache operation happens during a fetch.
+- Both parse prices as `Decimal` from the response body, and raise on anything but a 200 with a list.
 - Do not reuse `get_esi_data_with_etag_caching`: it caches every page (spec §6) and appends `?page=`
   itself, so it cannot carry `order_type`.
 - Add both routes to `tools/esi_spec_monitor/manifest.py` and regenerate its snapshot.
@@ -115,7 +134,11 @@ unchanged.
   `MARKET_PRICE_REFRESH_INTERVAL_SECONDS` (3600).
 - `max_instances=1`. No Valkey lock: production runs one worker (DEPLOY-2) and each write is a
   complete replacement.
-- First run 5 minutes after boot, skipped if stored prices are under an hour old.
+- First run 5 minutes after boot, skipped if stored prices are under an hour old. Later runs are never
+  skipped for that reason.
+- The job has its own `ESIClient`, sharing the process's `EsiGovernor`, with `rate_limit_wait_budget=0`
+  so that the first 420 or 429 ends the pull. Its deadline is three quarters of the interval.
+- Take the page total from the page just read, because ESI rebuilds the book during a pull.
 - Start with one page at a time. Add concurrency (at most 4) only if a full pull takes over 15
   minutes in production.
 - Log pages, orders kept, types priced, duration and outcome. Log a discarded pull at ERROR.
@@ -143,8 +166,8 @@ table is empty, so "prices never loaded" and "nobody sells this" stay different.
 result of `still_listed_by_esi()`, which the caller evaluates in its query.
 
 - Blueprints: `is_blueprint_copy`, or category "Blueprint". Rigs: category "Module" with a group
-  name starting "Rig ". Look both up in `esi_taxonomy_cache` and write the resulting IDs into the
-  module as named constants. Only group 773, "Rig Armor", has been confirmed so far.
+  name starting "Rig ". The IDs are named constants in the module; Discoveries says how the rig groups
+  were found.
 - Add up offered quantities per type across rows first. The fill, the supply check and the price band
   all use that total, and every row of the type gets the same unit price.
 - The supply check is 4 × quantity ≤ units on sale. Do not test against the retained depth, which is
