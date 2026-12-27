@@ -133,6 +133,30 @@ test.describe('responsive filter-rail disclosure', () => {
     ])
   })
 
+  test('mobile: Edit search opens the closed rail and puts the cursor in the search field', async ({
+    page,
+  }) => {
+    test.skip(!isMobile(), 'the Filters disclosure only exists below the lg breakpoint')
+    await interceptCurrentUser(page, { status: 401 })
+    const calls = await interceptContractList(page, pageOf(SEVEN_SHIPS))
+    await page.goto(`/contracts?search=${'a'.repeat(101)}`)
+    await expect(page.getByRole('alert')).toContainText('Search must be 100 characters or fewer.')
+    await expect(filtersButton(page)).toHaveAttribute('aria-expanded', 'false')
+
+    // The rail is display:none until this click, and a hidden field refuses
+    // focus, so only a real browser can show that opening it comes first.
+    await page.getByRole('button', { name: 'Edit search' }).click()
+
+    await expect(filtersButton(page)).toHaveAttribute('aria-expanded', 'true')
+    const searchField = page.getByRole('searchbox', { name: 'Search' })
+    await expect(searchField).toBeFocused()
+    expect(calls).toEqual([])
+
+    await searchField.fill('raven')
+    await expect(rowLinks(page).first()).toHaveText('Revelation')
+    expect(calls.map((call) => call.params.get('search'))).toEqual(['raven'])
+  })
+
   test('desktop: no disclosure button exists and the filter rail is a permanent column', async ({
     page,
   }) => {

@@ -1,6 +1,6 @@
 import asyncio
 import time
-from sqlalchemy import and_, case, func, or_, text
+from sqlalchemy import String, and_, case, cast, func, literal, or_, text
 from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -38,6 +38,60 @@ logger = get_logger(__name__)
 # without colliding with the outer query's own reference to it.
 _ContractWatermark = aliased(Contract)
 
+# Every character str.strip() removes, for trimming titles in SQL the way
+# _primary_label trims them in Python. btrim() alone removes only spaces.
+_TITLE_WHITESPACE = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _primary_label_sort_key():
+    """The headline _primary_label displays, as an expression the database can order by.
+
+    Restates that function's selection rule because rows have to be ordered before a
+    page of them is loaded. The two must agree row for row; the parity tests in
+    tests/services/test_contract_service.py hold them together.
+
+    The item is found through its own alias, correlated to the contract alone, so a
+    search or type filter that joins the items table decides which contracts are
+    listed and never which item names them.
+    """
+    item = aliased(ContractItem, name="headline_item")
+    item_name = (
+        select(item.type_name)
+        .where(
+            item.contract_id == Contract.contract_id,
+            item.is_included.is_(True),
+            item.type_name.is_not(None),
+            item.type_name != "",
+        )
+        .order_by(
+            case((item.category == "ship", 0), else_=1),
+            item.record_id.asc(),
+        )
+        .limit(1)
+        .correlate(Contract)
+        .scalar_subquery()
+    )
+    title = func.nullif(func.btrim(Contract.title, _TITLE_WHITESPACE), "")
+    untitled = case(
+        (
+            Contract.type == ContractType.courier.value,
+            case(
+                (
+                    func.nullif(Contract.end_location_name, "").is_not(None),
+                    literal("Courier to ") + Contract.end_location_name,
+                ),
+                else_=literal("Courier"),
+            ),
+        ),
+        else_=literal("Contract ") + cast(Contract.contract_id, String),
+    )
+    return func.coalesce(item_name, title, untitled)
+
+
 # This SORT_MAP is a critical security feature. It prevents arbitrary column sorting
 # by mapping API-facing sort keys to the actual, safe SQLAlchemy model columns.
 SORT_MAP = {
@@ -46,8 +100,8 @@ SORT_MAP = {
     SortableContractFields.price: Contract.price,
     SortableContractFields.collateral: Contract.collateral,
     SortableContractFields.volume: Contract.volume,
-    # Note: Sorting by ship_name joins the items table.
-    SortableContractFields.ship_name: ContractItem.type_name,
+    # The Name column shows the headline, so that is what it sorts by.
+    SortableContractFields.ship_name: _primary_label_sort_key(),
     SortableContractFields.buyout: Contract.buyout,
     SortableContractFields.days_to_complete: Contract.days_to_complete,
     # Computed in SQL so the ratio sorts without loading the corpus into the
@@ -58,21 +112,18 @@ SORT_MAP = {
 }
 
 # Sorts whose column can be NULL: buyout belongs to auctions, days_to_complete
-# to couriers, the ratio needs both a reward and a volume, volume and price are
-# nullable columns (ESI marks both optional on the public route), and ship_name
-# resolves to ContractItem.type_name across an outer join, so an item-less
-# contract has no name at all. A missing value is not a low one — a contract
-# with no reward per m3 must not lead the best-value sort, and one with no
-# asking price is not the cheapest thing on the board — so NULL goes to the end
-# whichever way the sort runs. The remaining three sorts (date_issued,
-# date_expired, collateral) are non-null columns and keep their existing order
-# expressions.
+# to couriers, the ratio needs both a reward and a volume, and volume and price
+# are nullable columns (ESI marks both optional on the public route). A missing
+# value is not a low one — a contract with no reward per m3 must not lead the
+# best-value sort, and one with no asking price is not the cheapest thing on the
+# board — so NULL goes to the end whichever way the sort runs. The remaining
+# sorts have no NULL to place: date_issued, date_expired and collateral are
+# non-null columns, and every contract has a headline for ship_name.
 NULLABLE_SORTS = frozenset({
     SortableContractFields.buyout,
     SortableContractFields.days_to_complete,
     SortableContractFields.reward_per_volume,
     SortableContractFields.volume,
-    SortableContractFields.ship_name,
     SortableContractFields.price,
 })
 
@@ -80,19 +131,15 @@ NULLABLE_SORTS = frozenset({
 def _needs_item_join(filters: ContractFilters) -> bool:
     """
     Determine if a JOIN on the ContractItem table is necessary. A join is
-    required if we need to filter or sort on item attributes.
+    required if we need to filter on item attributes row by row.
     """
-    return bool(
-        filters.search
-        or filters.type_ids
-        # Add sorting by ship name to the condition
-        or filters.sort_by == SortableContractFields.ship_name
-    )
+    return bool(filters.search or filters.type_ids)
     # is_bpc, the runs/ME/TE ranges, and the category/group family are deliberately
     # absent: each asks a question about the contract as a whole ("does it hold an
     # item like this?"), which a correlated EXISTS answers without multiplying rows.
     # See _has_blueprint_copy_item, _offered_item_range_exists, and the taxonomy
-    # clause in _apply_item_filters.
+    # clause in _apply_item_filters. The ship_name sort is absent for the same reason:
+    # _primary_label_sort_key reads its one item through a correlated subquery.
 
 
 def still_listed_by_esi():
@@ -596,9 +643,15 @@ async def _fetch_page_joined(
     # Ordering uses an aggregate of the sort column (min/max picks
     # the sort-direction-appropriate representative when a contract
     # has multiple items) with contract_id as a deterministic
-    # tiebreaker.
-    sort_aggregate = func.max(sort_column) if descending else func.min(sort_column)
-    order_expr = sort_aggregate.desc() if descending else sort_aggregate.asc()
+    # tiebreaker. The ship_name headline is one value per contract already
+    # and depends on nothing but the grouping key, so it is ordered as it
+    # stands: inside an aggregate it would be looked up again for every
+    # joined item row.
+    if filters.sort_by == SortableContractFields.ship_name:
+        sort_value = sort_column
+    else:
+        sort_value = func.max(sort_column) if descending else func.min(sort_column)
+    order_expr = sort_value.desc() if descending else sort_value.asc()
     if filters.sort_by in NULLABLE_SORTS:
         order_expr = order_expr.nulls_last()
     id_query = (
