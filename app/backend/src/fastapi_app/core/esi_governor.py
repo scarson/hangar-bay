@@ -17,6 +17,7 @@ class Lane(StrEnum):
     INTERACTIVE = "interactive"
     DISCOVERY = "discovery"
     ENRICHMENT = "enrichment"
+    MARKET = "market"
 
 
 # Each lane's series exists from startup because increase() cannot see the first jump of
@@ -34,7 +35,10 @@ for _lane in Lane:
 # discovery needs more than 10. A floor of 18 would do; 2 are spare for user requests that
 # fail meanwhile. The first 8 lookups of a window are not covered, because none has failed
 # yet when they are sent.
-ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20}
+# Market prices are the least urgent, so they stop no later than enrichment does.
+ERROR_BUDGET_FLOOR = {
+    Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20, Lane.MARKET: 20,
+}
 
 # Enrichment also stops once its own requests have caused this many errors in a window. With
 # its lookups in flight it can reach 19 + 8 = 27. The other 73 are for user requests,
@@ -45,6 +49,11 @@ ENRICHMENT_ERROR_ALLOWANCE = 20
 ERROR_WINDOW_SECONDS = 60.0
 
 _ENRICHMENT_ROUTES = frozenset({"contract_items", "universe_static"})
+_MARKET_ROUTES = frozenset({"market_orders", "market_prices"})
+
+# Routes known to use ESI's other kind of rate limit. At 2 tokens a page, an hourly read of
+# the order book uses about 600 of the 12,000 allowed every 15 minutes, so it needs no pacing.
+_TOKEN_BUCKET_ROUTES = frozenset({"market_orders"})
 
 
 def lane_for(route: str, caller: str) -> Lane:
@@ -53,6 +62,8 @@ def lane_for(route: str, caller: str) -> Lane:
         return Lane.INTERACTIVE
     if route in _ENRICHMENT_ROUTES:
         return Lane.ENRICHMENT
+    if route in _MARKET_ROUTES:
+        return Lane.MARKET
     return Lane.DISCOVERY
 
 
@@ -88,7 +99,7 @@ class EsiGovernor:
         self._own_errors_expire = clock()
         self._all_blocked_until = clock()
         self._route_blocked_until: dict[str, float] = {}
-        self._token_bucket_routes: set[str] = set()
+        self._token_bucket_routes = set(_TOKEN_BUCKET_ROUTES)
 
     def wait_needed(self, lane: Lane, route: str) -> float:
         """Seconds until this lane may send a request to this route; 0.0 means now."""

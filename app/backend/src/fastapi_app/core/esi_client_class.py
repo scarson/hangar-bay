@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import re
+from decimal import Decimal
 from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
 from datetime import datetime, timezone
@@ -57,6 +58,8 @@ _ESI_ROUTES = (
     ("region_contracts", re.compile(r"^(?:/v\d+)?/contracts/public/")),
     ("universe_static", re.compile(r"^(?:/v\d+)?/universe/(?:types|groups|categories|stations)/")),
     ("universe_resolve", re.compile(r"^(?:/v\d+)?/universe/(?:names|ids)/")),
+    ("market_prices", re.compile(r"^(?:/v\d+)?/markets/prices/")),
+    ("market_orders", re.compile(r"^(?:/v\d+)?/markets/\d+/orders/")),
 )
 
 
@@ -559,25 +562,58 @@ class ESIClient:
             raise ESIRequestFailedError(200, f"Repeated item records for {path}")
         return items
 
-    def _read_page(
-        self, response: httpx.Response, kind: str
+    async def get_region_orders_page(
+        self, region_id: int, page: int
     ) -> tuple[list[dict[str, Any]], int]:
-        """One page's rows and the page total it advertises. `kind` names it in errors.
+        """One page of a region's market sell orders, and how many pages there are.
 
-        ESI does not document X-Pages as required, so failing without it is this
-        client's own policy: completeness cannot be established any other way.
+        Prices are Decimal, except whole numbers, which are int. Nothing is cached: the
+        whole book is several times the size of the cache. A page past the end is a 404,
+        which can happen to one that existed a moment earlier, because ESI rebuilds the
+        list every five minutes.
         """
+        response = await self._get_with_transient_retry(
+            f"/v1/markets/{region_id}/orders/?order_type=sell&page={page}"
+        )
+        return self._read_page(response, "market order", parse_float=Decimal)
+
+    async def get_market_prices(self) -> dict[int, Decimal]:
+        """ESI's average price of each type that has one. Nothing is cached."""
+        response = await self._get_with_transient_retry("/v1/markets/prices/")
+        rows = self._read_rows(response, "market price", parse_float=Decimal)
+        return {
+            row["type_id"]: Decimal(row["average_price"])
+            for row in rows
+            if row.get("average_price") is not None
+        }
+
+    def _read_rows(
+        self, response: httpx.Response, kind: str, **json_options: Any
+    ) -> list[dict[str, Any]]:
+        """The rows of a list response, or raises. `kind` names it in errors."""
         path = response.request.url.raw_path.decode("ascii")
         if response.status_code != 200:
             raise ESIRequestFailedError(
                 response.status_code, f"Unexpected {kind} response for {path}"
             )
         try:
-            payload = response.json()
+            payload = response.json(**json_options)
         except ValueError as exc:
             raise ESIRequestFailedError(200, f"Invalid {kind} JSON for {path}") from exc
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
             raise ESIRequestFailedError(200, f"Invalid {kind} array for {path}")
+        return payload
+
+    def _read_page(
+        self, response: httpx.Response, kind: str, **json_options: Any
+    ) -> tuple[list[dict[str, Any]], int]:
+        """One page's rows and the page total it advertises. `kind` names it in errors.
+
+        ESI does not document X-Pages as required, so failing without it is this
+        client's own policy: completeness cannot be established any other way.
+        """
+        payload = self._read_rows(response, kind, **json_options)
+        path = response.request.url.raw_path.decode("ascii")
         try:
             total_pages = int(response.headers.get("X-Pages"))
         except (TypeError, ValueError) as exc:

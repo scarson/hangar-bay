@@ -209,6 +209,33 @@ MANIFEST: tuple[Endpoint, ...] = (
         },
     ),
     Endpoint(
+        spec_path="/markets/{region_id}/orders",
+        method="get",
+        call_path="/v1/markets/{region_id}/orders/",
+        caller="core/esi_client_class.py ESIClient.get_region_orders_page",
+        consumed_fields={
+            "order_id": "market_pricing.SellOrderBook.add_page -> ignores an order that arrives on two pages",
+            "type_id": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.type_id (primary key)",
+            "location_id": "market_pricing.SellOrderBook.add_page -> keeps only orders at Jita 4-4",
+            "is_buy_order": "market_pricing.SellOrderBook.add_page -> keeps only sell orders",
+            "price": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.sell_levels",
+            "volume_remain": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.sell_levels and sell_volume",
+        },
+        consumed_response_headers={
+            "X-Pages": "core/esi_client_class.py ESIClient.get_region_orders_page / _read_page",
+        },
+    ),
+    Endpoint(
+        spec_path="/markets/prices",
+        method="get",
+        call_path="/v1/markets/prices/",
+        caller="core/esi_client_class.py ESIClient.get_market_prices",
+        consumed_fields={
+            "type_id": "esi_client_class.get_market_prices -> the type->average map key",
+            "average_price": "esi_client_class.get_market_prices -> MarketTypePrice.average_price, the limit that rejects a manipulated order book",
+        },
+    ),
+    Endpoint(
         spec_path="/universe/regions",
         method="get",
         call_path="/v1/universe/regions/",

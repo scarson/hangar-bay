@@ -21,6 +21,8 @@ back from the Prometheus registry. The region-sweep section scripts the exact pa
 serves, in order, because what matters there is which generation each one came from.
 The deadline section moves a clock by hand, so its waits and time limits cost nothing.
 The error-budget section does the same for a client that shares a rate-limit governor.
+The market section answers with literal JSON text, because a price must reach the caller
+as the digits ESI sent.
 """
 
 import asyncio
@@ -28,6 +30,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from email.utils import format_datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1241,7 +1244,8 @@ async def test_an_item_page_recovers_within_the_retry_budget():
 
 ESI_REQUESTS = "hangar_bay_esi_requests_total"
 ESI_ROUTES = {
-    "contract_items", "region_contracts", "universe_static", "universe_resolve", "other",
+    "contract_items", "region_contracts", "universe_static", "universe_resolve",
+    "market_orders", "market_prices", "other",
 }
 ESI_OUTCOMES = {
     "ok", "not_modified", "client_error", "rate_limited", "server_error", "network_error",
@@ -1397,6 +1401,8 @@ ID_IN_PATH = 60003760
         (lambda c: c.get_universe_station(ID_IN_PATH), "universe_static"),
         (lambda c: c.resolve_ids_to_names([ID_IN_PATH]), "universe_resolve"),
         (lambda c: c.resolve_names(["Rifter"]), "universe_resolve"),
+        (lambda c: c.get_region_orders_page(ID_IN_PATH, 1), "market_orders"),
+        (lambda c: c.get_market_prices(), "market_prices"),
         (lambda c: c.get_esi_data_with_etag_caching(f"/v1/killmails/{ID_IN_PATH}/"), "other"),
     ],
 )
@@ -1406,7 +1412,7 @@ async def test_route_label_never_contains_an_id(call, route):
 
     def respond(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path.startswith("/v1/contracts/") or path.startswith("/v1/killmails/"):
+        if path.startswith(("/v1/contracts/", "/v1/killmails/", "/v1/markets/")):
             row = {**ITEM_ROWS[0], "contract_id": ITEM_CONTRACT_ID}
             return httpx.Response(200, json=[row], headers={"X-Pages": "1"})
         return httpx.Response(200, json=[] if path == "/v3/universe/names/" else {"name": "x"})
@@ -2130,7 +2136,7 @@ def governed(monkeypatch):
 
 async def test_every_lane_has_a_wait_series_from_startup():
     """increase() cannot see the first jump of a series that appears holding a value."""
-    assert set(_governor_waited()) == {"interactive", "discovery", "enrichment"}
+    assert set(_governor_waited()) == {"interactive", "discovery", "enrichment", "market"}
 
 
 async def test_a_client_waits_for_the_window_to_end_before_its_next_request(governed, caplog):
@@ -2381,3 +2387,96 @@ async def test_a_cached_object_needs_no_budget(governed):
         assert await client.get_universe_type(587) == TYPE_PAYLOAD
 
     assert governed.slept == []
+
+
+# --- market orders and average prices ----------------------------------------
+# The order book is several times the size of the whole cache, so nothing here may be
+# stored in it: that would evict user sessions (pitfall DEPLOY-3).
+
+ORDERS_BODY = (
+    '[{"order_id": 7460618240, "type_id": 587, "location_id": 60003760,'
+    ' "is_buy_order": false, "price": 1234567890123.45, "volume_remain": 5}]'
+)
+
+
+def _json_body(body: str, **headers: str) -> httpx.Response:
+    return httpx.Response(200, content=body, headers=headers)
+
+
+async def test_an_orders_page_asks_for_sell_orders_and_reports_the_page_total():
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return _json_body(ORDERS_BODY, **{"X-Pages": "293"})
+
+    async with _client_over(respond) as client:
+        orders, total_pages = await client.get_region_orders_page(10000002, 7)
+        assert client.redis_client.ops == []
+
+    assert requests == [
+        "https://esi.evetech.net/v1/markets/10000002/orders/?order_type=sell&page=7"
+    ]
+    assert total_pages == 293
+    assert [order["order_id"] for order in orders] == [7460618240]
+
+
+async def test_order_prices_keep_every_digit_esi_sent():
+    """0.1 and 1234567890123.45 have no exact binary form, so a float would alter them."""
+    async with _client_over(lambda r: _json_body(ORDERS_BODY, **{"X-Pages": "1"})) as client:
+        orders, _ = await client.get_region_orders_page(10000002, 1)
+
+    assert isinstance(orders[0]["price"], Decimal)
+    assert orders[0]["price"] == Decimal("1234567890123.45")
+
+
+@pytest.mark.parametrize(
+    "response, status",
+    [
+        pytest.param(httpx.Response(404, json={"error": "gone"}), 404, id="past-the-end"),
+        pytest.param(httpx.Response(200, json=[]), 200, id="no-page-total"),
+        pytest.param(_json_body("{}", **{"X-Pages": "1"}), 200, id="not-a-list"),
+        pytest.param(_json_body("[", **{"X-Pages": "1"}), 200, id="not-json"),
+    ],
+)
+async def test_an_unusable_orders_page_raises(response, status):
+    async with _client_over(lambda request: response) as client:
+        with pytest.raises(ESIRequestFailedError) as excinfo:
+            await client.get_region_orders_page(10000002, 2)
+    assert excinfo.value.status_code == status
+
+
+async def test_market_prices_are_the_averages_by_type():
+    """ESI leaves average_price out for a type it has none for. That is not a price of 0."""
+    requests = []
+    body = (
+        '[{"type_id": 587, "adjusted_price": 1.5, "average_price": 450000.1},'
+        ' {"type_id": 34, "average_price": 5},'
+        ' {"type_id": 999, "adjusted_price": 2.0}]'
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return _json_body(body)
+
+    async with _client_over(respond) as client:
+        prices = await client.get_market_prices()
+        assert client.redis_client.ops == []
+
+    assert requests == ["https://esi.evetech.net/v1/markets/prices/"]
+    assert prices == {587: Decimal("450000.1"), 34: Decimal("5")}
+    assert all(isinstance(price, Decimal) for price in prices.values())
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(httpx.Response(404, json={"error": "gone"}), id="client-error"),
+        pytest.param(_json_body("{}"), id="not-a-list"),
+        pytest.param(_json_body("["), id="not-json"),
+    ],
+)
+async def test_unusable_market_prices_raise(response):
+    async with _client_over(lambda request: response) as client:
+        with pytest.raises(ESIRequestFailedError):
+            await client.get_market_prices()

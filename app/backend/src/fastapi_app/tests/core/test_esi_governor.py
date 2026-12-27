@@ -46,7 +46,7 @@ def _waits(governor: EsiGovernor, route: str = "contract_items") -> dict[str, fl
     return {lane.value: governor.wait_needed(lane, route) for lane in Lane}
 
 
-NO_WAITS = {"interactive": 0.0, "discovery": 0.0, "enrichment": 0.0}
+NO_WAITS = {"interactive": 0.0, "discovery": 0.0, "enrichment": 0.0, "market": 0.0}
 
 
 def _fail(
@@ -69,6 +69,8 @@ def _fail(
         ("other", "ingestion", Lane.DISCOVERY),
         ("contract_items", "ingestion", Lane.ENRICHMENT),
         ("universe_static", "ingestion", Lane.ENRICHMENT),
+        ("market_orders", "market", Lane.MARKET),
+        ("market_prices", "market", Lane.MARKET),
         ("universe_static", "request", Lane.INTERACTIVE),
         ("universe_resolve", "request", Lane.INTERACTIVE),
     ],
@@ -119,12 +121,12 @@ def test_a_mock_response_never_blocks(governor: EsiGovernor):
     [
         (100, []),
         (21, []),
-        (20, ["enrichment"]),
-        (11, ["enrichment"]),
-        (10, ["enrichment", "discovery"]),
-        (6, ["enrichment", "discovery"]),
-        (5, ["enrichment", "discovery", "interactive"]),
-        (0, ["enrichment", "discovery", "interactive"]),
+        (20, ["market", "enrichment"]),
+        (11, ["market", "enrichment"]),
+        (10, ["market", "enrichment", "discovery"]),
+        (6, ["market", "enrichment", "discovery"]),
+        (5, ["market", "enrichment", "discovery", "interactive"]),
+        (0, ["market", "enrichment", "discovery", "interactive"]),
     ],
 )
 def test_enrichment_yields_before_discovery(governor: EsiGovernor, remain, held):
@@ -423,3 +425,16 @@ def test_the_first_token_bucket_header_is_logged_once(governor: EsiGovernor, cap
             "Requests to it are not paced for that.",
         ),
     ]
+
+
+def test_failed_market_requests_hold_back_only_market_requests(governor: EsiGovernor):
+    """Prices are the least urgent thing asked of ESI, so contracts never wait for them."""
+    _fail(governor, 25, _budget("1", "30"), lanes=[Lane.MARKET])
+    assert _waits(governor) == NO_WAITS | {"market": 30.0}
+
+
+def test_the_token_bucket_of_market_orders_is_expected(governor: EsiGovernor, caplog):
+    """ESI has always limited that route this way, so there is no change to report."""
+    with caplog.at_level(logging.INFO):
+        governor.observe(Lane.MARKET, "market_orders", 200, {"X-Ratelimit-Limit": "12000/15m"})
+    assert caplog.records == []
