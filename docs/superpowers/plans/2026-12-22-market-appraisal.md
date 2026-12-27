@@ -29,7 +29,23 @@ the function on request. Later, the job stores results in their own table so the
 | 4 — Sort and filter | Sort by the gap, filter by it, ships only | ⬜ Blocked on the audit | — |
 
 ### Deviations
-- _None yet._
+- **Task 1.3, sell orders only.** The pull asks ESI for sell orders (`order_type=sell`), not the whole
+  book. On 2026-12-27 that was 293 pages instead of 428, and buy orders were never used.
+- **Task 1.3, a rate-limit lane of its own.** Market requests get a new lowest-priority lane in
+  `EsiGovernor`, so that their errors never hold back contract discovery or item enrichment.
+- **Task 1.4, the last page may vanish.** ESI rebuilds the list every five minutes, so it can become a
+  page shorter during a pull, and the last page promised is then a 404. That ends the pull normally.
+  Discarding a whole pull for it would lose good prices for nothing. A 404 on any other page still
+  discards the pull.
+- **Task 1.4, when a recent pull is skipped.** Only the first run after a restart is skipped when prices
+  are under an hour old. Scheduled runs can start a moment less than an hour apart, and skipping one
+  would double the age of the prices.
+- **Task 1.5, items without loaded prices.** When no prices are stored, an item's own reason is
+  `prices_missing`, because `no_jita_sell_orders` would be untrue. When the contract's items may be
+  incomplete, every item's reason is `items_incomplete`. Spec §7 lists both only as contract codes, so
+  task 1.6 must allow them on items too.
+- **Task 1.5, enrichment version.** Items stored by an earlier `ENRICHMENT_VERSION` count as incomplete,
+  as they already do for the item filters.
 
 ### Discoveries
 - _None yet._

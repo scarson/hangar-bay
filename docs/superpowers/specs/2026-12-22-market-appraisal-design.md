@@ -229,6 +229,8 @@ are stored as exact decimals, not floating-point numbers.
 **The pull must not use the existing paginated fetch.** `get_esi_data_with_etag_caching` stores every
 raw page in Valkey. The order book is about 101 MB of JSON, four times the instance, and filling it
 would evict user sessions. The pull streams pages, keeps only Jita sell orders, and stores nothing.
+It asks ESI for sell orders only, which was 293 pages on 2026-12-27 against 428 for the whole book. The
+figures below were measured or estimated for the whole book, so they are upper bounds.
 
 | Cost | Figure |
 |---|---|
