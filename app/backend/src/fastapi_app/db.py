@@ -20,6 +20,10 @@ async_engine = create_async_engine(
     # reaches logs from several places at once — a service's own failure log, and
     # main.py's generic_exception_handler, which logs str(exc) and the traceback.
     hide_parameters=True,
+    # PostgreSQL compiles a query to machine code once it looks expensive enough. That
+    # pays off in long reports. Compiling the contract list's count takes several times as
+    # long as running it, and the production database has a tenth of a CPU.
+    connect_args={"server_settings": {"jit": "off"}},
 )
 
 AsyncSessionLocal = async_sessionmaker(
