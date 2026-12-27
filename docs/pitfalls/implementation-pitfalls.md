@@ -30,7 +30,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5, SQLA-6 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
 | 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift — or any outbound request whose URL holds a secret | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-6, ESI-7, ESI-8, ESI-9, ESI-10, HTTPX-1 | §4.C |
-| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8 | §5.C |
+| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8, DEPLOY-10 | §5.C |
 | 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, what the screen claims while they disagree, and where a submitted secret stays behind | WEB-1, WEB-2, WEB-3, WEB-4 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
 | A | [Historical Changelog](#appendix-a-historical-changelog) | Provenance, validation dates, review process meta-observations | — | — |
@@ -664,6 +664,18 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 
 ---
 
+### DEPLOY-10: PostgreSQL's default memory settings let one migration kill the whole production database
+
+**The Flaw:** Migrations run on the production database while the outgoing instance is still connected to it. That database has 256 MB in all and was already using 201 MB. PostgreSQL allows each index build 64 MB and two helper processes by default, and a column type change rebuilds every index of its table.
+
+**Why It Matters:** The system kills a PostgreSQL process, and PostgreSQL then restarts itself to protect its data. Every connection drops, so the site fails for over a minute, not only the deploy. The migration's log says `connection was closed in the middle of operation`, which names neither memory nor the cause. The database's own log says `terminated by signal 9: Killed`. No test sees it: the same migrations pass on any machine with ordinary memory.
+
+**The Fix:** `alembic/env.py` runs migrations with `maintenance_work_mem = 16MB` and no parallel helpers. Do NOT raise either inside a migration. With 500,000 contracts and 3 million items that cut the working memory of the pending migrations from 103 MB to 43 MB and took no longer. Before a release that rewrites a table, compare the database's memory with its limit in Render. If a deploy fails this way, read the database's log before retrying: the crash also frees memory, so a retry can succeed by luck and hide the cause. All pending migrations share one transaction, so nothing is left half applied.
+
+**Where It Bit Us:** Release #236 (2026-12-27). Widening `contracts.issuer_id` to 64 bits was killed 55 seconds in. The site returned errors for about a minute, and the August version kept serving afterwards.
+
+---
+
 ### §5.C — Review Checklist
 
 - [ ] **`DATABASE_URL` reaches the engine driver-qualified** — the Settings validator normalizes `postgresql://`; no code assumes the platform sends `+asyncpg` (DEPLOY-1)
@@ -674,6 +686,7 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 - [ ] **The backend lock was audited directly (OSV or pip-audit over a `pdm export`), not inferred clean from Dependabot** — Dependabot does not index `pdm.lock`, so its silence covers only the npm tree (DEPLOY-6)
 - [ ] **The rollback target contains every migration already applied to production** — a rollback runs `alembic upgrade head` first and aborts on a revision it cannot find (DEPLOY-7)
 - [ ] **Every scheduled job is one that shutdown waits for** — a job without `@_awaited_on_shutdown` is killed mid-cleanup by a deploy and leaves its lock held (DEPLOY-8)
+- [ ] **No migration raises the memory limits `alembic/env.py` sets**, and before a release that rewrites a table, the production database's memory was compared with its limit (DEPLOY-10)
 
 ---
 
@@ -788,6 +801,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 ---
 
 # Appendix A: Historical Changelog
+
+## 2026-12-27 — DEPLOY-10 added: a migration ran the production database out of memory
+
+- Added DEPLOY-10. Release #236 failed in its pre-deploy step, and the database restarted. Render's metrics and the database's log settled the cause: 201 of 256 MB were in use before the migrations began, and disk use never passed 2.5 of 15 GB.
 
 ## 2026-12-22 — ESI-8 and WEB-4 added: Zarzakh as a false shortcut, and hidden text that lengthens the page
 
@@ -994,6 +1011,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-6 | Dependabot does not index pdm.lock; backend deps need a direct OSV/pip-audit pass | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-7 | Rolling back to a SHA that lacks an applied migration aborts the deploy with the faulty code live | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | DEPLOY-8 | APScheduler's shutdown does not wait for cancelled jobs, so a deploy leaves their locks held | HIGH | VALIDATED | Deployment & Platform |
+| DEPLOY-10 | PostgreSQL's default memory settings let one migration kill the 256 MB production database | HIGH | VALIDATED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
 | WEB-4 | Visually hidden text escapes a scroll box and lengthens the page | MEDIUM | VALIDATED | Frontend State & Rendering |
 | WEB-3 | React and TanStack Query keep a submitted secret after the form clears | MEDIUM | VALIDATED | Frontend State & Rendering |

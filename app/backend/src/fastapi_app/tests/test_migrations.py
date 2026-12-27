@@ -2,6 +2,10 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
+from fastapi_app.tests.conftest import TEST_DATABASE_URL
+
 
 def test_alembic_env_import_is_side_effect_free():
     """Importing env.py outside an alembic EnvironmentContext must not run migrations
@@ -11,6 +15,36 @@ def test_alembic_env_import_is_side_effect_free():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)   # raises if the tail fires without alembic context
     assert callable(module.do_run_migrations)
+
+
+async def _settings_migrations_run_with(monkeypatch, url: str) -> dict[str, str]:
+    """The memory settings in force on the connection a deploy's migrations use."""
+    from sqlalchemy import text
+
+    env_path = Path(__file__).resolve().parents[2] / "alembic" / "env.py"
+    spec = importlib.util.spec_from_file_location("alembic_env_memory_check", env_path)
+    env = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(env)
+    seen: dict[str, str] = {}
+
+    def record(connection):
+        for name in ("maintenance_work_mem", "max_parallel_maintenance_workers"):
+            seen[name] = connection.scalar(text(f"SHOW {name}"))
+
+    monkeypatch.setattr(env.settings, "DATABASE_URL", url)
+    monkeypatch.setattr(env, "do_run_migrations", record)
+    await env.run_migrations_online_async_cli()
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_a_deploys_migrations_run_with_little_memory(monkeypatch):
+    """Production's database has 256 MB in all, and the old code is still using most of it.
+    With PostgreSQL's defaults a table rewrite had the whole server killed (DEPLOY-10)."""
+    assert await _settings_migrations_run_with(monkeypatch, TEST_DATABASE_URL) == {
+        "maintenance_work_mem": "16MB",
+        "max_parallel_maintenance_workers": "0",
+    }
 
 
 def test_migrated_schema_matches_model_metadata(blank_migrated_sync_connection):
