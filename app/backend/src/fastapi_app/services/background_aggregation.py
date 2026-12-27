@@ -23,11 +23,13 @@ from ..core.metrics import (
 
 from ..db import AsyncSessionLocal
 from ..models.contracts import Contract, ContractItem  # Models
+from ..schemas.contracts import ContractType
 # Removed incorrect import: from ..services.esi_client import ESIClient as ESIClientService
 from .contract_enrichment import ContractEnrichmentService
 from .db_upsert import bulk_upsert, chunk_ids  # Upsert utility
 from .esi_lookups import resolve_esi_objects
 from .job_lock import ConcurrencyLockError, job_lock
+from .route_graph import UNKNOWN_ROUTE, solar_system_map
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,7 @@ INGEST_LAST_RUN_KEY = "hangar-bay:ingest:last_run"
 
 # Rows per upsert statement, sized against the same 32767 bind-parameter ceiling.
 # Two constants rather than one because the two writers bind different widths:
-# contract rows supply ~26 columns (500 rows binds ~13,000 parameters), item rows
+# contract rows supply ~28 columns (500 rows binds ~14,000 parameters), item rows
 # ~17 (~8,500) — 12 mapped from the ESI payload plus the five keys enrichment adds
 # before the upsert. They coincide at 500 today; tying them together would mean a
 # headroom change forced by one row shape silently resizing the other.
@@ -248,6 +250,13 @@ def _build_one_contract_row(
     seen_at: datetime,
 ) -> dict:
     """One contract's upsert row. Raises MalformedContractDate if a required date is unreadable."""
+    start_system_id = station_to_system.get(c.get("start_location_id"))
+    end_system_id = station_to_system.get(c.get("end_location_id"))
+    jumps = (
+        solar_system_map().jump_counts(start_system_id, end_system_id)
+        if c["type"] == ContractType.courier.value
+        else UNKNOWN_ROUTE
+    )
     return (
         {
             "contract_id": c["contract_id"],
@@ -258,10 +267,10 @@ def _build_one_contract_row(
             # player-owned structures. The system_ids filter is honest about that
             # gap rather than silent: the list response publishes how many rows it
             # excluded for want of a system.
-            "start_location_system_id": station_to_system.get(c.get("start_location_id")),
+            "start_location_system_id": start_system_id,
             "start_location_region_id": c.get("_hb_region_id"),
             "end_location_id": c.get("end_location_id"),
-            "end_location_system_id": station_to_system.get(c.get("end_location_id")),
+            "end_location_system_id": end_system_id,
             "type": c["type"],  # Direct mapping - field names now match
             "status": c.get("status", "unknown"),
             "title": c.get("title"),
@@ -276,6 +285,11 @@ def _build_one_contract_row(
             "volume": c.get("volume"),
             "buyout": c.get("buyout"),
             "days_to_complete": c.get("days_to_complete"),
+            # Plain copy on conflict, NULL included: the counts follow from the two systems
+            # above and a static map, so a NULL means this route has no known count, never
+            # that a lookup failed and the stored one still holds (SQLA-5).
+            "shortest_jumps": jumps.shortest,
+            "high_sec_jumps": jumps.high_sec_only,
             # Denormalized data for search performance
             "start_location_name": id_to_name_map.get(c.get("start_location_id")),
             "end_location_name": id_to_name_map.get(c.get("end_location_id")),

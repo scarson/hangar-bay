@@ -1,0 +1,12 @@
+{
+  "format_version": 1,
+  "source": "CCP Static Data Export (https://sde.evetech.net)",
+  "source_version": "release 20261217T111834Z, build 3857798",
+  "scope": "all",
+  "complete": true,
+  "generated_at": "2026-12-22T20:44:16+00:00",
+  "system_count": 8490,
+  "connected_system_count": 5268,
+  "link_count": 6991,
+  "content_sha256": "c80da9993fb093818472c4ada3333b6e76c3920d2b508bd9c4e9748924b6fa8d"
+}

@@ -22,6 +22,7 @@ from ..schemas.contracts import (
     CoverageInfo,
     ITEM_BEARING_CONTRACT_TYPES,
     ITEMLESS_CONTRACT_TYPES,
+    RouteSecurityTier,
     SortDirection,
     SortableContractFields,
     TaxonomyCategory,
@@ -37,6 +38,10 @@ logger = get_logger(__name__)
 # Distinct alias so the per-region watermark subquery can reference the contracts table
 # without colliding with the outer query's own reference to it.
 _ContractWatermark = aliased(Contract)
+
+# The distance a courier is shown and ranked by: the all-high-sec count, or the shortest
+# where no such route exists. _jumps is the same rule for a loaded row.
+_JUMPS = func.coalesce(Contract.high_sec_jumps, Contract.shortest_jumps)
 
 # Every character str.strip() removes, for trimming titles in SQL the way
 # _primary_label trims them in Python. btrim() alone removes only spaces.
@@ -109,20 +114,25 @@ SORT_MAP = {
     SortableContractFields.reward_per_volume: (
         Contract.reward / func.nullif(Contract.volume, 0.0)
     ),
+    SortableContractFields.jumps: _JUMPS,
+    SortableContractFields.reward_per_jump: Contract.reward / func.nullif(_JUMPS, 0),
 }
 
 # Sorts whose column can be NULL: buyout belongs to auctions, days_to_complete
 # to couriers, the ratio needs both a reward and a volume, and volume and price
-# are nullable columns (ESI marks both optional on the public route). A missing
-# value is not a low one — a contract with no reward per m3 must not lead the
-# best-value sort, and one with no asking price is not the cheapest thing on the
-# board — so NULL goes to the end whichever way the sort runs. The remaining
-# sorts have no NULL to place: date_issued, date_expired and collateral are
-# non-null columns, and every contract has a headline for ship_name.
+# are nullable columns (ESI marks both optional on the public route). The two
+# distance sorts are NULL for every non-courier and for a courier whose route is
+# unknown. A missing value is not a low one — a contract with no reward per m3
+# must not lead the best-value sort, and one with no asking price is not the
+# cheapest thing on the board — so NULL goes to the end whichever way the sort
+# runs. The remaining sorts have no NULL to place: date_issued, date_expired and
+# collateral are non-null columns, and every contract has a headline for ship_name.
 NULLABLE_SORTS = frozenset({
     SortableContractFields.buyout,
     SortableContractFields.days_to_complete,
     SortableContractFields.reward_per_volume,
+    SortableContractFields.jumps,
+    SortableContractFields.reward_per_jump,
     SortableContractFields.volume,
     SortableContractFields.price,
 })
@@ -765,6 +775,29 @@ def _reward_per_volume(contract: Contract) -> float | None:
     return float(contract.reward) / float(contract.volume)
 
 
+def _jumps(contract: Contract) -> int | None:
+    """The distance to show for a courier (see _JUMPS). Zero is a distance, not unknown."""
+    if contract.high_sec_jumps is not None:
+        return contract.high_sec_jumps
+    return contract.shortest_jumps
+
+
+def _route_security_tier(contract: Contract) -> RouteSecurityTier | None:
+    if contract.high_sec_jumps is not None:
+        return RouteSecurityTier.high_sec
+    if contract.shortest_jumps is not None:
+        return RouteSecurityTier.crosses_low_sec
+    return None
+
+
+def _reward_per_jump(contract: Contract) -> float | None:
+    """Undefined without a reward, and within one system, where there are no jumps."""
+    jumps = _jumps(contract)
+    if contract.reward is None or not jumps:
+        return None
+    return float(contract.reward) / jumps
+
+
 def _primary_label(contract: Contract, offered: list[ContractItem]) -> str:
     """The row's headline.
 
@@ -885,6 +918,10 @@ def _contract_fields(contract: Contract, names: dict[int, str]) -> dict:
         "buyout": contract.buyout,
         "days_to_complete": contract.days_to_complete,
         "reward_per_volume": _reward_per_volume(contract),
+        "jumps": _jumps(contract),
+        "route_security_tier": _route_security_tier(contract),
+        "shortest_jumps": contract.shortest_jumps,
+        "reward_per_jump": _reward_per_jump(contract),
         "start_location_name": contract.start_location_name,
         "end_location_name": contract.end_location_name,
         "issuer_name": contract.issuer_name,

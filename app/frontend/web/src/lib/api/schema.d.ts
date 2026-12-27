@@ -466,6 +466,8 @@ export interface components {
              * @default []
              */
             items: components["schemas"]["ContractItemSchema"][];
+            /** Jumps */
+            jumps?: number | null;
             /** Last Seen At */
             last_seen_at?: string | null;
             /** Price */
@@ -476,8 +478,13 @@ export interface components {
             requested_item_row_count?: number | null;
             /** Reward */
             reward?: number | null;
+            /** Reward Per Jump */
+            reward_per_jump?: number | null;
             /** Reward Per Volume */
             reward_per_volume?: number | null;
+            route_security_tier?: components["schemas"]["RouteSecurityTier"] | null;
+            /** Shortest Jumps */
+            shortest_jumps?: number | null;
             /** Start Location Id */
             start_location_id?: number | null;
             /** Start Location Name */
@@ -585,6 +592,8 @@ export interface components {
             issuer_id: number;
             /** Issuer Name */
             issuer_name?: string | null;
+            /** Jumps */
+            jumps?: number | null;
             /** Last Seen At */
             last_seen_at?: string | null;
             /** Price */
@@ -595,8 +604,13 @@ export interface components {
             requested_item_row_count?: number | null;
             /** Reward */
             reward?: number | null;
+            /** Reward Per Jump */
+            reward_per_jump?: number | null;
             /** Reward Per Volume */
             reward_per_volume?: number | null;
+            route_security_tier?: components["schemas"]["RouteSecurityTier"] | null;
+            /** Shortest Jumps */
+            shortest_jumps?: number | null;
             /** Start Location Id */
             start_location_id?: number | null;
             /** Start Location Name */
@@ -804,6 +818,16 @@ export interface components {
              */
             total: number;
         };
+        /**
+         * RouteSecurityTier
+         * @description Which route a courier's `jumps` was counted along. No route passes through Zarzakh,
+         *     which haulers cannot cross, though one may begin or end there.
+         *
+         *     Deliberately two values, neither of them "safe": this says whether the route stays in
+         *     high-sec, not how dangerous it is.
+         * @enum {string}
+         */
+        RouteSecurityTier: "high_sec" | "crosses_low_sec";
         /** SavedSearchCreate */
         SavedSearchCreate: {
             /** Name */
@@ -948,7 +972,7 @@ export interface components {
          * @description Fields that can be used for sorting contracts.
          * @enum {string}
          */
-        SortableContractFields: "date_issued" | "date_expired" | "price" | "collateral" | "ship_name" | "volume" | "reward_per_volume" | "days_to_complete" | "buyout";
+        SortableContractFields: "date_issued" | "date_expired" | "price" | "collateral" | "ship_name" | "volume" | "reward_per_volume" | "jumps" | "reward_per_jump" | "days_to_complete" | "buyout";
         /**
          * TaxonomyCategory
          * @description One dogma category the filter rail can offer.

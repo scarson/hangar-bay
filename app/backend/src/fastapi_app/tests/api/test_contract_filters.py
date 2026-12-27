@@ -2934,7 +2934,9 @@ NULLS_COURIER_TITLE_STEM = "Nullsorted Courier"
 # Auctions carry buyout; item-bearing, so they also carry price and volume.
 ITEM_BEARING_JOINED_SORTS = ("buyout", "price", "volume")
 # Couriers carry the delivery reward and window; the ratio needs the reward.
-COURIER_JOINED_SORTS = ("days_to_complete", "reward_per_volume")
+COURIER_JOINED_SORTS = (
+    "days_to_complete", "reward_per_volume", "jumps", "reward_per_jump",
+)
 
 
 def _nulls_contract(cid, *, ctype, seen, items=None, **columns) -> Contract:
@@ -3020,12 +3022,14 @@ async def joined_courier_corpus(db_session: AsyncSession):
             978101, ctype="courier", seen=seen, price=0,
             title=f"{NULLS_COURIER_TITLE_STEM} Alpha",
             reward=10_000, volume=100.0, days_to_complete=1,
+            shortest_jumps=5, high_sec_jumps=5,
         ),
         # ... against 1 800 000 / 200 = 9 000.
         _nulls_contract(
             978102, ctype="courier", seen=seen, price=0,
             title=f"{NULLS_COURIER_TITLE_STEM} Beta",
             reward=1_800_000, volume=200.0, days_to_complete=9,
+            shortest_jumps=9, high_sec_jumps=9,
         ),
         _nulls_contract(
             978103, ctype="courier", seen=seen, price=0,
@@ -3094,7 +3098,7 @@ async def test_name_sort_places_an_unnamed_item_by_its_title_on_the_joined_path(
 async def test_the_joined_path_puts_nulls_last_for_the_courier_only_sorts(
     client: AsyncClient, joined_courier_corpus, sort_by: str
 ):
-    """The same placement for the two columns only couriers carry.
+    """The same placement for the columns only couriers carry.
 
     A courier holds no items, so `type_ids` cannot reach it — `search` is the only lever
     that puts an item-less contract on the joined path, and it works because the item

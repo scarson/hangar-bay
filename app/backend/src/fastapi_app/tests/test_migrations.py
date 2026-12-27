@@ -401,7 +401,6 @@ def test_item_fetch_retry_migration_makes_every_stored_contract_due_now(
         conn.commit()
 
 
-
 def test_discord_delivery_migration_round_trips_and_leaves_existing_alerts_unqueued(
     blank_migrated_sync_connection,
 ):
@@ -494,4 +493,51 @@ def test_discord_delivery_migration_round_trips_and_leaves_existing_alerts_unque
         conn.rollback()
         command.upgrade(cfg, "head")
         conn.execute(text("DELETE FROM users WHERE character_id = 990003"))
+        conn.commit()
+
+
+def test_downgrading_past_courier_jump_counts_removes_only_those_columns(
+    blank_migrated_sync_connection,
+):
+    """The counts are derived data that ingestion rebuilds, so their downgrade drops them
+    without a refusal guard. Whole column sets are compared, so a column left behind under
+    another name is visible, and presence at head is asserted first (TEST-15). Head is
+    restored in `finally` because the fixture is session-scoped (TEST-23)."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import text
+
+    conn = blank_migrated_sync_connection
+    cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    cfg.attributes["connection"] = conn
+    jump_columns = {"shortest_jumps", "high_sec_jumps"}
+    migration = next(
+        s
+        for s in ScriptDirectory.from_config(cfg).walk_revisions()
+        if s.path.endswith("_courier_jump_counts.py")
+    )
+
+    def contract_columns() -> set[str]:
+        return set(
+            conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'contracts'"
+                )
+            ).scalars()
+        )
+
+    at_head = contract_columns()
+    assert jump_columns <= at_head
+
+    try:
+        command.downgrade(cfg, migration.down_revision)
+        conn.commit()
+        assert contract_columns() == at_head - jump_columns
+    finally:
+        conn.rollback()
+        command.upgrade(cfg, "head")
         conn.commit()

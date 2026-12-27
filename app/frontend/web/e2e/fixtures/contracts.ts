@@ -110,6 +110,8 @@ export interface WireComposition {
   total_volume: number | null
 }
 
+export type WireRouteSecurityTier = 'high_sec' | 'crosses_low_sec'
+
 export interface WireContract {
   contract_id: number
   issuer_id: number
@@ -131,6 +133,10 @@ export interface WireContract {
   volume: number
   reward_per_volume: number | null
   days_to_complete: number | null
+  jumps: number | null
+  shortest_jumps: number | null
+  route_security_tier: WireRouteSecurityTier | null
+  reward_per_jump: number | null
   start_location_name: string | null
   end_location_name: string | null
   issuer_name: string | null
@@ -380,6 +386,9 @@ export function makeContract(input: ContractInput = {}): WireContract {
     reward: 0,
     volume: 470_000,
     days_to_complete: null,
+    jumps: null,
+    shortest_jumps: null,
+    route_security_tier: null,
     start_location_name: 'Jita IV - Moon 4 - Caldari Navy Assembly Plant',
     end_location_name: null,
     issuer_name: 'Sesta Hound',
@@ -392,6 +401,7 @@ export function makeContract(input: ContractInput = {}): WireContract {
   return {
     ...base,
     reward_per_volume: overrides.reward_per_volume ?? deriveRewardPerVolume(base),
+    reward_per_jump: overrides.reward_per_jump ?? (base.jumps ? base.reward / base.jumps : null),
     is_blueprint_copy_contract:
       overrides.is_blueprint_copy_contract ??
       offered.some((item) => item.is_blueprint_copy === true),
@@ -539,7 +549,11 @@ export const AUCTION_CONTRACTS: WireContract[] = [
  * tying the second row and making that assertion decide on a tiebreaker.
  *
  * The last one's destination is a player structure nothing could resolve — the
- * row must say so rather than go blank.
+ * row must say so rather than go blank. With no destination system it has no
+ * distance either, so its three distance fields stay null.
+ *
+ * Reward per jump is 3,529,412 and 5,000,000, so best-first on it puts the second
+ * row ahead of the first, which no other key here does with the third row last.
  */
 export const COURIER_CONTRACTS: WireContract[] = [
   {
@@ -548,6 +562,8 @@ export const COURIER_CONTRACTS: WireContract[] = [
     collateral: 3_000_000_000,
     volume: 60_000,
     days: 7,
+    // Keeping to high-sec is the long way round: 34 jumps rather than 11.
+    distance: { jumps: 34, shortest_jumps: 11, route_security_tier: 'high_sec' as const },
   },
   {
     destination: 'Dodixie IX - Moon 20 - Federation Navy Assembly Plant',
@@ -555,6 +571,7 @@ export const COURIER_CONTRACTS: WireContract[] = [
     collateral: 800_000_000,
     volume: 30_000,
     days: 5,
+    distance: { jumps: 9, shortest_jumps: 9, route_security_tier: 'crosses_low_sec' as const },
   },
   {
     destination: null,
@@ -562,6 +579,7 @@ export const COURIER_CONTRACTS: WireContract[] = [
     collateral: 250_000_000,
     volume: 10_000,
     days: 3,
+    distance: {},
   },
 ].map((courier, i) =>
   makeContract({
@@ -573,6 +591,7 @@ export const COURIER_CONTRACTS: WireContract[] = [
     collateral: courier.collateral,
     volume: courier.volume,
     days_to_complete: courier.days,
+    ...courier.distance,
     end_location_id: 1_038_000_000_001 + i,
     end_location_name: courier.destination,
     is_ship_contract: false,
