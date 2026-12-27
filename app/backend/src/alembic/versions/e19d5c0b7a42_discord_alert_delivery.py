@@ -9,7 +9,7 @@ The columns are nullable or have constant defaults, so no existing row is
 rewritten and the previous release runs unchanged against this schema.
 
 Revision ID: e19d5c0b7a42
-Revises: a7c44d19e582
+Revises: b83f6a1c9d27
 Create Date: 2026-12-22 00:00:00.000000
 
 """
@@ -21,7 +21,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'e19d5c0b7a42'
-down_revision: Union[str, None] = 'a7c44d19e582'
+down_revision: Union[str, None] = 'b83f6a1c9d27'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

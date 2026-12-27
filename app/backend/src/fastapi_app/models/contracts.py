@@ -109,6 +109,11 @@ class Contract(Base):
     # Only meaningful while item_processing_status = 'COMPLETED': an ENRICHMENT_INCOMPLETE
     # row keeps whatever version it last stamped, which says nothing about its items.
     enrichment_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    # Attempts in a row that did not complete this contract's items, and when the next one
+    # is due (NULL means now). Written by item enrichment alone: in the discovery upsert's
+    # row they would be reset on every sighting (SQLA-5).
+    item_fetch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    next_item_fetch_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     items_last_fetched_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     contract_esi_etag: Mapped[Optional[str]] = mapped_column(String, nullable=True)
 

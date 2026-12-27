@@ -9,6 +9,7 @@ import {
   formatBlueprintTerms,
   formatIsk,
   locationLabel,
+  requestsItems,
   timeRemaining,
 } from '../format'
 import { useContract } from '../hooks/useContract'
@@ -189,6 +190,14 @@ export function ContractDetailPage({ contractId }: { contractId: number }) {
             <Field label="Price" valueClassName="text-base font-medium text-(--color-copper)">
               {/* ESI marks price optional; a dash is not an amount, so no unit. */}
               {data.price == null ? '—' : <>{formatIsk(data.price)} ISK</>}
+              {/* The Requested section below names them; a long offered list can
+                  push it well out of sight of this figure. */}
+              {requestsItems(data) ? (
+                <div className="font-sans text-sm font-normal text-ink-dim">
+                  {' '}
+                  plus requested items
+                </div>
+              ) : null}
             </Field>
             {data.reward != null && data.reward > 0 ? (
               <Field label="Reward">{formatIsk(data.reward)} ISK</Field>
