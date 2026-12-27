@@ -4,7 +4,7 @@
 # Discord alert delivery: design
 
 **Date:** 2026-12-22
-**Status:** Awaiting Sam's review. Implementation progress is in the plan's status table.
+**Status:** Built and merged into `dev` on the defaults in §2, switched off. Sam has not reviewed those defaults; settle them before turning the feature on.
 **Plan:** [`2026-12-22-discord-alert-delivery.md`](../plans/2026-12-22-discord-alert-delivery.md) (tasks, files, tests, commit names)
 
 **Builds on, and does not restate:**

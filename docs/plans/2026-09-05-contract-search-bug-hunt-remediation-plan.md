@@ -102,16 +102,16 @@ notes and commit messages.
 ## Execution Status
 
 **Plan review:** ✅ COMPLETED 2026-09-05 — 4 rounds, terminating round independent (cold read, GPT-6 Astra/high); cross-provider review omitted under Sam's Astra-only constraint
-**Overall:** 0/6 phases shipped; 0 deferred. All tasks are implemented and verified on `claude/contract-search-remediation`; phases become SHIPPED once their commits are reachable on `origin/dev`.
+**Overall:** 6/6 phases shipped; 0 deferred. Merged into `dev` as `dc1b5d0` on 2026-12-27 ([PR #221](https://github.com/scarson/hangar-bay/pull/221)).
 
 | Phase | Status | Ship SHA(s) | Notes |
 | --- | --- | --- | --- |
-| 1 — Restore trustworthy fixtures | 🚧 IN PROGRESS | `1da22d4` (on branch) | O1 |
-| 2 — Keep results attached to their requests | 🚧 IN PROGRESS | `75c6b7e` (on branch) | B1, B3 |
-| 3 — Validate saved-search boundaries | 🚧 IN PROGRESS | `57bfa3f`, `c27fe8c` (on branch) | B2, B6; approved stored-text policy |
-| 4 — Explain saved-row operations and criteria | 🚧 IN PROGRESS | `62fa209` (on branch) | B4, B5 |
-| 5 — Order displayed headlines | 🚧 IN PROGRESS | `66767a2`, `c8ed0bb` (on branch) | Approved Name-sort semantics |
-| 6 — Verify and integrate | 🚧 IN PROGRESS | — | All findings |
+| 1 — Restore trustworthy fixtures | ✅ SHIPPED 2026-12-27 | `1da22d4` (merged in `dc1b5d0`) | O1 |
+| 2 — Keep results attached to their requests | ✅ SHIPPED 2026-12-27 | `75c6b7e` (merged in `dc1b5d0`) | B1, B3 |
+| 3 — Validate saved-search boundaries | ✅ SHIPPED 2026-12-27 | `57bfa3f`, `c27fe8c` (merged in `dc1b5d0`) | B2, B6; approved stored-text policy |
+| 4 — Explain saved-row operations and criteria | ✅ SHIPPED 2026-12-27 | `62fa209` (merged in `dc1b5d0`) | B4, B5 |
+| 5 — Order displayed headlines | ✅ SHIPPED 2026-12-27 | `66767a2`, `c8ed0bb` (merged in `dc1b5d0`) | Approved Name-sort semantics |
+| 6 — Verify and integrate | ✅ SHIPPED 2026-12-27 | `dc1b5d0`, [PR #221](https://github.com/scarson/hangar-bay/pull/221) | All findings |
 
 ### Deviations
 
@@ -155,7 +155,7 @@ The backend fixture in `src/fastapi_app/tests/conftest.py` **drops/recreates all
 
 ## Phase 1 — Restore trustworthy fixtures
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:21:43Z on `claude/contract-search-remediation`. Tasks complete in `1da22d4`; becomes SHIPPED when reachable on `origin/dev`.
+**Execution Status:** ✅ SHIPPED 2026-12-27 — claimed 2026-12-22T14:21:43Z on `claude/contract-search-remediation`. Tasks complete in `1da22d4`; merged into `dev` as `dc1b5d0`.
 
 **Evidence:** before the change, the two files passed 149 tests with six `Query data cannot be undefined` stderr warnings. After it they pass 149 tests with no stderr. No behavioral assertion changed.
 
@@ -179,7 +179,7 @@ if (new URL(url).pathname === '/api/v1/me/notifications/') {
 
 ## Phase 2 — Keep results attached to their requests
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:22:11Z on `claude/contract-search-remediation`. Tasks complete in `75c6b7e`; becomes SHIPPED when reachable on `origin/dev`.
+**Execution Status:** ✅ SHIPPED 2026-12-27 — claimed 2026-12-22T14:22:11Z on `claude/contract-search-remediation`. Tasks complete in `75c6b7e`; merged into `dev` as `dc1b5d0`.
 
 **Evidence:** red first on intended assertions: Back settled on page 1 instead of 3; a held item-exchange page rewrote an auction page 3 to 1; the failed taxonomy refresh left the controls open and captured `itemSurfaceReady: true`. Green: 400 tests over the contracts and watchlist features with clean output. Mutation checks: comparing raw URL state instead of the request breaks both shared-cache cases, dropping the identity check breaks the debounce case, and dropping `isSuccess` breaks the readiness case. The `isPlaceholderData` clause and the updater recheck survive their own mutations. They are retained as the plan's defense in depth, not as independently tested behavior. The existing transient-redirect test now gives its page-9 envelope a distinct total, because the held page-1 rows no longer trigger the redirect and shared its old synchronization text.
 
@@ -231,7 +231,7 @@ navigate({
 
 ## Phase 3 — Validate saved-search boundaries
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:28:31Z on `claude/contract-search-remediation`. Tasks complete in `57bfa3f`, `c27fe8c`; becomes SHIPPED when reachable on `origin/dev`.
+**Execution Status:** ✅ SHIPPED 2026-12-27 — claimed 2026-12-22T14:28:31Z on `claude/contract-search-remediation`. Tasks complete in `57bfa3f`, `c27fe8c`; merged into `dev` as `dc1b5d0`.
 
 **Evidence:** Task 3.1 red: creation returned 201 for 101 ASCII, 101 astral and 101-with-padding text, and the OpenAPI creation reference still pointed at the stored model (7 failures). Green: 113 tests over the three API files, and the generated diff contains only the creation/read split. The stored-row test (GET, rename and delete of a 101-character row) passed before and after, since it guards the approved compatibility decision. Task 3.2 red: 33 failures on missing guidance, missing guards and UTF-16 counting. The pure helper table could only fail as an absent export. Green: 439 tests over the contracts and saved-search features, lint and build. Six mutations (query-function guard, `enabled` gate, effective-text check, stale-data suppression, submit guard, UTF-16 length) are each caught. The `enabled` mutation survived at first, so the hook test now also asserts that invalid text never becomes a failed request.
 
@@ -292,7 +292,7 @@ export function searchText(value: string | undefined): {
 
 ## Phase 4 — Explain saved-row operations and criteria
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:39:07Z on `claude/contract-search-remediation`. Tasks complete in `62fa209`; becomes SHIPPED when reachable on `origin/dev`.
+**Execution Status:** ✅ SHIPPED 2026-12-27 — claimed 2026-12-22T14:39:07Z on `claude/contract-search-remediation`. Tasks complete in `62fa209`; merged into `dev` as `dc1b5d0`.
 
 **Evidence:** red: 20 failures, all on a missing row alert or a missing summary fragment. The expired-session, true, null and absent cases passed before the change and guard existing behavior. Green: 74 saved-search tests including an axe pass over a failed rename, plus lint and typecheck. Mutation checks: resetting an in-flight delete, or not clearing a rename failure, is caught. Beyond the listed conflict and retry text, a 404 says the row is gone and a 422 states the name limit, because retrying cannot fix either.
 
@@ -320,7 +320,7 @@ else if (p.is_bpc === false) parts.push('Excludes blueprint copies')
 
 ## Phase 5 — Order displayed headlines
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:42:05Z on `claude/contract-search-remediation`. Tasks complete in `66767a2`, `c8ed0bb`; becomes SHIPPED when reachable on `origin/dev`.
+**Execution Status:** ✅ SHIPPED 2026-12-27 — claimed 2026-12-22T14:42:05Z on `claude/contract-search-remediation`. Tasks complete in `66767a2`, `c8ed0bb`; merged into `dev` as `dc1b5d0`.
 
 **Evidence:** red: 24 failures in the API filter file, every one on returned order apart from the nullable-sort exhaustiveness check that pins Name's departure from that set. Green: 202 tests over the service, filter and contract API files, executed on PostgreSQL (grouped query included), plus lint. Mutations are each caught: requested items admitted, empty names admitted, ship priority dropped, title trimmed of spaces only, and the ID tiebreak removed on either path. Measured cost is in the [headline sort measurement](../bug-hunts/2026-09-05-contract-search-sort-performance.md): unfiltered Name sort is faster; a type filter matching half the corpus makes the page query 35 to 143 ms slower at 10,000 contracts, which is listed for Sam's review.
 
@@ -343,7 +343,7 @@ else if (p.is_bpc === false) parts.push('Excludes blueprint copies')
 
 ## Phase 6 — Verify and integrate
 
-**Execution Status:** 🚧 IN PROGRESS — claimed 2026-12-22T14:56:07Z on `claude/contract-search-remediation`. Verification is complete; the PR, its CI and the merge remain.
+**Execution Status:** ✅ SHIPPED 2026-12-27 — claimed 2026-12-22T14:56:07Z on `claude/contract-search-remediation`. Verification is complete. Merged into `dev` as `dc1b5d0`.
 
 **Evidence:** the [verification record](../bug-hunts/2026-09-05-contract-search-remediation-verification.md) holds every command and result. Backend 878 passed. Frontend 584 passed, and again on the future clock, with two workers. Playwright fixture lane 146 passed. A 21-check browser trace against the real API and database passed. With default workers on a loaded machine the frontend suite fails intermittently, as the base commit also does.
 
