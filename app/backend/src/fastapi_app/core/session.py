@@ -43,6 +43,8 @@ def _parse_session_payload(raw: str) -> Optional[dict]:
         return None
     if not isinstance(payload.get("character_name"), str):
         return None
+    if not isinstance(payload.get("owner_hash"), str):
+        return None
     return payload
 
 
@@ -52,6 +54,7 @@ async def create_session(
     user_id: int,
     character_id: int,
     character_name: str,
+    owner_hash: str,
     now: Optional[int] = None,
 ) -> str:
     s = get_settings()
@@ -61,6 +64,7 @@ async def create_session(
         "user_id": user_id,
         "character_id": character_id,
         "character_name": character_name,
+        "owner_hash": owner_hash,   # who signed in; character_id alone survives a character transfer
         "created_at": now,   # int Unix epoch seconds (UTC)
     }
     await redis.set(_session_key(sid), json.dumps(payload), ex=s.SESSION_IDLE_TTL_SECONDS)
