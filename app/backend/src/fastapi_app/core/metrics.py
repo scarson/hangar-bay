@@ -43,6 +43,20 @@ esi_requests_total = Counter(
     ["route", "caller", "outcome"],
 )
 
+# The budget is unknown until ESI has reported one, and a gauge's own starting value of 0
+# would read as a budget that is spent.
+esi_error_budget_remaining = Gauge(
+    "hangar_bay_esi_error_budget_remaining",
+    "Errors ESI will still accept, by the lowest figure it gave in the latest error window.",
+)
+esi_error_budget_remaining.set(float("nan"))
+
+esi_governor_wait_seconds_total = Counter(
+    "hangar_bay_esi_governor_wait_seconds_total",
+    "Time ESI requests were held back to stay within its rate limits, by lane.",
+    ["lane"],
+)
+
 ingest_items_fetched_total = Counter(
     "hangar_bay_ingest_items_fetched_total",
     "Item rows returned by complete item fetches, before persistence.",

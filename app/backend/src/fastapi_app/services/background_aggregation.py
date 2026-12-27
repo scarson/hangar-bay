@@ -271,7 +271,7 @@ async def _resolve_esi_objects(
     results = await asyncio.gather(*(_resolve(obj_id) for obj_id in obj_ids))
     if stopped_ids:
         logger.warning(
-            "%s resolution ran out of time with %s of %s ids left.",
+            "%s resolution stopped with %s of %s ids left.",
             kind, len(stopped_ids), len(results),
         )
     return {obj_id: payload for obj_id, payload in results if payload is not None}
@@ -465,6 +465,13 @@ class ContractAggregationService:
         # no limit. A finished run's deadline stays until the next run replaces it. Kept
         # here as well as on the client, whose deadline moves during the run.
         self._run_deadline: Deadline | None = None
+        # Contracts whose items are stored as this process's ENRICHMENT_VERSION reads them
+        # and lack only a type or group lookup that failed. Held in memory rather than on
+        # the row: after a restart each is fetched once more, and nothing stored can be
+        # wrong about which version fetched it. _unresolved_after_run is what this becomes
+        # if the run in progress commits.
+        self._awaiting_lookups: set[int] = set()
+        self._unresolved_after_run: set[int] = set()
 
     def _lock_ttl_seconds(self) -> int:
         """Mutual-exclusion window for one aggregation run: the scheduler interval
@@ -679,6 +686,7 @@ class ContractAggregationService:
                                 commit_state = "interrupted"
                                 await db_session.commit()
                                 commit_state = "done"
+                                self._awaiting_lookups = self._unresolved_after_run
                                 logger.info("Public contract aggregation run finished successfully and changes committed.")
 
                                 # Fetched contracts but stored none: the run ingested
@@ -867,10 +875,12 @@ class ContractAggregationService:
         logger.info(f"Finished upserting all {total_contracts} contracts.")
 
         already_enriched = await self._select_already_enriched(db_session, contracts)
+        stored_items = await self._select_items_awaiting_lookups(db_session, contracts)
+        stored_contract_ids = {item["contract_id"] for item in stored_items}
 
         with _stage("fetch_items"), self._item_fetch_deadline():
             all_items, processed_contract_ids = await self._fetch_item_rows(
-                contracts, already_enriched, item_fetch_results
+                contracts, already_enriched | stored_contract_ids, item_fetch_results
             )
         # Counts the EFFECT, not the intent: a skip that silently stopped working still
         # reports what it meant to skip, so the fetched count is what the log has to
@@ -879,6 +889,13 @@ class ContractAggregationService:
             f"Fetched items for {len(processed_contract_ids)} contracts "
             f"({len(already_enriched)} skipped as already enriched)."
         )
+        if stored_contract_ids:
+            logger.info(
+                f"Looking up the types of {len(stored_contract_ids)} contracts whose items "
+                "are already stored."
+            )
+        all_items += stored_items
+        processed_contract_ids |= stored_contract_ids
 
         # Enrich items with static type data BEFORE upserting so a single
         # write carries names/categories, and collect which contracts hold an
@@ -891,12 +908,12 @@ class ContractAggregationService:
                 await self._enrich_items_and_find_ships(all_items, stopped_contract_ids)
             )
         if stopped_contract_ids:
-            # Writing these items without their types would blank names and categories
-            # that an earlier run stored. Left out entirely, the contracts keep their
-            # rows, status and ship flag, and stay in the re-fetch set.
+            # Nothing was asked about these types, so nothing was learned that could change
+            # their contracts. Left out entirely, the contracts keep their rows, status and
+            # ship flag, and stay in the re-fetch set.
             logger.warning(
-                "The items of %s contracts were not stored, for want of time to look up "
-                "their types; they are fetched again next run.",
+                "The items of %s contracts were not stored, because looking up their types "
+                "was stopped; they are tried again next run.",
                 len(stopped_contract_ids),
             )
             all_items = [
@@ -905,6 +922,13 @@ class ContractAggregationService:
             processed_contract_ids -= stopped_contract_ids
             ship_contract_ids -= stopped_contract_ids
             unresolved_category_contract_ids -= stopped_contract_ids
+        unresolved_contract_ids = unresolved_category_contract_ids | {
+            item["contract_id"] for item in all_items if item["type_name"] is None
+        }
+        self._unresolved_after_run = (
+            self._awaiting_lookups - processed_contract_ids
+        ) | unresolved_contract_ids
+        await self._keep_stored_lookups(db_session, all_items)
         await self._upsert_taxonomy_names(db_session, group_info)
 
         with _stage("persist_items"):
@@ -933,7 +957,7 @@ class ContractAggregationService:
             processed_contract_ids,
             all_items,
             ship_contract_ids,
-            unresolved_category_contract_ids,
+            unresolved_contract_ids,
         )
 
         # How many contracts this run actually persisted. The caller needs it to tell a
@@ -1021,8 +1045,9 @@ class ContractAggregationService:
         version never needs re-fetching. This is what turns a corpus-sized run into a
         churn-sized one. Reads back the status column that enrichment writes; a
         contract at any other status (PENDING_ITEMS from a failed fetch,
-        ENRICHMENT_INCOMPLETE from degraded type resolution) is still re-fetched, so
-        transient failures keep recovering on the next run.
+        ENRICHMENT_INCOMPLETE from degraded type resolution) is tried again, so transient
+        failures keep recovering on the next run. Its items are fetched again too, unless
+        _select_items_awaiting_lookups finds them stored.
         """
         already_enriched: set[int] = set()
         for chunk in _chunk_ids(c["contract_id"] for c in contracts):
@@ -1035,6 +1060,57 @@ class ContractAggregationService:
             )
             already_enriched.update(rows.scalars())
         return already_enriched
+
+    async def _select_items_awaiting_lookups(
+        self, db_session: AsyncSession, contracts: List[dict]
+    ) -> list[dict]:
+        """The stored items of the contracts that lack only a type or group lookup.
+
+        Shaped like the rows _fetch_item_rows returns, enrichment columns included, which
+        looking them up again overwrites. This is what keeps a type ESI can never describe
+        from costing an item fetch per contract on every run.
+        """
+        awaiting = {c["contract_id"] for c in contracts} & self._awaiting_lookups
+        items: list[dict] = []
+        for chunk in _chunk_ids(awaiting):
+            rows = await db_session.execute(
+                select(ContractItem.__table__).where(ContractItem.contract_id.in_(chunk))
+            )
+            items.extend(dict(row) for row in rows.mappings())
+        return items
+
+    async def _keep_stored_lookups(
+        self, db_session: AsyncSession, items: list[dict]
+    ) -> None:
+        """Give each item whose type or group lookup failed the values stored for it and its type.
+
+        Without this the upsert would write "could not tell" over an answer. Filled in per
+        failed lookup rather than by keeping every NULL, because a lookup that succeeded may
+        itself answer NULL: a non-ship has no `category`, an unmarketed type no market group.
+        """
+        unresolved = {
+            item["record_id"]: item
+            for item in items
+            if item["type_name"] is None or item["category_id"] is None
+        }
+        for chunk in _chunk_ids(unresolved):
+            rows = await db_session.execute(
+                select(ContractItem.__table__).where(ContractItem.record_id.in_(chunk))
+            )
+            for stored in rows.mappings():
+                item = unresolved[stored["record_id"]]
+                if item["type_id"] != stored["type_id"]:
+                    continue
+                if item["type_name"] is None:
+                    item["type_name"] = stored["type_name"]
+                # Every type has a group, so one without came from no usable answer.
+                if item["group_id"] is None:
+                    item["group_id"] = stored["group_id"]
+                    item["market_group_id"] = stored["market_group_id"]
+                # A category belongs to a group, so it is kept only while the group is the same.
+                if item["category_id"] is None and item["group_id"] == stored["group_id"]:
+                    item["category_id"] = stored["category_id"]
+                    item["category"] = stored["category"]
 
     async def _fetch_item_rows(
         self,
@@ -1052,7 +1128,8 @@ class ContractAggregationService:
         Each contract asked for its items is counted once, under one of
         ITEM_FETCH_RESULTS, in the metric and in item_fetch_results when given.
 
-        Stops when the time for item fetching is up. The contracts left over, one whose
+        Stops when the time for item fetching is up, or when ESI's rate limits hold it back
+        for longer than the client will wait. The contracts left over, one whose
         fetch was cut short included, are neither processed nor counted: they keep their
         status, and the next run fetches them.
         """
@@ -1120,12 +1197,12 @@ class ContractAggregationService:
         processed_contract_ids: set[int],
         all_items: list[dict],
         ship_contract_ids: set[int],
-        unresolved_category_contract_ids: set[int],
+        incomplete_contract_ids: set[int],
     ) -> None:
         """Record per-contract item enrichment outcome on the Contract rows."""
         # item_processing_status must not imply enrichment SUCCESS: a contract
-        # whose type/group resolution failed keeps NULL enrichment (the
-        # graceful-degrade path), so a future consumer trusting 'COMPLETED' would
+        # whose type/group resolution failed keeps NULL or last-known enrichment
+        # (the graceful-degrade path), so a future consumer trusting 'COMPLETED' would
         # skip re-enriching a transiently-failed row. Mark COMPLETED only when every
         # fetched item resolved a type_name AND a category; the rest are
         # ENRICHMENT_INCOMPLETE. An unresolved category is a half-done enrichment
@@ -1133,9 +1210,8 @@ class ContractAggregationService:
         # per-category rendering of both contract sides — and stamping it COMPLETED
         # would hand it to the skip, which withholds it from every later run:
         # silently unenriched with no route back.
-        incomplete_contract_ids = {
-            item["contract_id"] for item in all_items if item.get("type_name") is None
-        } | unresolved_category_contract_ids
+        # incomplete_contract_ids records what this run failed to look up. The items
+        # cannot show it, since they carry stored values where a lookup failed.
         # A contract that produced NO items cannot have succeeded: item_exchange and
         # auction contracts always carry at least one item. Excluding it from the
         # COMPLETED set means it is not recorded as successfully enriched, so it

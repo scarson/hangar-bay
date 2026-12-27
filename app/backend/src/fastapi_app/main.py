@@ -19,6 +19,7 @@ from .core.logging import setup_logging, RequestIDMiddleware
 from .core.token_cipher import is_token_cipher_configured
 from .db import async_engine, Base
 from .core.esi_client_class import ESIClient  # For manual ESI client creation
+from .core.esi_governor import EsiGovernor
 from .services.background_aggregation import ContractAggregationService  # For manual service creation
 from .services.watchlist_matcher import WatchlistMatcherService
 from .api import contracts as contracts_router
@@ -51,7 +52,10 @@ async def lifespan(app: FastAPI):
 
     # Initialize and start the scheduler
     scheduler = create_scheduler(app, settings)
-    esi_client = ESIClient(settings=settings)
+    # One for the whole process: ESI counts the errors of ingestion and of user requests
+    # together, so both kinds of client must share what is known about them.
+    app.state.esi_governor = EsiGovernor()
+    esi_client = ESIClient(settings=settings, governor=app.state.esi_governor)
     aggregation_service = ContractAggregationService(
         esi_client=esi_client,
         settings=settings,

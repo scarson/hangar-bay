@@ -18,8 +18,8 @@
 |---|---|---|---|---|
 | 1 | Ingestion metrics | Routine | 🚧 in review, code complete on `claude/ingestion-metrics` (stacked on the item-fetch branch) | [PR #218](https://github.com/scarson/hangar-bay/pull/218) |
 | 2 | Complete, consistent region sweeps | Review (data integrity) | 🚧 in review, code complete on `claude/consistent-region-sweeps` (stacked on Slice 1) | [PR #222](https://github.com/scarson/hangar-bay/pull/222) |
-| 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 claimed 2026-12-22T15:44Z on `claude/ingestion-deadlines`, stacked on Slice 2; code complete, no PR yet | none |
-| 4 | Shared rate-limit governor | Routine | ⬜ after 3 | none |
+| 3 | Attempt, request and run deadlines | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-deadlines` (stacked on Slice 2) | [PR #225](https://github.com/scarson/hangar-bay/pull/225) |
+| 4 | Shared rate-limit governor, and the failed-lookup fix | Review (data integrity) | 🚧 in review, code complete on `claude/ingestion-governor` (stacked on Slice 3) | [PR #227](https://github.com/scarson/hangar-bay/pull/227) |
 | 5a | Extract enrichment and lock code, no behaviour change | Routine | ⬜ after 4 and decision 8 | none |
 | 5b-schema | Retry columns only: migration and model fields | Review (schema) | ⬜ after 5a | none |
 | 5b | Separate discovery and enrichment jobs | Review (architecture, data integrity) | ⬜ after 5b-schema | none |
@@ -44,9 +44,56 @@
 - **Slice 3, addition to shutdown:** the review of this slice stopped a real server mid-run and found that none of the above happened. APScheduler cancels its jobs without waiting, and the process exited while the run was still rolling back, with its lock held. The new process then skipped its startup run. The application now waits up to 10 s for running jobs to end (`stop_scheduler`; pitfall DEPLOY-8). Repeated at four stages of a run: each time the lock was released, the failure recorded, the process gone in about 0.2 s, and the restarted server's first run succeeded. Any job added later needs the `@_awaited_on_shutdown` decorator.
 - **Slice 3, a budget of zero or less:** taken literally it sent no ESI request and failed every run. It now leaves only the cap of three quarters of the interval, as `AGGREGATION_DEV_CONTRACT_LIMIT=0` means no limit.
 - **Slice 3, name resolution:** `resolve_ids_to_names` stops with one warning when time runs out, instead of logging an error for each remaining chunk. Names already stored are kept.
+- **Slice 4, a failed lookup no longer erases stored names (fix ahead of the slice):** when ESI failed a type or group lookup, the item was written with an empty name and category over stored ones, and its contract's items were fetched again on every run. Now a failed lookup keeps the stored values, and the contract stays `ENRICHMENT_INCOMPLETE` so that only the lookup is retried, once per type per run. Lookups that succeed still overwrite, empty answers included: a type that stops being a ship loses the label.
+
+  *Design choice.* Which contracts already have their items stored is remembered in the aggregation service, not in the database. After a restart, each such contract is fetched once more. That was chosen because it changes no stored meaning, so any earlier release can take over. Three alternatives were rejected:
+
+  - Stamping `enrichment_version` on incomplete rows survives restarts, but existing tests deliberately pin that column as "enriched at this version".
+  - Marking the contract `COMPLETED` after a 404 stops the retries, but the item stays nameless if CCP later serves the type.
+  - A retry limit needs the columns of Slice 5b-schema. Slice 5b should replace the in-memory set with them.
+- **Slice 4, the lowest reported figure is kept, not the latest:** live responses in one window said 98, 99 and 100 left, in no order, so the latest figure could hide that ESI is about to refuse (pitfall ESI-10). A new window replaces the old figure. A late response from the window before is ignored. Within a window the earliest end is kept, because delay can only make it look later.
+- **Slice 4, a lane is held for the reported figure only after an error of its own:** the plan held each lane at its floor whoever caused the errors. Render [shares outbound addresses](https://render.com/docs/outbound-ip-addresses) among all services in a region, so others could keep the figure low for hours. Successful requests cost no budget, so holding healthy lanes protected nothing. It cut enrichment to one fetch a minute with others at 80 errors, and with others at 90 it stretched a 32-page sweep from 10 s until its deadline stopped it at 2661 s.
+- **Slice 4, enrichment may cause 20 errors a minute:** the plan stopped it at 50 reported errors left. The limit now counts only errors enrichment causes. It is 20 because others may spend theirs later in the minute: at 50, with others spreading 60 errors over each minute, more than a quarter of user requests were refused in simulation.
+- **Slice 4, a 420 or 429 is waited out once:** the client's own backoff is skipped when the governor already holds the next attempt back. It still applies to a 429 with no usable `Retry-After`.
+- **Slice 4, small additions:** `Reset` is capped at 60 s like `Retry-After`. The budget gauge reads `NaN` until ESI reports a figure, because 0 would look like a spent budget. Each wait is logged at INFO, since production has no scraper to show the wait counter. The two log lines about a stop during type lookups no longer say that time ran out, because the budget can now be the cause.
 
 ### Discoveries
 
+- **What the governor costs and saves in the item stage.** Simulated with the real client and governor against a model of ESI's limit: 0.3 s a request, one budget per clock minute, 2400 s for the stage. These are not production timings. Others' errors were tried both all at the start of each minute and spread evenly over it.
+
+  | Case | Stage without | Stage with | Effect |
+  |---|---|---|---|
+  | 230 new contracts, healthy | 69 s | 69 s | None |
+  | 8,000 queued, healthy | 2400 s | 2400 s | None |
+  | 230 healthy, others on our address at 60, 79, 80 or 99 errors a minute, either way | 69 s | 69 s | None |
+  | 20 always answering 503 ahead of 210 healthy | 111 s | 244 s | Slower, all fetched |
+  | 100 answering 404 ahead of 230 healthy | 126 s, 38 refusals, 218 fetched | 370 s, no refusals, 230 fetched | Slower, and nothing left out |
+  | All 230 answering 503 | 552 s | 2048 s | At most 20 errors a minute instead of 75 |
+  | The same, others at 60 at the start of each minute | 552 s, 314 refusals | 2048 s, no refusals | Budget not spent |
+  | The same, others at 60 spread evenly | 552 s, 170 refusals | 2048 s, no refusals | Budget not spent |
+  | 700 always answering 503 ahead of 300 healthy | 1770 s, all 300 fetched | 2357 s, none fetched | Starved |
+
+- **What user requests lose while every type lookup fails.** Simulated the same way, with a user request about every 5 s, 8 lookups at a time and others' errors spread evenly. Each cell is the share of user requests refused.
+
+  | Others' errors a minute | Allowance 50, 503 / 404 | Allowance 20, 503 / 404 |
+  |---|---|---|
+  | 45 | 1.5% / 4.6% | 0 / 0 |
+  | 60 | 26% / 29% | 0 / 0 |
+  | 70 | 38% / 42% | 0 / 0 |
+  | 75 | 40% / 45% | 0.2% / 3.1% |
+
+  Lookups in flight can take enrichment to 27 errors, which leaves 73 for everyone else. From there up the governor cannot prevent refusals, only shorten them.
+- **The governor makes starvation by failing contracts and types worse, except for timeouts.** The failures at the front of ESI's order are retried every run and use up the errors enrichment may cause. A timeout brings no response, so it spends no budget and is never held back. In simulation none of the healthy ones behind the failures are reached from about these counts:
+
+  | Failing every run | 503 (3 errors each) | 404 (1 error each) |
+  |---|---|---|
+  | Contracts, in the 2400 s item stage | 267 | 800 |
+  | Types, in the 300 s reserved for lookups | 50 | 160 to 170 |
+
+  An allowance of 50 put the contracts answering 503 at about 670, so the lower one costs this. Types have longer when the item stage ends early. The warnings that name how many contracts or ids were left, repeated from run to run, are the sign. Slice 5b's retry times fix it for contracts; types need the same there.
+- **What very slow responses still get wrong.** `Reset` is counted from when a response arrives. If the first response of a window is slow, a lane with errors is held too long until a prompt response corrects it. A response more than 30 s late is taken for the wrong window: its figure can be ignored, or end a hold early. And if the first error of a minute was sent just before the minute turned, enrichment's own count expires about a second later and allows 20 more. In the reviewer's simulation that took enrichment past 27 errors in 2 of about 5,000 minutes, up to 52, with every lookup failing. Left as it is: ESI's 420 still stops everything.
+- **While one job does both, every governor wait delays discovery.** New contracts are committed only after the item stage, so a low error budget can delay them by up to 2400 s. That is an argument for the split in decision 8. Without the split, committing discovery before fetching items would remove it. In a healthy hour neither matters.
+- **ESI's error windows are clock minutes.** `Reset` was 60 less the current second in every response read, so it is rounded up and needs no margin.
 - **Worst-case times after Slice 3, at the hourly interval.** "Without the run's deadline" means with the 60 s attempt limit alone.
 
   | Work | Without the run's deadline | With it |
@@ -60,7 +107,6 @@
   The deadline covers every attempt of a sweep and its waits; a restart does not renew it. A run's last ESI call therefore ends 900 s before the next run is due and 1200 s before the 3900 s lock TTL. Database time and Valkey reads are not limited until Slice 5b. A run whose database work outlasts the 1200 s loses its lock, and only `max_instances=1` then prevents overlap.
 - **A version-bump resweep now takes about three hourly runs.** Some 80 minutes of fetching at 2400 s less the sweep per run. Item filters report partial coverage for that long. Contracts are fetched in ESI's order, oldest first, so a contract listed during a resweep can wait two or three hours to be recognised as a ship. Slice 5b's never-enriched-first order fixes that; until then, avoid a bump.
 - **Contracts that always time out can starve the rest until Slice 5b.** One costs about 61.5 s of its run (3 tries of 20 s), so some 40 of them at the front of ESI's order use up the item time of every run, and each run still records a success. Before this slice such a run was slow but reached the others. The warning naming how many contracts were left, repeated from run to run with the same count, is the sign. Slice 5b's retry times fix it, because a contract that failed waits before its next try. Its never-enriched-first order alone would not, because these contracts were never enriched either.
-- **Existing defect, not fixed here:** when ESI itself fails a type or group lookup, the item is still written with an empty name and category over stored ones, until a later run repairs it. It happens only to contracts being fetched again.
 - **Existing defect, not fixed by any slice:** the HTTP client that user requests share (`core/http_client.py`) sends no `X-Compatibility-Date`, so watchlist adds are answered at ESI's oldest published date (pitfall ESI-4, the compatibility-date floor). Only ingestion's own client sends the header. Fix it separately.
 - **The Slice 1 stages do not add up to the run.** No stage covers name and station resolution, the already-enriched lookup, taxonomy names, the status updates or the commit. Slice 5b's gate reads `sweep + persist_contracts`, but discovery also resolves names and stations, so compare the stage lines with the run's duration before sizing its budget.
 - **A route-wide 403 or 404 on item reads counts as `gone`, not `failed`.** The sign of either wholesale fault is `item_fetches_complete=0` beside a large `gone` or `failed`.
@@ -365,8 +411,10 @@ class Settings:
 class Lane(StrEnum):
     INTERACTIVE = "interactive"; DISCOVERY = "discovery"; ENRICHMENT = "enrichment"
 
-# A lane stops sending once ESI reports this many errors or fewer left in the window.
-ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 50}
+# A lane with an error of its own in the window stops once ESI reports this many or fewer left.
+ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20}
+# Enrichment also stops once its own requests have caused this many in the window.
+ENRICHMENT_ERROR_ALLOWANCE = 20
 ERROR_WINDOW_SECONDS = 60.0
 MAX_GOVERNOR_WAITS = 3
 
@@ -376,7 +424,7 @@ def lane_for(route: str, caller: str) -> Lane: ...
 class EsiGovernor:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None: ...
     def wait_needed(self, lane: Lane, route: str) -> float: ...     # seconds; 0.0 means go
-    def observe(self, route: str, status: int, headers: Mapping[str, str]) -> None: ...
+    def observe(self, lane: Lane, route: str, status: int, headers: Mapping[str, str]) -> None: ...
 
 class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_code 420
 ```
@@ -384,10 +432,11 @@ class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_cod
 **Behaviour**
 
 - The governor never sleeps. The client asks `wait_needed` before each attempt and sleeps through `_sleep`, so the Slice 3 deadline clips every governor wait in one place.
-- `observe` stores the reported `Remain` and `now + Reset`. It trusts ESI's figure over a local count, because other clients may share our outbound address. State expires with the window.
+- `observe` stores the reported `Remain` and `now + Reset`. Within one window it keeps the lowest `Remain` and the earliest end, and it ignores a late response from the window before. It trusts ESI's figure over a local count, because other clients may share our outbound address. State expires with the window.
 - 420 stops **all** lanes until `Reset`, or for 60 s if the header is missing. 429 stops **that route** for `Retry-After`, capped at 60 s.
 - Missing or unreadable headers change nothing: the governor fails open.
-- Floors are the discovery reservation: enrichment stops at 50 remaining, so it cannot spend what discovery needs.
+- **The reported figure holds only a lane that has had an error of its own in the window.** A healthy lane is never held for the errors of others. An error is any response that is neither 2xx nor 3xx, as ESI counts them; a request that got no response is not one. The count ends at the `Reset` of the first error, whichever lane it was in, or 60 s after it if ESI sent none.
+- Two limits reserve budget for user requests and discovery. Enrichment stops after **20 errors of its own**. With an error in the window, it also stops when ESI reports **20 or fewer left**. That covers its 8 lookups in flight: the last can be sent at 21 left, and if all 8 fail, 13 remain, above discovery's floor of 10. The first 8 lookups of a window are not covered, because none has failed yet when they are sent.
 - If a wait exceeds the client's `rate_limit_wait_budget`, or three waits do not clear it, raise `ESIBudgetExhaustedError`. A user request (1 s budget) therefore fails fast instead of retrying a 420. `_fetch_item_rows` stops on this error just as on a deadline.
 - The first time a consumed route sends `X-Ratelimit-Limit`, log one warning with route, group and limit. That signals CCP has moved the route to token buckets.
 - `main.lifespan` creates one governor, stores it at `app.state.esi_governor`, and gives it to the ingestion client. `get_esi_client` reads it with `getattr(..., None)`, because tests do not run the lifespan (TEST-10). The constructor default is `governor=None`, meaning ungoverned, which keeps existing client tests valid; two tests pin the production wiring.
@@ -399,8 +448,17 @@ class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_cod
 |---|---|
 | `test_absent_headers_never_block` | `wait_needed` is 0 for every lane before and after a header-less response |
 | `test_non_string_and_garbage_headers_are_ignored` | `MagicMock`, `""`, `"nan"`, `"-1"`, `"abc"` |
-| `test_enrichment_yields_before_discovery` | Remain 50: enrichment waits `Reset`, discovery and interactive do not. Remain 10: only interactive goes |
+| `test_errors_of_others_leave_healthy_lanes_alone` | Remain 40 and 0 on 200 successful responses in each lane: no wait |
+| `test_one_error_puts_only_its_own_lane_under_the_floor` | Remain 5 and one error in a lane: only that lane waits |
+| `test_a_sweep_is_not_held_for_errors_of_others` | 32 pages, each reporting Remain 0: all fetched, no sleep |
+| `test_enrichment_stops_after_twenty_errors_of_its_own` | With and without headers; discovery and interactive go on |
+| `test_the_count_of_our_own_errors_starts_again_with_the_window` | 19 more allowed, the 20th stops |
+| `test_lookups_in_flight_cannot_take_what_discovery_needs` | 8 at once from Remain 21, all failing: discovery may still send |
+| `test_enrichment_yields_before_discovery` | With an error in every lane. Remain 20: enrichment waits `Reset`, discovery and interactive do not. Remain 10: only interactive goes |
 | `test_the_budget_reopens_when_the_window_ends` | Clock past `Reset` gives 0 for all lanes |
+| `test_a_figure_ending_half_a_window_later_opens_the_next_window` | 29 s later is the same window, 30 s the next |
+| `test_a_late_response_cannot_end_a_window_early` | The hold keeps its end |
+| `test_a_figure_of_the_window_before_is_not_held_against_this_one` | A late Remain 0 is ignored |
 | `test_420_blocks_every_route_until_reset` | Also with `Reset` missing: 60 s |
 | `test_429_blocks_only_its_own_route` | Items blocked, region list free |
 | `test_a_request_client_fails_fast_when_the_budget_is_spent` | Raises, no sleep, transport not called |
@@ -410,7 +468,7 @@ class ESIBudgetExhaustedError(ESIWorkStoppedError): ...             # status_cod
 | `test_the_first_token_bucket_header_is_logged_once` | Two responses, one warning |
 | `test_lifespan_and_request_clients_share_one_governor` | Same object |
 
-**Migration:** none. **DEPLOY-2:** in-process state is correct **only** with one worker and one instance; say so in the class docstring. A later second process would need the state in Valkey. **ESI-4:** error-limit headers are not in ESI's published spec, so the monitor cannot track them; the fail-open test is the protection. **Merge class:** Routine: no persisted state, schema or public contract changes, and an over-cautious governor only delays enrichment.
+**Migration:** none. **DEPLOY-2:** in-process state is correct **only** with one worker and one instance; say so in the class docstring. A later second process would need the state in Valkey. **ESI-4:** error-limit headers are not in ESI's published spec, so the monitor cannot track them; the fail-open test is the protection. **Merge class:** Review, data integrity: the lookup fix built with this slice decides what is stored over existing item names. The governor itself persists nothing, and an over-cautious one only delays enrichment.
 
 ---
 
@@ -607,8 +665,8 @@ class Settings:
 ## What I am uncertain about
 
 - **How production behaves today.** I did not query it. Corpus size, churn and run duration are July figures; Slice 1 replaces them.
-- **Whether other clients share our outbound address on Render.** The governor assumes they might. If they use much of the error budget, enrichment will slow for reasons outside our logs; the wait counter would show it.
-- **The floors (5, 10, 50) and job budgets** are reasoned, not measured.
+- **How much of the error budget others on our address use.** Render [shares outbound address ranges](https://render.com/docs/outbound-ip-addresses) among all services in a region, so some of the budget is probably not ours to spend. Healthy requests are unaffected until others spend all 100, and then every route is refused until the minute ends. With enrichment failing, refusals begin when others cause about 73. The budget gauge, the wait counter and the "Holding enrichment requests" log line would show it. Render also sells dedicated outbound addresses.
+- **The floors (5, 10, 20), enrichment's allowance of 20 errors and the job budgets** are reasoned or simulated, not measured in production.
 - **A restart sweeps before expiry.** Any deploy refetches lists ESI already served us. This is rare, and those pages come from CCP's cache, but strictly it is an early fetch.
 - **Whether `Last-Modified` equality always holds.** CCP documents it, and 64 Forge page reads agreed except across an expiry. If healthy sweeps are rejected, Slice 2's three attempts will turn into region failures; watch `partial` and `failure` counts after that deploy.
 - **Postgres load at double cadence.** `last_seen_at` is indexed, so each restamp writes a new row version and touches every index on the table. Decision 5 and Slice 6's gate exist for this.
@@ -631,6 +689,8 @@ class Settings:
 | 2 | If ESI's page headers disagree on healthy sweeps, all discovery fails | Missing `Last-Modified` only warns; the rest is accepted and listed as uncertain |
 | 3 | A boot-time validator on the run budget could stop the service starting | Clamp instead of raise |
 | 4 | An endless wait if the budget never recovers | Three waits, then an error |
+| 4 | An independent review of the code found healthy lanes held for others' errors, user requests refused with 50 errors allowed, and a late response ending a hold early | A lane needs an error of its own; 20 allowed; responses of the window before are ignored |
+| 4 | The same reviewer checked those fixes: both confirmed, with no data problem in 150 more histories. A slow response could still prolong a hold | The earliest end of a window is kept |
 | 5b | A spent budget during type lookups would back off 200 healthy contracts | Stop errors leave the batch unchanged |
 | 5b | Retrying an unresolved type after 5 minutes refetches items before expiry | First retry after an hour |
 | 5b | Chunked discovery commits would hide live contracts mid-write | One transaction |

@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,12 +27,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import fastapi_app.services.background_aggregation as bg_agg
 from fastapi_app.core.esi_client_class import ESIClient, esi_route_label
+from fastapi_app.core.esi_governor import ERROR_BUDGET_FLOOR, EsiGovernor, Lane
 from fastapi_app.core.exceptions import ESIRequestFailedError
 from fastapi_app.models.contracts import Contract, ContractItem, EsiTaxonomyCache
 from fastapi_app.schemas.contracts import ITEM_BEARING_CONTRACT_TYPES, ContractType
 from fastapi_app.services.background_aggregation import ContractAggregationService
 from fastapi_app.services.contract_service import still_listed_by_esi
-from fastapi_app.tests.clock_double import Clock
+from fastapi_app.tests.clock_double import Clock, StandingStill
 from fastapi_app.tests.lock_double import FakeLockRedis as _FakeLockRedis
 from fastapi_app.tests.metric_samples import label_values, metric_value
 
@@ -5240,9 +5242,9 @@ async def test_a_type_lookup_that_runs_out_of_time_leaves_the_contract_as_it_was
         assert json.loads(store[INGEST_KEY])["outcome"] == "success"
         assert [message for _, _, message in _loud_records(caplog)] == [
             f"ESI request to {path} failed with status 503. Attempt 1/3.",
-            f"{kind} resolution ran out of time with 1 of 2 ids left.",
-            "The items of 1 contracts were not stored, for want of time to look up their "
-            "types; they are fetched again next run.",
+            f"{kind} resolution stopped with 1 of 2 ids left.",
+            "The items of 1 contracts were not stored, because looking up their types was "
+            "stopped; they are tried again next run.",
         ]
 
         server.late = False
@@ -5271,6 +5273,501 @@ async def test_a_half_looked_up_contract_is_not_flagged_from_the_half_that_resol
 
     assert await _enrichment_state(db_session, 960001) == (False, "PENDING_ITEMS", 0)
     assert await _stored_items(db_session, 960001) == []
+
+
+# --- the shared error budget -------------------------------------------------
+# Item fetching and type lookups are the first to stop when ESI's error budget runs low.
+# Discovery must go on regardless, and a run held back must still end when its time is up.
+
+
+class _BudgetRunsLow(_EsiServer):
+    """ESI whose responses to `low_on` report `remain` errors left for the next 60 s."""
+
+    low_on: str | None = None
+    remain = 20
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        response = super().__call__(request)
+        if self.low_on and self.low_on in request.url.path:
+            response.headers["X-Esi-Error-Limit-Remain"] = str(self.remain)
+            response.headers["X-Esi-Error-Limit-Reset"] = "60"
+        return response
+
+
+def _govern(
+    service: ContractAggregationService, clock: Clock, after_errors_in: Iterable[Lane] = ()
+) -> None:
+    """A governor for the service, which has seen one error in each of the given lanes."""
+    service.esi_client.governor = EsiGovernor(lambda: clock.now)
+    for lane in after_errors_in:
+        service.esi_client.governor.observe(lane, "other", 404, {})
+
+
+async def test_item_loop_stops_when_the_enrichment_budget_is_spent(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The budget never recovers here, so the second contract gives up after three waits.
+    The rest are not tried, the first keeps what was fetched, and all are listed."""
+    listed = [960001, 960002, 960003]
+    server = _BudgetRunsLow(
+        item_pages={cid: [[_item_row(cid, 587)]] for cid in listed},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    clock = Clock(monkeypatch)
+    sleep = StandingStill()
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    before = _item_fetches_counted()
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        for lookup in (
+            service.esi_client.get_universe_type(587),
+            service.esi_client.get_universe_group(25),
+            service.esi_client.get_universe_category(6),
+        ):
+            await lookup
+        _govern(service, clock, after_errors_in=[Lane.ENRICHMENT])
+        server.low_on = "/contracts/public/items/"
+        await service.run_aggregation()
+
+    assert [server.item_pages_requested(cid) for cid in listed] == [[1], [], []]
+    assert sleep.slept == [60] * 3
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Item fetching stopped with 2 contracts left for the next run: ESI request failed "
+        "with status 420: ESI's rate limits hold /v1/contracts/public/items/960002/?page=1 "
+        "back for another 60s"
+    ]
+    assert await _visible_contracts(db_session) == set(listed)
+    assert [(await _enrichment_state(db_session, cid))[1] for cid in listed] == [
+        "COMPLETED", "PENDING_ITEMS", "PENDING_ITEMS",
+    ]
+    assert _increases(before, _item_fetches_counted()) == {"complete": 1}
+    assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+
+async def test_errors_of_others_do_not_slow_a_healthy_run(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Our outbound address is shared, so others can leave none of the budget all hour."""
+    listed = list(range(960001, 960061))
+    server = _BudgetRunsLow(
+        item_pages={cid: [[_item_row(cid, 587)]] for cid in listed},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    server.low_on, server.remain = "/", 0
+    clock = Clock(monkeypatch)
+    sleep = AsyncMock()
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        _govern(service, clock)
+        await service.run_aggregation()
+
+    sleep.assert_not_awaited()
+    states = [(await _enrichment_state(db_session, cid))[1] for cid in listed]
+    assert states == ["COMPLETED"] * 60
+
+
+async def test_lookups_in_flight_cannot_take_what_discovery_needs():
+    """The worst case: every lookup that may run at once is sent on the last figure that
+    allows it, and all of them fail. Discovery must still be allowed to send afterwards."""
+    governor = EsiGovernor(lambda: 1000.0)
+    remaining = ERROR_BUDGET_FLOOR[Lane.ENRICHMENT] + 1
+    in_flight = 0
+    all_in_flight = asyncio.Event()
+
+    def headers() -> dict[str, str]:
+        return {"X-Esi-Error-Limit-Remain": str(remaining), "X-Esi-Error-Limit-Reset": "60"}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal remaining, in_flight
+        in_flight += 1
+        if in_flight == bg_agg.ENRICHMENT_CONCURRENCY:
+            all_in_flight.set()
+        await all_in_flight.wait()
+        remaining -= 1
+        return httpx.Response(404, headers=headers())
+
+    for lane in (Lane.DISCOVERY, Lane.ENRICHMENT):
+        governor.observe(lane, "other", 404, headers())
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net", transport=httpx.MockTransport(respond)
+    ) as http_client:
+        client = ESIClient(MagicMock(), http_client, _EsiCache(), governor=governor)
+        async with asyncio.timeout(5):
+            await bg_agg._resolve_esi_objects(
+                client.get_universe_type, range(bg_agg.ENRICHMENT_CONCURRENCY), "Type"
+            )
+
+    assert governor.wait_needed(Lane.ENRICHMENT, "universe_static") == 60
+    assert governor.wait_needed(Lane.DISCOVERY, "region_contracts") == 0
+
+
+async def test_a_type_lookup_the_budget_does_not_allow_leaves_the_contract_as_it_was(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Our own refusal to ask is no answer about the type, unlike a failed lookup."""
+    server = _BudgetRunsLow(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", StandingStill())
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        stored = await _stored_items(db_session, 960001)
+        old_version = bg_agg.ENRICHMENT_VERSION
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", old_version + 1)
+        _forget_static_data(service)
+        _govern(service, clock, after_errors_in=[Lane.ENRICHMENT])
+        server.low_on = "/contracts/public/items/"
+        caplog.clear()
+        await service.run_aggregation()
+
+    assert await _stored_items(db_session, 960001) == stored
+    assert await _enrichment_state(db_session, 960001) == (True, "COMPLETED", old_version)
+    assert [message for _, _, message in _loud_records(caplog)] == [
+        "Type resolution stopped with 1 of 1 ids left.",
+        "The items of 1 contracts were not stored, because looking up their types was "
+        "stopped; they are tried again next run.",
+    ]
+
+
+async def test_a_run_held_back_every_minute_still_ends_on_time(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Others keep ESI's budget low all hour and every second contract fails, so each window
+    lets one item fetch succeed and one fail. The run stops asking at the time it always does
+    and stores what it has."""
+    listed = list(range(960001, 960101))
+    failing = listed[1::2]
+    item_pages: dict[int, list] = {cid: [[_item_row(cid, 587)]] for cid in listed}
+    server = _BudgetRunsLow(
+        item_pages=item_pages | {cid: [lambda request: httpx.Response(404)] for cid in failing},
+        regions={10000002: [_ship_contract_dict(cid) for cid in listed]},
+    )
+    clock = Clock(monkeypatch)
+
+    async def sleep(seconds: float) -> None:
+        clock.advance(seconds)
+
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", sleep)
+    server.low_on = "/contracts/public/items/"
+    async with _ingestion_over(server, monkeypatch) as (service, store):
+        _govern(service, clock)
+        started = clock.now
+        await service.run_aggregation()
+
+        asked = [cid for cid in listed if server.item_pages_requested(cid) == [1]]
+        assert asked == listed[:80]
+        assert clock.now - started <= 2700
+        *failed, stopped = [message for _, _, message in _loud_records(caplog)]
+        assert [message.split(":")[0] for message in failed] == [
+            f"Failed to fetch items for contract {cid}" for cid in asked if cid in failing
+        ]
+        assert stopped.startswith("Item fetching stopped with 20 contracts left for the next run")
+        assert await _visible_contracts(db_session) == set(listed)
+        states = {cid: (await _enrichment_state(db_session, cid))[1] for cid in listed}
+        fetched = [cid for cid in asked if cid not in failing]
+        assert states == dict.fromkeys(listed, "PENDING_ITEMS") | dict.fromkeys(fetched, "COMPLETED")
+        assert json.loads(store[INGEST_KEY])["outcome"] == "success"
+
+        server.low_on = None
+        server.item_pages = item_pages
+        clock.advance(HOUR)
+        await service.run_aggregation()
+
+    states_after = [(await _enrichment_state(db_session, cid))[1] for cid in listed]
+    assert states_after == ["COMPLETED"] * 100
+
+
+# --- failed lookups ----------------------------------------------------------
+# ESI can fail to say what a type or a group is while everything else works. What an
+# earlier run learned about the item is still the best answer there is, and the contract's
+# items, once stored, do not have to be asked for again to try the lookup again.
+
+
+class _LookupFails(_EsiServer):
+    """ESI that answers the static lookups named in `failing` with an error status."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.failing: dict[str, int] = {}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if status := self.failing.get(request.url.path):
+            self.requests.append(request)
+            return httpx.Response(status)
+        return super().__call__(request)
+
+    def times_requested(self, path: str) -> int:
+        return sum(request.url.path == path for request in self.requests)
+
+
+RIFTER_TYPE = "/v3/universe/types/587/"
+FRIGATE_GROUP = "/v1/universe/groups/25/"
+
+
+def _forget_static_data(service: ContractAggregationService) -> None:
+    """Empty the client's cache, as its 24-hour lifetime does."""
+    service.esi_client.redis_client.store.clear()
+
+
+@pytest.mark.parametrize(
+    "path, status, attempts",
+    [(RIFTER_TYPE, 503, 3), (RIFTER_TYPE, 404, 1), (FRIGATE_GROUP, 503, 3), (FRIGATE_GROUP, 404, 1)],
+)
+async def test_a_failed_lookup_keeps_what_is_already_stored(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, path, status, attempts
+):
+    """Both contracts are fetched again after an enrichment fix, and ESI fails to say what
+    one item is. That item keeps its stored name, group and category, and its contract is
+    left incomplete, so the next run looks again without asking for the items again."""
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    mineral, ship = 960001, 960002
+    server = _LookupFails(
+        item_pages={mineral: [[_item_row(1, 34)]], ship: [[_item_row(2, 587), _item_row(3, 34)]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (mineral, ship)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        ship_items = await _stored_items(db_session, ship)
+        assert [
+            (i["type_name"], i["group_id"], i["market_group_id"], i["category_id"], i["category"])
+            for i in ship_items
+        ] == [("Rifter", 25, 64, 6, "ship"), ("Tritanium", 18, 1857, 4, None)]
+
+        old_version = bg_agg.ENRICHMENT_VERSION
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", old_version + 1)
+        _forget_static_data(service)
+        server.failing[path] = status
+        server.requests.clear()
+        await service.run_aggregation()
+
+        assert server.times_requested(path) == attempts
+        assert await _stored_items(db_session, ship) == ship_items
+        assert await _enrichment_state(db_session, ship) == (
+            True, "ENRICHMENT_INCOMPLETE", old_version
+        )
+        assert await _enrichment_state(db_session, mineral) == (
+            False, "COMPLETED", old_version + 1
+        )
+
+        server.failing.clear()
+        server.requests.clear()
+        await service.run_aggregation()
+
+        assert server.item_pages_requested(ship) == []
+        assert await _stored_items(db_session, ship) == ship_items
+        assert await _enrichment_state(db_session, ship) == (True, "COMPLETED", old_version + 1)
+
+
+async def test_a_record_of_another_type_keeps_nothing_of_the_stored_one(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """What is stored describes the type it was looked up for, not whatever has its record id."""
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        assert [i["type_name"] for i in await _stored_items(db_session, 960001)] == ["Rifter"]
+
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        server.item_pages[960001] = [[_item_row(1, 34)]]
+        server.failing["/v3/universe/types/34/"] = 404
+        await service.run_aggregation()
+
+    [item] = await _stored_items(db_session, 960001)
+    assert item["type_id"] == 34
+    looked_up = ("type_name", "group_id", "market_group_id", "category_id", "category")
+    assert [item[column] for column in looked_up] == [None] * 5
+    assert (await _enrichment_state(db_session, 960001))[1] == "ENRICHMENT_INCOMPLETE"
+
+
+async def test_a_type_that_never_resolves_does_not_refetch_its_contract(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The contract and its items are stored at once, without the name. Each later run costs
+    ESI one lookup of the type, however many contracts hold it, and no item fetch."""
+    first, second = 960001, 960002
+    server = _LookupFails(
+        item_pages={first: [[_item_row(1, 587)]], second: [[_item_row(2, 587)]]},
+        regions={10000002: [_ship_contract_dict(cid) for cid in (first, second)]},
+    )
+    server.failing[RIFTER_TYPE] = 404
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        for run in range(1, 4):
+            await service.run_aggregation()
+            assert server.times_requested(RIFTER_TYPE) == run
+            for contract in (first, second):
+                assert server.item_pages_requested(contract) == [1]
+                assert await _enrichment_state(db_session, contract) == (
+                    False, "ENRICHMENT_INCOMPLETE", 0
+                )
+                items = await _stored_items(db_session, contract)
+                assert [(i["type_id"], i["type_name"]) for i in items] == [(587, None)]
+        assert await _visible_contracts(db_session) == {first, second}
+
+        # A contract fetched for the first time is written together with the stored ones.
+        server.failing.clear()
+        server.item_pages[960003] = [[_item_row(3, 34)]]
+        server.regions[10000002] = [
+            _ship_contract_dict(cid) for cid in (first, second, 960003)
+        ]
+        await service.run_aggregation()
+        assert server.times_requested(RIFTER_TYPE) == 4
+        assert (await _enrichment_state(db_session, 960003))[1] == "COMPLETED"
+
+        _forget_static_data(service)
+        await service.run_aggregation()
+        assert server.times_requested(RIFTER_TYPE) == 4
+
+    for contract in (first, second):
+        assert server.item_pages_requested(contract) == [1]
+        assert await _enrichment_state(db_session, contract) == (
+            True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+        )
+        assert (await _stored_items(db_session, contract))[0]["type_name"] == "Rifter"
+
+
+async def test_looking_again_keeps_every_other_item_field(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The second attempt starts from the stored rows, so nothing the item route sent may
+    be lost on the way through them."""
+    row = {
+        "record_id": 1, "type_id": 587, "quantity": 7, "is_included": True,
+        "is_singleton": True, "is_blueprint_copy": True, "raw_quantity": -2, "runs": 10,
+        "material_efficiency": 9, "time_efficiency": 18, "item_id": 1040000000001,
+    }
+    server = _LookupFails(
+        item_pages={960001: [[row]]}, regions={10000002: [_ship_contract_dict(960001)]}
+    )
+    server.failing[RIFTER_TYPE] = 404
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        server.failing.clear()
+        await service.run_aggregation()
+
+    stored = (await _stored_items(db_session, 960001))[0]
+    assert {name: stored[name] for name in row} == row
+    assert stored["type_name"] == "Rifter"
+
+
+async def test_a_lookup_that_succeeds_still_replaces_what_is_stored(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Only a lookup that failed falls back on the stored values. A type that left the
+    market and stopped being a ship must lose both."""
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        _forget_static_data(service)
+        server.TYPES = {587: {"name": "Rifter Wreck", "group_id": 18}}
+        await service.run_aggregation()
+
+    item = (await _stored_items(db_session, 960001))[0]
+    assert (item["type_name"], item["group_id"], item["market_group_id"]) == ("Rifter Wreck", 18, None)
+    assert (item["category_id"], item["category"]) == (4, None)
+    assert (await _enrichment_state(db_session, 960001))[0] is False
+
+
+async def test_the_category_of_a_former_group_is_not_kept(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """The stored category describes the stored group. Once the type has moved to another
+    group, keeping it would file the item under a category it may not belong to."""
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        _forget_static_data(service)
+        server.TYPES = {587: {"name": "Rifter", "group_id": 18, "market_group_id": 64}}
+        server.failing["/v1/universe/groups/18/"] = 404
+        await service.run_aggregation()
+
+    item = (await _stored_items(db_session, 960001))[0]
+    assert (item["type_name"], item["group_id"]) == ("Rifter", 18)
+    assert (item["category_id"], item["category"]) == (None, None)
+    assert (await _enrichment_state(db_session, 960001))[1] == "ENRICHMENT_INCOMPLETE"
+
+
+async def test_a_type_answered_without_its_name_keeps_the_stored_one(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """Half an answer is used for the half it holds. The group it names is current, so the
+    category looked up from that group must not be paired with the stored group."""
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        _forget_static_data(service)
+        server.TYPES = {587: {"group_id": 18, "market_group_id": 1857}}
+        await service.run_aggregation()
+
+    item = (await _stored_items(db_session, 960001))[0]
+    assert (item["type_name"], item["group_id"], item["market_group_id"]) == ("Rifter", 18, 1857)
+    assert (item["category_id"], item["category"]) == (4, None)
+    assert (await _enrichment_state(db_session, 960001))[1] == "ENRICHMENT_INCOMPLETE"
+
+
+async def test_a_run_that_misses_a_region_still_knows_its_items_are_stored(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """A region that fails to load says nothing about its contracts, so the next run to see
+    them must not fetch items it already holds."""
+    other = 10000043
+    listed = {10000002: [_ship_contract_dict(960001)], other: [_ship_contract_dict(960002)]}
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 34)]], 960002: [[_item_row(2, 587)]]},
+        regions=dict(listed),
+    )
+    server.failing[RIFTER_TYPE] = 404
+    async with _ingestion_over(server, monkeypatch, regions=[10000002, other]) as (service, _):
+        await service.run_aggregation()
+        server.regions[other] = lambda request: httpx.Response(403)
+        await service.run_aggregation()
+        server.regions[other] = listed[other]
+        await service.run_aggregation()
+
+    assert server.times_requested(RIFTER_TYPE) == 2
+    assert server.item_pages_requested(960002) == [1]
+
+
+async def test_items_a_failed_run_did_not_store_are_fetched_again(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """What a run fetched counts as stored only once its commit has finished. Here the
+    stored rows are an earlier enrichment's, which the current one must not build on."""
+    server = _LookupFails(
+        item_pages={960001: [[_item_row(1, 587)]]},
+        regions={10000002: [_ship_contract_dict(960001)]},
+    )
+    async with _ingestion_over(server, monkeypatch) as (service, _):
+        await service.run_aggregation()
+        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        _forget_static_data(service)
+        server.failing[RIFTER_TYPE] = 404
+        with patch.object(
+            AsyncSession, "commit", AsyncMock(side_effect=RuntimeError("commit refused"))
+        ):
+            await service.run_aggregation()
+        assert server.item_pages_requested(960001) == [1, 1]
+
+        await service.run_aggregation()
+        assert server.item_pages_requested(960001) == [1, 1, 1]
+        await service.run_aggregation()
+        assert server.item_pages_requested(960001) == [1, 1, 1]
 
 
 # --- cancellation ------------------------------------------------------------
