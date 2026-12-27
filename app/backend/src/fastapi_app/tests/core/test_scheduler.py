@@ -14,6 +14,7 @@ from fastapi_app.core.config import settings
 from fastapi_app.core.scheduler import (
     add_aggregation_job,
     add_discord_delivery_job,
+    add_market_price_refresh_job,
     add_watchlist_matcher_job,
     create_scheduler,
     stop_scheduler,
@@ -76,6 +77,7 @@ class _SlowToStopService:
     run_aggregation = _run
     run_matching = _run
     run_delivery = _run
+    run_refresh = _run
 
 
 def _add_delivery_job_now(scheduler, service, app_settings):
@@ -88,8 +90,17 @@ def _add_matcher_job_now(scheduler, service, app_settings):
     scheduler.modify_job("match_watchlists", next_run_time=datetime.now())
 
 
+def _add_price_job_now(scheduler, service, app_settings):
+    turned_on = app_settings.model_copy(update={"MARKET_PRICE_REFRESH_ENABLED": True})
+    add_market_price_refresh_job(scheduler, service, turned_on)
+    scheduler.modify_job("refresh_market_prices", next_run_time=datetime.now())
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("add_job", [add_aggregation_job, _add_matcher_job_now, _add_delivery_job_now])
+@pytest.mark.parametrize(
+    "add_job",
+    [add_aggregation_job, _add_matcher_job_now, _add_delivery_job_now, _add_price_job_now],
+)
 async def test_stopping_waits_for_a_running_job_to_clean_up(add_job):
     scheduler = create_scheduler(FastAPI(), settings)
     service = _SlowToStopService()

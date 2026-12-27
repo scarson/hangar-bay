@@ -17,6 +17,7 @@ from .core.http_client import init_http_client, close_http_client
 from .core.scheduler import (
     add_aggregation_job,
     add_discord_delivery_job,
+    add_market_price_refresh_job,
     add_watchlist_matcher_job,
     create_scheduler,
     stop_scheduler,
@@ -30,6 +31,7 @@ from .services.background_aggregation import ContractAggregationService  # For m
 from .services.watchlist_matcher import WatchlistMatcherService
 from .services.discord_delivery import DiscordDeliveryService
 from .services.discord_pause import DiscordPause
+from .services.market_price_refresh import MarketPriceRefreshService
 from .api import contracts as contracts_router
 from .api import auth as auth_router
 from .api import ops as ops_router
@@ -74,6 +76,15 @@ async def lifespan(app: FastAPI):
     add_watchlist_matcher_job(scheduler, matcher_service, settings)
     delivery_service = DiscordDeliveryService(settings, app.state.discord_pause)
     add_discord_delivery_job(scheduler, delivery_service, settings)
+    price_service = MarketPriceRefreshService(
+        # Its own client, because each pull sets the client's deadline. It has no patience for
+        # rate limits: a refused pull ends, which leaves what remains to contract ingestion.
+        esi_client=ESIClient(
+            settings=settings, governor=app.state.esi_governor, rate_limit_wait_budget=0
+        ),
+        settings=settings,
+    )
+    add_market_price_refresh_job(scheduler, price_service, settings)
     scheduler.start()
     logging.info("Application startup complete with all services initialized.")
 

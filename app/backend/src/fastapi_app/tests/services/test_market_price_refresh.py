@@ -1,0 +1,421 @@
+# ABOUTME: Tests for the hourly Jita price refresh: what it stores, when it keeps the old prices, what it logs.
+# ABOUTME: Runs the real ESI client over a scripted transport, against committed rows in Postgres.
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+from structlog.testing import capture_logs
+
+import fastapi_app.main as main_mod
+import fastapi_app.services.market_price_refresh as refresh_mod
+from fastapi_app.core.config import Settings, settings
+from fastapi_app.core.esi_client_class import ESIClient
+from fastapi_app.core.scheduler import add_market_price_refresh_job, create_scheduler
+from fastapi_app.models import MarketTypePrice
+from fastapi_app.services.market_price_refresh import MarketPriceRefreshService
+from fastapi_app.services.scheduled_jobs import run_market_price_refresh_job
+from fastapi_app.tests.clock_double import Clock
+
+NOW = datetime(2026, 12, 27, 13, 0, tzinfo=timezone.utc)
+JITA = 60003760
+ORDERS_PATH = "/v1/markets/10000002/orders/"
+AVERAGES_PATH = "/v1/markets/prices/"
+
+
+class _NoValkey:
+    """Fails on any use: a stored order page would evict user sessions."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the price refresh used Valkey: {name}")
+
+
+class _Market:
+    """ESI's two market routes, answering from `pages` and `averages`."""
+
+    def __init__(self):
+        self.pages: list[list[dict]] = [[]]
+        self.averages: list[dict] = [{"type_id": 1, "average_price": 100.0}]
+        self.answers: dict[str, httpx.Response] = {}
+        self.on_request = lambda request: None
+        self.requests: list[str] = []
+
+    def sell(self, prices: dict[int, float], units: int = 4) -> None:
+        """Put one order for each type on a single page."""
+        self.pages = [[_order(type_id, price, units) for type_id, price in prices.items()]]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page")
+        name = "averages" if request.url.path == AVERAGES_PATH else f"page {page}"
+        self.requests.append(name)
+        self.on_request(request)
+        if name in self.answers:
+            return self.answers[name]
+        if name == "averages":
+            return httpx.Response(200, json=self.averages)
+        assert request.url.path == ORDERS_PATH
+        if int(page) > len(self.pages):
+            return httpx.Response(404, json={"error": "Requested page does not exist!"})
+        return httpx.Response(
+            200, json=self.pages[int(page) - 1], headers={"X-Pages": str(len(self.pages))}
+        )
+
+
+_order_ids = iter(range(1, 10**9))
+
+
+def _order(type_id: int, price: float, units: int = 4, order_id: int | None = None) -> dict:
+    return {
+        "order_id": order_id or next(_order_ids),
+        "type_id": type_id,
+        "location_id": JITA,
+        "is_buy_order": False,
+        "price": price,
+        "volume_remain": units,
+    }
+
+
+class _World:
+    """A refresh service, the market it reads and the table it writes."""
+
+    def __init__(self, sessions, http_client, market):
+        self.market = market
+        self.now = NOW
+        self.sessions = sessions
+        self._http_client = http_client
+        self.service = self.new_process()
+
+    def new_process(self) -> MarketPriceRefreshService:
+        client = ESIClient(settings, self._http_client, _NoValkey(), rate_limit_wait_budget=0)
+        self.service = MarketPriceRefreshService(client, settings, now_fn=self._read_clock)
+        return self.service
+
+    def _read_clock(self) -> datetime:
+        """Moves on with each reading, as it would during a pull that takes minutes."""
+        read = self.now
+        self.now += timedelta(minutes=1)
+        return read
+
+    async def refresh(self) -> dict:
+        """Run the job once and return the one event it logs."""
+        with capture_logs() as logs:
+            await self.service.run_refresh()
+        events = [log for log in logs if log.get("event_name") == "market_price_refresh"]
+        assert len(events) == 1, logs
+        return events[0]
+
+    async def stored(self) -> dict[int, MarketTypePrice]:
+        async with self.sessions() as session:
+            rows = await session.scalars(select(MarketTypePrice))
+            return {row.type_id: row for row in rows}
+
+    async def prices(self) -> dict[int, Decimal]:
+        return {type_id: row.sell_levels[0][0] for type_id, row in (await self.stored()).items()}
+
+
+@pytest_asyncio.fixture
+async def world(committed_sessions, monkeypatch):
+    monkeypatch.setattr(refresh_mod, "AsyncSessionLocal", committed_sessions)
+    monkeypatch.setattr("fastapi_app.core.esi_client_class.asyncio.sleep", AsyncMock())
+    market = _Market()
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net", transport=httpx.MockTransport(market)
+    ) as http_client:
+        yield _World(committed_sessions, http_client, market)
+
+
+# --- a successful pull ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_pull_stores_every_type_on_sale_with_its_average(world):
+    world.market.pages = [[_order(587, 10.5, 6), _order(34, 4.01, 40)], [_order(587, 9.25, 2)]]
+    world.market.averages = [
+        {"type_id": 587, "average_price": 10.01, "adjusted_price": 3.0},
+        {"type_id": 34, "adjusted_price": 3.9},
+        {"type_id": 35, "average_price": 8.0},
+    ]
+    event = await world.refresh()
+
+    rows = await world.stored()
+    assert set(rows) == {587, 34}
+    rifter, tritanium = rows[587], rows[34]
+    assert rifter.sell_levels == ((Decimal("9.25"), 2),)
+    assert (rifter.sell_volume, rifter.sell_order_count) == (8, 2)
+    assert rifter.average_price == Decimal("10.01")
+    assert tritanium.sell_levels == ((Decimal("4.01"), 10),)
+    assert tritanium.average_price is None
+    assert event["success"] is True
+    assert (event["pages"], event["orders"], event["types"]) == (2, 3, 2)
+    assert event["duration_ms"] > 0
+
+
+@pytest.mark.asyncio
+async def test_every_row_carries_the_time_the_pull_started(world):
+    world.market.sell({587: 10, 34: 4})
+    await world.refresh()
+    assert {row.priced_at for row in (await world.stored()).values()} == {NOW}
+
+
+@pytest.mark.asyncio
+async def test_averages_are_asked_for_before_the_order_book(world):
+    world.market.pages = [[_order(587, 10)], [_order(34, 4)]]
+    await world.refresh()
+    assert world.market.requests == ["averages", "page 1", "page 2"]
+
+
+@pytest.mark.asyncio
+async def test_a_second_pull_replaces_every_price(world):
+    """Production runs this path every hour, and the empty-table one only once."""
+    world.market.sell({587: 10, 34: 4, 35: 8})
+    await world.refresh()
+    world.market.sell({587: 11, 34: 4, 36: 50})
+    await world.refresh()
+    assert await world.prices() == {587: 11, 34: 4, 36: 50}
+    assert len({row.priced_at for row in (await world.stored()).values()}) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_book_wider_than_one_statement_can_bind_is_stored_whole(world):
+    """6,000 rows of 6 columns are 36,000 values; asyncpg binds at most 32,767."""
+    prices = {type_id: type_id for type_id in range(1, 6001)}
+    world.market.sell(prices)
+    await world.refresh()
+    world.market.sell(prices)
+    await world.refresh()
+    assert await world.prices() == prices
+
+
+@pytest.mark.asyncio
+async def test_the_book_can_get_shorter_during_a_pull(world):
+    """ESI rebuilds it every five minutes, so page 1's total may no longer hold later."""
+    first, second, third = [_order(587, 10)], [_order(34, 4)], [_order(35, 8)]
+    world.market.pages = [first, second, third]
+
+    def drop_the_last_page(request):
+        if request.url.params.get("page") == "2":
+            world.market.pages = [first, second]
+
+    world.market.on_request = drop_the_last_page
+    assert (await world.refresh())["success"] is True
+    assert world.market.requests == ["averages", "page 1", "page 2"]
+    assert await world.prices() == {587: 10, 34: 4}
+
+
+@pytest.mark.asyncio
+async def test_the_book_can_get_longer_during_a_pull(world):
+    world.market.pages = [[_order(587, 10)], [_order(34, 4)]]
+
+    def add_a_page(request):
+        if request.url.params.get("page") == "2":
+            world.market.pages.append([_order(35, 8)])
+
+    world.market.on_request = add_a_page
+    await world.refresh()
+    assert await world.prices() == {587: 10, 34: 4, 35: 8}
+
+
+# --- a discarded pull -----------------------------------------------------------
+
+
+async def _assert_discarded(world: _World, reason: str) -> None:
+    before = {type_id: row.priced_at for type_id, row in (await world.stored()).items()}
+    event = await world.refresh()
+    assert event["log_level"] == "error"
+    assert event["success"] is False
+    assert reason in event["error_message"]
+    after = {type_id: row.priced_at for type_id, row in (await world.stored()).items()}
+    assert after == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, reason",
+    [
+        (httpx.Response(500), "500"),
+        (httpx.Response(404), "404"),
+        (httpx.Response(200, json=[{"order_id": 1}], headers={"X-Pages": "2"}), "KeyError"),
+    ],
+    ids=["server error", "missing page", "malformed order"],
+)
+async def test_one_failed_page_keeps_the_old_prices(world, answer, reason):
+    world.market.sell({587: 10, 34: 4})
+    await world.refresh()
+    world.market.pages = [[_order(587, 99), _order(34, 99)], [_order(35, 99)]]
+    world.market.answers["page 2"] = answer
+    await _assert_discarded(world, reason)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer", [httpx.Response(500), httpx.Response(200, json=[])], ids=["failed", "empty"]
+)
+async def test_a_pull_without_averages_keeps_the_old_prices(world, answer):
+    """No Jita price can be used without an average to hold it against."""
+    world.market.sell({587: 10})
+    await world.refresh()
+    world.market.requests.clear()
+    world.market.answers["averages"] = answer
+    await _assert_discarded(world, "ESI")
+    assert set(world.market.requests) == {"averages"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [420, 429])
+async def test_a_rate_limit_ends_the_pull_at_once(world, status):
+    world.market.sell({587: 10})
+    await world.refresh()
+    world.market.requests.clear()
+    world.market.pages = [[_order(587, 11)]] * 3
+    world.market.answers["page 2"] = httpx.Response(status, headers={"Retry-After": "1"})
+    await _assert_discarded(world, str(status))
+    assert world.market.requests == ["averages", "page 1", "page 2"]
+
+
+@pytest.mark.asyncio
+async def test_a_pull_with_under_half_the_previous_types_is_discarded(world):
+    world.market.sell({1: 10, 2: 10, 3: 10, 4: 10, 5: 10})
+    await world.refresh()
+    world.market.sell({1: 11, 2: 11})
+    await _assert_discarded(world, "2 types")
+    assert await world.prices() == {1: 10, 2: 10, 3: 10, 4: 10, 5: 10}
+
+
+@pytest.mark.asyncio
+async def test_a_pull_with_exactly_half_the_previous_types_is_kept(world):
+    world.market.sell({1: 10, 2: 10, 3: 10, 4: 10})
+    await world.refresh()
+    world.market.sell({1: 11, 2: 11})
+    await world.refresh()
+    assert await world.prices() == {1: 11, 2: 11}
+
+
+@pytest.mark.asyncio
+async def test_a_first_pull_that_prices_nothing_is_a_failure(world):
+    """An empty table must keep meaning that prices were never loaded."""
+    await _assert_discarded(world, "0 types")
+    assert await world.stored() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_pull_that_would_run_into_the_next_one_is_discarded(world, monkeypatch):
+    clock = Clock(monkeypatch)
+    world.market.sell({587: 10})
+    await world.refresh()
+    world.market.pages = [[_order(587, 11)]] * 4
+    world.market.requests.clear()
+    world.market.on_request = lambda request: clock.advance(1000)
+    await _assert_discarded(world, "No time left")
+    assert world.market.requests == ["averages", "page 1", "page 2"]
+
+
+# --- price movement -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_movement_counts_types_whose_cheapest_unit_moved_over_two_percent(world):
+    world.market.sell({1: 100, 2: 100, 3: 100, 4: 100, 5: 100})
+    first = await world.refresh()
+    assert (first["types_moved"], first["types_compared"]) == (0, 0)
+
+    world.market.sell({1: 102, 2: 98, 3: 102.01, 4: 97.99, 6: 500})
+    second = await world.refresh()
+    assert (second["types_moved"], second["types_compared"]) == (2, 4)
+
+
+# --- when it runs ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age, pulls", [(59, False), (60, True)])
+async def test_a_new_process_does_not_repeat_a_pull_under_an_hour_old(world, age, pulls):
+    world.market.sell({587: 10})
+    await world.refresh()
+    world.market.requests.clear()
+    world.now = NOW + timedelta(minutes=age)
+    await world.new_process().run_refresh()
+    assert bool(world.market.requests) is pulls
+
+
+@pytest.mark.asyncio
+async def test_only_the_first_run_of_a_process_can_be_skipped(world):
+    """Runs an hour apart find prices that are a moment under an hour old."""
+    world.market.sell({587: 10})
+    await world.refresh()
+    world.now = NOW + timedelta(minutes=59)
+    await world.refresh()
+    assert {row.priced_at for row in (await world.stored()).values()} == {
+        NOW + timedelta(minutes=59)
+    }
+
+
+def _settings(**overrides) -> Settings:
+    return Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql+asyncpg://u:p@localhost/x",
+        CACHE_URL="redis://localhost:6379/9",
+        ESI_USER_AGENT="hangar-bay-tests",
+        **overrides,
+    )
+
+
+def test_the_refresh_is_not_scheduled_unless_it_is_turned_on(monkeypatch):
+    monkeypatch.delenv("MARKET_PRICE_REFRESH_ENABLED", raising=False)
+    off = _settings()
+    scheduler = create_scheduler(MagicMock(), off)
+    add_market_price_refresh_job(scheduler, MagicMock(), off)
+    assert scheduler.get_job("refresh_market_prices") is None
+
+
+def test_the_refresh_runs_hourly_from_five_minutes_after_startup():
+    on = _settings(MARKET_PRICE_REFRESH_ENABLED=True)
+    scheduler = create_scheduler(MagicMock(), on)
+    service = MagicMock()
+    before = datetime.now().astimezone()
+    add_market_price_refresh_job(scheduler, service, on)
+    job = scheduler.get_job("refresh_market_prices")
+    assert job.func is run_market_price_refresh_job
+    assert job.args == (service,)
+    assert job.trigger.interval == timedelta(hours=1)
+    assert job.max_instances == 1
+    first_run_in = job.next_run_time - before
+    assert timedelta(minutes=5) <= first_run_in < timedelta(minutes=5, seconds=30)
+
+
+@pytest.mark.asyncio
+async def test_the_job_never_raises(caplog):
+    service = MagicMock()
+    service.run_refresh = AsyncMock(side_effect=RuntimeError("simulated job failure"))
+    with caplog.at_level("INFO"):
+        await run_market_price_refresh_job(service)
+    service.run_refresh.assert_awaited_once()
+    assert "simulated job failure" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_application_gives_the_refresh_a_client_of_its_own(monkeypatch):
+    """A client keeps its connections and deadline on itself, so two jobs cannot share one."""
+    monkeypatch.setattr(main_mod.settings, "ENVIRONMENT", "test")
+    clients = {}
+    for name in ("init_cache", "close_cache", "close_http_client", "create_db_tables"):
+        monkeypatch.setattr(main_mod, name, AsyncMock())
+    for name in ("setup_logging", "init_http_client", "create_scheduler"):
+        monkeypatch.setattr(main_mod, name, MagicMock())
+    for name in ("add_aggregation_job", "add_market_price_refresh_job"):
+        monkeypatch.setattr(
+            main_mod, name,
+            lambda scheduler, service, _, name=name: clients.update({name: service.esi_client}),
+        )
+    for name in ("add_watchlist_matcher_job", "add_discord_delivery_job"):
+        monkeypatch.setattr(main_mod, name, MagicMock())
+
+    async with main_mod.lifespan(main_mod.app):
+        governor = main_mod.app.state.esi_governor
+
+    prices = clients["add_market_price_refresh_job"]
+    assert prices is not clients["add_aggregation_job"]
+    assert prices.governor is governor
+    assert prices.rate_limit_wait_budget == 0
