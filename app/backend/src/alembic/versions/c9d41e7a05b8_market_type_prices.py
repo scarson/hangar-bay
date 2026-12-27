@@ -5,7 +5,7 @@ replaces every row, so there is nothing to backfill, and the downgrade drops
 only data the next refresh rebuilds.
 
 Revision ID: c9d41e7a05b8
-Revises: e48b5d2096c1
+Revises: f4b7c2d80e15
 Create Date: 2026-12-27 00:00:00.000000
 
 """
@@ -18,7 +18,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'c9d41e7a05b8'
-down_revision: Union[str, None] = 'e48b5d2096c1'
+down_revision: Union[str, None] = 'f4b7c2d80e15'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

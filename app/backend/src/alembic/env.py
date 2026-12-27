@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from logging.config import fileConfig
 
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
@@ -62,6 +62,12 @@ async def run_migrations_online_async_cli():
         future=True,
     )
     async with connectable.begin() as connection:
+        # Production's database has 256 MB for everything, and the outgoing instance is still
+        # connected. PostgreSQL's defaults (64 MB and two helpers for an index build) had the
+        # server killed in the middle of a table rewrite (DEPLOY-10). LOCAL suffices: every
+        # migration of one upgrade runs in this transaction.
+        await connection.execute(text("SET LOCAL maintenance_work_mem = '16MB'"))
+        await connection.execute(text("SET LOCAL max_parallel_maintenance_workers = 0"))
         await connection.run_sync(do_run_migrations)
     await connectable.dispose()
 
