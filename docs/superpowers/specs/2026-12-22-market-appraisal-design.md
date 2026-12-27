@@ -144,9 +144,9 @@ is always visible:
 
 - Wherever the value or difference is shown and a rig was left out, the text says "rigs not counted".
 - When every excluded rig has a usable price and the contract is complete, the contract page also
-  shows the value and difference with rigs.
-- When the ask is more than 2% over the value without rigs and more than 2% under it with them, the
-  page adds "Comparison depends on whether you want these rigs."
+  shows the value with rigs. It shows the difference with rigs only when §4.4 allows the one without.
+- When the asking price or buyout being compared is more than 2% over the value without rigs and more
+  than 2% under the value with them, the page adds "Comparison depends on whether you want these rigs."
 
 The list, the sort and the filter use only the figure without rigs. Rigs sold without a ship are
 priced normally.
@@ -155,12 +155,13 @@ priced normally.
 
 | State | When | What is shown |
 |---|---|---|
-| **Complete** | Every offered row is priced or is an excluded rig | The value, and the difference if the contract is comparable |
-| **Partial** | Some rows priced, some not | "Priced 12 of 13 items", the unpriced items by name with their reasons, and a subtotal on the detail page only. Never a difference, never sortable |
-| **None** | No row priced, or the contract's items are not marked complete by ingestion | The reason |
+| **Complete** | Ingestion marked the items complete, at least one offered row is priced, and every other offered row is priced or is an excluded rig | The value, and the difference if the contract is comparable |
+| **Partial** | Ingestion marked the items complete, at least one offered row is priced, and at least one other is unpriced and is not an excluded rig | "Priced 12 of 13 items", the unpriced items by name with their reasons, and a subtotal on the detail page only. Never a difference, never sortable |
+| **None** | Ingestion has not marked the items complete, or no offered row is priced | The reason |
 
 Rows are counted as item rows. Excluded rigs have their own count and belong to neither the priced nor
-the unpriced one, so a ship can be complete while its rigs are not counted.
+the unpriced one, so a ship can be complete while its rigs are not counted. Every comparison needs a
+value above zero; an asking price of zero is valid.
 
 A partial total must not be compared with the price. One 48M ISK blueprint set had a single
 priceable row: a container worth 9,576 ISK.
@@ -205,7 +206,7 @@ Naglfar, spread from 2.2B to 4.0B.
 | Token price plus requested PLEX or items | Not comparable (§4.4) | None known |
 | Title promises more than the contract holds | Titles are never read; the value comes from the item rows | None known |
 | Blueprint copy presented as the ship or as an original | Blueprints are never priced | None known |
-| Overpriced sell orders on a thin item, to inflate its value | The quantity is filled from the cheapest orders up, so extra expensive orders change nothing unless the cheaper ones are bought or withdrawn. Then the 5-order minimum, and the upper limit of 1.5× ESI's average | **An item can still be inflated up to 1.5× ESI's average** by someone who controls the cheapest orders. ESI does not identify sellers, so orders from one person cannot be detected. The limit is relative to the average, which can itself be wrong |
+| Overpriced sell orders on a thin item, to inflate its value | The quantity is filled from the cheapest orders up, so orders above the price needed cannot raise it. They can still help an item meet the 5-order minimum and the 25% supply limit. The last defence is the upper limit of 1.5× ESI's average | **An item can still be inflated up to 1.5× ESI's average** by someone who controls the cheapest orders. ESI does not identify sellers, so orders from one person cannot be detected. The limit is relative to the average, which can itself be wrong |
 | Contract placed somewhere dangerous, or in a structure the buyer cannot enter | None here; the location is on the row | **The figure takes no account of it** |
 | One very cheap order, to make rivals look expensive | None needed: the cheap unit is a real offer that a buyer can take | Contracts for one or a few units look dearer until it sells |
 | Expensive rigs on a cheap hull | Rigs left out of the main figure and of the list; the page names the figure with rigs as such | A buyer may give weight to the figure with rigs without wanting them |
@@ -242,15 +243,17 @@ would evict user sessions. The pull streams pages, keeps only Jita sell orders, 
 | Sorted ship list | 3 ms; 18 ms across all contracts |
 
 Database timings are from a synthetic corpus on a development machine. Production is a much smaller
-instance, so its times will be longer. The memory, `market_type_prices` and `contract_appraisals`
-figures were taken with one price per type, before price levels were added. The first pull request of
-Phase 1 measures them again in production.
+instance, so its times will be longer. The memory and database figures were taken with one price per
+type, before price levels were added. The first pull request of Phase 1 measures memory and
+`market_type_prices` in production. Phase 2 measures `contract_appraisals` and the time of a full
+recompute with the Python function.
 
 **Refresh rules**
 
 - ESI rebuilds this data every 5 minutes, so a pull spans several versions and orders can move
-  between pages. Duplicates are removed by order ID. An occasional missed order does not matter for
-  a type with five or more.
+  between pages. Duplicates are removed by order ID. A missed order can change the price, the units on
+  sale or the order count, even for a type with many orders. The result is a set of observations made
+  over several minutes, not a snapshot of one moment.
 - ESI's averages are fetched first. If any request fails after retries, or the pull yields less
   than half the previous number of types, the whole pull is discarded and the last good prices stay.
 - A successful pull replaces the table in one transaction. A type nobody sells any more loses its
@@ -280,10 +283,14 @@ One Python function decides every appraisal. The detail page calls it directly; 
 calls it to fill the table. A second version of these rules in SQL would drift from the first.
 
 The job recomputes every live contract after each price refresh. After each ingestion run it also
-appraises every contract whose items that run fetched, and any live contract without a stored result,
-so they do not wait up to an hour for a figure. The first group matters for a contract that already has
-a stored "none" because its items were incomplete. The job deletes rows for contracts that are no
-longer live.
+appraises the live contracts that would otherwise wait up to an hour for a correct figure:
+
+- those whose items that run fetched, including any stored as "none" because items were incomplete;
+- those whose asking price or type changed, including a price that appeared or disappeared. Ingestion
+  rewrites these on every sighting, even when it skips the items;
+- those without a stored result.
+
+The job deletes rows for contracts that are no longer live.
 
 **Staleness.** Every value carries "Jita prices as of 23m ago". When prices are more than 3 hours old
 the difference is withdrawn from the page, the sort and the filter, and the reason becomes "Jita prices
@@ -353,8 +360,8 @@ those contracts.
   appraisal sort **and its direction** with the defaults. `reconcileSort` in `filters.ts` already
   does this for sorts no visible column explains, but keeps the direction.
 - **Rounding:** whole percentages. A ratio from 0.98 to 1.02, before rounding, reads "Within 2% of
-  Jita sell"; the list shows "Within 2%". Ten times the value or more reads "over 10×"; one shuttle
-  in the sample asked 62,796 times its value.
+  Jita sell"; the list shows "Within 2%". Ten times the value or more reads "10× or more"; one
+  shuttle in the sample asked 62,796 times its value.
 - **Sort active:** a line above the table says how many matching contracts have no figure.
 
 ## 9. Not in this design

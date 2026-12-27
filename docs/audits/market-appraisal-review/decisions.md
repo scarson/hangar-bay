@@ -17,7 +17,9 @@ Sam delegated these decisions: get a Codex review, then go with whatever Codex a
   none.
 - **Claude:** `claude-opus-5-6`, which did not write the design. It wrote its verdicts down before
   reading Codex's answer, and Codex did not see them until the follow-up round.
-- **Rounds:** the first answer and one follow-up round. No decision needed a second.
+- **Rounds:** the first answer and one follow-up round. No decision needed a second. Codex then checked
+  the edited design, plan and this record. It confirmed all eleven outcomes and corrected drafting
+  errors, which are fixed.
 
 Neither side repeated the ESI measurements. Both checked the arithmetic in Appendix A of the design and
 the claims about existing code against `origin/dev`.
@@ -53,11 +55,12 @@ supply, which it had judged acceptable because that error understates the value.
 error in the harmful direction.
 
 Filling the quantity from the cheapest order up is also harder to manipulate: expensive orders added on
-top no longer move the figure. It costs storage, because one price per type is not enough. The table
+top no longer raise the figure, although they can still help an item pass the 5-order and 25% limits. It costs storage, because one price per type is not enough. The table
 keeps price levels for the cheapest quarter of supply, which is as deep as the 25% limit can ever need.
 
 **Considered and dropped:** Codex first proposed keeping the 5% estimator as a check, and withholding the
-difference when the two disagreed. Claude objected that this would have withheld the correct answer in
+difference when the two estimates put the asking price on opposite sides of Jita, both outside the 2%
+neutral band. Claude objected that this would have withheld the correct answer in
 Codex's own example, because of the estimator known to be wrong. Codex withdrew it.
 
 **The upper limit of 1.5×** was Claude's proposal. An overstated value creates a false bargain, so that
@@ -138,10 +141,10 @@ Phase 1. It is decision 10.
 - *A ships-only column and a sort that works everywhere:* the list could be ordered by a figure nobody
   could see. All three are ships-only.
 - *A stored result and late item data:* a contract stored as "none" while its items were incomplete would
-  have kept that result until the next hourly refresh. Ingestion now recomputes contracts whose items it
-  has just fetched.
+  have kept that result until the next hourly refresh. The same applies to an asking price that changes
+  while the items are skipped. The plan recomputes both kinds after each ingestion run.
 - *No price rows for a contract and no prices at all:* both look like an empty query result. The age of
-  the price table is read separately, so the two reasons stay different.
+  the whole price table is read along with the rows, so the two reasons stay different.
 
 **Is Phase 1 the right first step?** Yes. The contract page shows each item's price beside the total, so a
 reader can check it, and it ranks nothing. Prices should be collected and measured in production before

@@ -172,10 +172,11 @@ result of `still_listed_by_esi()`, which the caller evaluates in its query.
 | 4 orders; 5 orders | unpriced; priced |
 | Unit price at exactly 0.5× and 1.5× the average, and just outside each | priced twice; `price_disputed` twice |
 | Average missing; average 0 | `price_disputed` twice |
-| Average 100M; ten units wanted; one on sale at 100M, the rest at 170M | `price_disputed`, because the fill averages 163M |
+| Average 100M; contract offers ten units; five orders on sale: 1 unit at 100M, then 9, 10, 10 and 10 units at 170M | `price_disputed`, because the fill averages 163M |
 | Missing price; price of 0 | no ratio, `no_asking_price`; ratio 0 |
 | Auction with a buyout; with a buyout but no starting bid; without a buyout | `buyout_to_value` set twice, then null; `ask_to_value` null and `auction` every time |
-| Auction with a buyout and priced rigs | both buyout ratios set |
+| Auction of a ship with priced rigs and a buyout | both buyout ratios set, both asking-price ratios null |
+| Contract that only requests items | none, no value |
 | Auction with a buyout that requests items | no ratio of any kind |
 | Prices 3 h old, just over 3 h, and absent | ratio; `prices_stale`; `prices_missing` |
 | Prices loaded, but none of the contract's types is on sale | none, `no_jita_sell_orders`, not `prices_missing` |
@@ -195,8 +196,10 @@ enough to question the hourly interval.
 **Files:** modify `schemas/contracts.py`, `services/contract_service.py`, `api/contracts.py`
 
 Add `appraisal` to `ContractDetailSchema` only, and `unit_price` and `unpriced_reason` to its
-items. Load prices for the page's types in one query, and the newest `priced_at` separately, so a
-contract whose types have no price rows is not mistaken for missing prices. Evaluate
+items. Read the prices for the page's types and the table's newest `priced_at` from the same database
+snapshot, or a refresh between the two reads gives old prices a new time. Use one statement that
+returns the time even when no type matches, or one transaction with a consistent snapshot. An empty
+table is `prices_missing`; a loaded table without the type is `no_jita_sell_orders`. Evaluate
 `still_listed_by_esi()` in the contract query and pass the result to `appraise`. Every new field is
 nullable where its source is (FASTAPI-3).
 
@@ -217,8 +220,9 @@ delisted contract shows no difference, and that the axe check passes.
 Also test: "rigs not counted" appears beside both value and difference whenever rigs were left out,
 including rigs without a price; both pairs of figures appear when the ones with rigs exist; "Comparison
 depends on whether you want these rigs." appears at ratios 1.03 and 0.97 but not at 1.02 and 0.97 or
-1.03 and 0.98; four unpriced items show three names and "and 1 more"; an auction shows "Starting bid",
-"Buyout" or "No buyout", and "Buyout difference" but never "Difference".
+1.03 and 0.98; four unpriced items show three names and "and 1 more"; an auction shows "Starting bid"
+and either "Buyout" or "No buyout"; "Buyout difference" appears only when the buyout can be compared;
+no auction shows the "Difference" row.
 
 **Before merging the second PR**, check at least 10 contracts by hand against the game, covering a
 bare hull, a rigged ship, several units of one type, requested items, an auction with a buyout, a
@@ -241,14 +245,17 @@ contracts of his choosing against the game.
   long-held locks).
 - The job loads live contracts in chunks of 1,000, calls `appraise`, writes the results, and
   deletes rows for contracts no longer live.
-- After ingestion commits, appraise the contracts whose items that run fetched, and live contracts
-  that have no row. The first group includes contracts with a stored "none" whose items have since
-  been completed. A failure here must not mark the ingestion run as failed.
+- After ingestion commits, appraise the live contracts whose items that run fetched, those whose asking
+  price or type changed, and those that have no row. The first group includes contracts with a stored
+  "none" whose items have since been completed. The second needs its own detection, because ingestion
+  updates `price` even for contracts whose items it skips: compare with the stored values before the
+  upsert, and count a change to or from null. A failure here must not mark the ingestion run as failed.
 - Buyout ratios and the figures with rigs are not stored: the list does not use them.
 
 **Tests:** every stored field equals the detail result for the same contract; a delisted contract's row
 is removed; the second chunk is processed; a contract stored as `items_incomplete` is recomputed when
-a later ingestion run completes its items; an appraisal failure leaves ingestion's outcome as
+a later ingestion run completes its items; a contract whose price goes from missing to present is
+recomputed although its items were skipped; an appraisal failure leaves ingestion's outcome as
 success.
 
 **Measure:** time for a full recompute on a production-sized corpus. The 0.7 s in the spec was for
@@ -271,8 +278,9 @@ this.
 No product code. This needs a read-only query on the production database, because the list cannot be
 sorted by the gap yet; arrange access with Sam before the phase starts.
 
-After Phase 2 has been live for 7 days, take the ship contracts with the lowest `ask_to_value` at three
-moments and check each one by hand against the game:
+After Phase 2 has been live for 7 days, take the live ship contracts with the lowest `ask_to_value` at
+three moments and check each one by hand against the game. Select them as Phase 4 will rank them: skip
+null ratios, apply the same expiry, listing and price-age conditions, and break ties by contract ID.
 
 | Snapshot | Contracts checked | Passes if |
 |---|---:|---|
