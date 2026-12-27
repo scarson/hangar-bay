@@ -143,6 +143,10 @@ class ContractListItemSchema(BaseModel):
     composition: Optional[CompositionSummary] = None
     # NULL unless the contract offers at least one blueprint copy.
     blueprint_summary: Optional[BlueprintSummary] = None
+    # Item rows the issuer asks for on top of the price, kept apart from composition,
+    # which counts the offered side only (Criterion 6.3). NULL when no item rows are
+    # held for the contract: 0 claims nothing is requested, and that needs evidence.
+    requested_item_row_count: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)
 
