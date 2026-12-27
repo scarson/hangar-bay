@@ -22,7 +22,7 @@ the function on request. Later, the job stores results in their own table so the
 
 | Phase | Ships | Status | Commits / PR |
 |---|---|---|---|
-| 1, first PR — Prices and rules (tasks 1.1–1.5) | Nothing visible; prices collected and measured in production | 🟨 Built, not merged. The memory measurement in task 1.4 is still owed | branch `claude/appraisal-prices` |
+| 1, first PR — Prices and rules (tasks 1.1–1.5) | Nothing visible; prices collected and measured in production | 🟨 Built, not merged. Memory beside a running ingestion, in task 1.4, is not measured | branch `claude/appraisal-prices` |
 | 1, second PR — Detail page (tasks 1.6–1.7) | A value or a reason on each contract's page | ⬜ Blocked on the first PR running in production for 72 hours | — |
 | 2 — List column | "vs Jita sell" on the ships view, not sortable | ⬜ Blocked on Phase 1 | — |
 | 3 — Audit | Evidence only | ⬜ Blocked on Phase 2 live for 7 days | — |
@@ -47,6 +47,14 @@ the function on request. Later, the job stores results in their own table so the
 - **2026-12-27, live probe.** `/markets/{region_id}/orders/` sends `X-Ratelimit-*` headers and no error
   budget. The governor logs its token-bucket warning for this route once per process; that is expected.
   `/markets/prices/` still reports the shared error budget.
+- **2026-12-27, first full pull**, run on a development machine into an empty scratch database: 293
+  pages and 255,248 Jita sell orders in 50 seconds; 17,183 types; peak memory 91 MB above the idle
+  application (105 to 196 MB); 3.5 s of CPU; a 4.6 MB table. Concurrency is not needed. Memory with
+  ingestion running, on the production instance, is still unmeasured.
+- **2026-12-27, same pull.** 11,680 types had at least 5 sell orders. For 3,193 of them (27%) one unit
+  cost more than 1.5 times ESI's average, against 1 of 60 in the spec's sample. The count covers every
+  type on sale, not the ones found on ship contracts, so it does not yet say that the limit is wrong.
+  The `price_disputed` count in the `market_appraisal_coverage` log event will. 884 more had no average.
 - **2026-12-27, from ESI.** 17 groups of the Module category have a name starting "Rig ". They are
   `RIG_GROUP_IDS` in `services/appraisal.py`. "Rig Anchor" and "Rig Synchronizer" were checked by type
   and do fill a rig slot. The IDs came from ESI because production did not serve
