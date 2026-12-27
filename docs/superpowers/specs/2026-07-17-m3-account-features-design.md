@@ -100,7 +100,7 @@ async def get_current_user(
 ```
 
 1. `SELECT … FROM users WHERE id = session["user_id"]` (PK lookup).
-2. Row absent **or** `row.character_id != session["character_id"]` ⇒ delete the server-side session and raise 401. The session payload does not carry its own sid, so the dependency re-reads the sid from the request cookie (`request.cookies.get(settings.SESSION_COOKIE_NAME)`) to build the `session:{sid}` key for the `DEL`; the stale browser cookie then points at nothing and the next login replaces it. This is the deliberate "force re-login" behavior the M2 design noted for M3.
+2. Row absent, **or** `row.character_id != session["character_id"]`, **or** `row.owner_hash != session["owner_hash"]` (the character was transferred: F004 Criterion 1.6 keeps the row and updates its owner, so the previous owner's sessions must end) ⇒ delete the server-side session and raise 401. The session payload does not carry its own sid, so the dependency re-reads the sid from the request cookie (`request.cookies.get(settings.SESSION_COOKIE_NAME)`) to build the `session:{sid}` key for the `DEL`; the stale browser cookie then points at nothing and the next login replaces it. This is the deliberate "force re-login" behavior the M2 design noted for M3.
 3. Match ⇒ return the ORM `User`.
 
 The `character_id` equality check is load-bearing: after a dev wipe + different user's login, `users.id` can be *reassigned*; without the check, an old session would silently read/write another character's data. One indexed PK read per authed request is the accepted cost; `/me` itself keeps its M2 no-DB behavior (unchanged surface).

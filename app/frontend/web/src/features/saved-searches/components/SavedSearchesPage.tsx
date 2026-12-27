@@ -1,12 +1,13 @@
 // ABOUTME: F005 saved-searches manage page — auth-gated list with per-row Apply (navigate to /contracts), inline Rename, and two-step Delete.
 // ABOUTME: summarizeSearch renders a human-readable criteria line from the stored SavedSearchParameters blob.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { Button } from '../../../components/Button'
 import { Input } from '../../../components/Input'
-import type { SavedSearch } from '../../../lib/api/client'
+import { ApiError, type SavedSearch } from '../../../lib/api/client'
 import type { components } from '../../../lib/api/schema'
 import { useDocumentTitle } from '../../../lib/useDocumentTitle'
+import { useFocusAfterFailure } from '../../../lib/useFocusAfterFailure'
 import { RequireSignIn } from '../../auth/components/RequireSignIn'
 import { useCurrentUser } from '../../auth/hooks/useCurrentUser'
 import { parseContractSearch } from '../../contracts/filters'
@@ -19,7 +20,13 @@ export function summarizeSearch(p: Partial<SavedSearchParameters>): string {
   const parts: string[] = []
   if (p.search) parts.push(`“${p.search}”`)
   parts.push(p.ships_only ? 'Ships only' : 'All contracts')
-  if (p.is_bpc) parts.push('BPC only')
+  if (p.contract_type?.length) {
+    parts.push(`Types: ${p.contract_type.map((type) => type.replaceAll('_', ' ')).join(', ')}`)
+  }
+  // Excluding copies is not a search for originals: contracts holding no
+  // blueprint at all satisfy it too.
+  if (p.is_bpc === true) parts.push('BPC only')
+  else if (p.is_bpc === false) parts.push('Excludes blueprint copies')
   if (p.min_price != null || p.max_price != null) {
     const lo = p.min_price != null ? formatIsk(p.min_price) : '0'
     const hi = p.max_price != null ? formatIsk(p.max_price) : '∞'
@@ -103,6 +110,20 @@ function SavedSearchesList() {
   )
 }
 
+/** What to do about a failed rename or delete. Only failures that can pass unchanged are told to try again. */
+function rowFailureMessage(action: 'rename' | 'delete', error: Error): string {
+  if (error instanceof ApiError) {
+    if (error.status === 404) return 'This saved search no longer exists. Reload the page to update the list.'
+    if (action === 'rename' && error.status === 409) {
+      return 'A saved search with that name already exists. Choose another name.'
+    }
+    if (action === 'rename' && error.status === 422) {
+      return 'That name is not valid. Use a name of 100 characters or fewer.'
+    }
+  }
+  return `Could not ${action} this search. Try again.`
+}
+
 function SavedSearchRow({ saved }: { saved: SavedSearch }) {
   const navigate = useNavigate()
   const rename = useRenameSavedSearch()
@@ -110,6 +131,11 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
   const [renaming, setRenaming] = useState(false)
   const [name, setName] = useState(saved.name)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const renameCancelled = useRef(false)
+  const nameField = useRef<HTMLInputElement>(null)
+  const deleteButton = useRef<HTMLButtonElement>(null)
+  useFocusAfterFailure(nameField, rename.error)
+  useFocusAfterFailure(deleteButton, remove.error)
 
   // Auto-disarm the two-step delete after 5s so a stray first click can't leave the row armed
   // indefinitely (blur also disarms; this covers the focus-retained case). Cleared on unmount/re-arm.
@@ -118,6 +144,19 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
     const timer = setTimeout(() => setConfirmDelete(false), 5000)
     return () => clearTimeout(timer)
   }, [confirmDelete])
+
+  // Only a failure is cleared: resetting a request still in flight would drop
+  // the pending state that keeps it from being sent twice, and its outcome.
+  const clearFailures = () => {
+    if (rename.isError) rename.reset()
+    if (remove.isError) remove.reset()
+  }
+  const renameFailure = rename.error !== null ? rowFailureMessage('rename', rename.error) : null
+  const deleteFailure = remove.error !== null ? rowFailureMessage('delete', remove.error) : null
+  // Both can stand at once: a delete can fail while a failed rename is being
+  // corrected. One message is enough when they say the same thing.
+  const failures = [...new Set([renameFailure, deleteFailure])].filter((message) => message !== null)
+  const failureId = `saved-search-failure-${saved.id}`
 
   const apply = () =>
     // parseContractSearch returns a ContractSearch (an interface — no implicit index signature), but
@@ -128,16 +167,49 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
       search: parseContractSearch(saved.search_parameters as Record<string, unknown>) as unknown as Record<string, unknown>,
     })
 
+  const openRename = () => {
+    clearFailures()
+    setName(saved.name)
+    setRenaming(true)
+  }
+
+  const editName = (event: React.ChangeEvent<HTMLInputElement>) => {
+    clearFailures()
+    setName(event.target.value)
+  }
+
   const submitRename = (event: React.FormEvent) => {
     event.preventDefault()
     const trimmed = name.trim()
     if (trimmed.length === 0) return
-    rename.mutate({ id: saved.id, name: trimmed }, { onSuccess: () => setRenaming(false) })
+    renameCancelled.current = false
+    rename.mutate(
+      { id: saved.id, name: trimmed },
+      {
+        onSuccess: () => {
+          if (!renameCancelled.current) setRenaming(false)
+        },
+        onError: () => {
+          if (renameCancelled.current) rename.reset()
+        },
+      },
+    )
+  }
+
+  // A request already sent cannot be recalled, and stays pending so a second
+  // rename cannot race it. Its answer is no longer the user's concern: by then
+  // the form may be open again for another name, or the row on its way out.
+  const cancelRename = () => {
+    renameCancelled.current = true
+    clearFailures()
+    setRenaming(false)
   }
 
   return (
     <li className="flex flex-wrap items-center gap-3 rounded-md border border-line bg-surface px-4 py-3">
-      <div className="min-w-0 flex-1">
+      {/* Below sm the text takes a line to itself and wraps: beside the actions
+          there is room for only a letter or two. */}
+      <div className="min-w-0 basis-full sm:flex-1">
         {renaming ? (
           <form onSubmit={submitRename} className="flex flex-wrap items-center gap-2" aria-label={`Rename ${saved.name}`}>
             <label htmlFor={`rename-${saved.id}`} className="sr-only">New name</label>
@@ -145,23 +217,24 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
                 focus into it follows the disclosure (WCAG-recommended) rather than the page-load
                 disorientation jsx-a11y/no-autofocus guards against. */}
             {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
-            <Input id={`rename-${saved.id}`} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+            <Input ref={nameField} id={`rename-${saved.id}`} value={name} onChange={editName} aria-describedby={renameFailure !== null ? failureId : undefined} autoFocus />
             <Button type="submit" variant="primary" disabled={rename.isPending || name.trim().length === 0}>Save</Button>
-            <Button type="button" onClick={() => { setRenaming(false); setName(saved.name) }}>Cancel</Button>
+            <Button type="button" onClick={cancelRename}>Cancel</Button>
           </form>
         ) : (
           <>
-            <p className="truncate font-medium text-ink">{saved.name}</p>
-            <p className="truncate text-xs text-ink-dim">{summarizeSearch(saved.search_parameters as SavedSearchParameters)}</p>
+            <p className="font-medium break-words text-ink sm:truncate">{saved.name}</p>
+            <p className="text-xs break-words text-ink-dim sm:truncate">{summarizeSearch(saved.search_parameters as SavedSearchParameters)}</p>
           </>
         )}
       </div>
       {!renaming ? (
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
           <Button variant="primary" onClick={apply}>Apply</Button>
-          <Button onClick={() => setRenaming(true)}>Rename</Button>
+          <Button onClick={openRename}>Rename</Button>
           {confirmDelete ? (
             <Button
+              ref={deleteButton}
               className="text-danger"
               disabled={remove.isPending}
               onClick={() => remove.mutate(saved.id)}
@@ -170,9 +243,16 @@ function SavedSearchRow({ saved }: { saved: SavedSearch }) {
               Confirm delete?
             </Button>
           ) : (
-            <Button className="text-danger" onClick={() => setConfirmDelete(true)}>Delete</Button>
+            <Button ref={deleteButton} className="text-danger" onClick={() => { clearFailures(); setConfirmDelete(true) }}>Delete</Button>
           )}
         </div>
+      ) : null}
+      {/* Beside the rename form and the confirmation, not inside either: a failure
+          can land after its own controls have closed. */}
+      {failures.length > 0 ? (
+        <p id={failureId} role="alert" aria-live="polite" className="w-full text-xs text-danger">
+          {failures.join(' ')}
+        </p>
       ) : null}
     </li>
   )

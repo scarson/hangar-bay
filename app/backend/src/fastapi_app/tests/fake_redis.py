@@ -65,8 +65,17 @@ class FakeRedis:
         self.expires_at.pop(key, None)
         return self.store.pop(key, None)   # atomic single-use consume
 
-    async def expire(self, key: str, ttl: int) -> bool:
+    async def incr(self, key: str) -> int:
+        """Like Redis: a missing key counts from 0, and an existing TTL is kept."""
         self._purge_if_expired(key)
+        value = int(self.store.get(key, "0")) + 1
+        self.store[key] = str(value)
+        return value
+
+    async def expire(self, key: str, ttl: int, nx: bool = False) -> bool:
+        self._purge_if_expired(key)
+        if nx and key in self.expires_at:
+            return False
         if key in self.store:
             if ttl <= 0:
                 del self.store[key]

@@ -15,6 +15,7 @@ import {
   formatRewardPerJump,
   formatRewardPerVolume,
   locationLabel,
+  requestsItems,
   routeLabel,
   timeRemaining,
 } from './format'
@@ -114,13 +115,33 @@ const TYPE_COLUMN: Column = {
   ),
 }
 
+/**
+ * What the issuer wants in exchange. A contract can request items as well as
+ * ISK, and those sort to the top of a cheapest-first list on the ISK alone, so
+ * the figure never stands by itself. The words sit under it rather than after
+ * it, keeping the digits of every row on one right edge.
+ */
+function priceCell(contract: Contract): ReactNode {
+  return (
+    <>
+      {formatIsk(contract.price)}
+      {requestsItems(contract) ? (
+        <div className="font-sans text-xs whitespace-nowrap text-ink-dim">
+          <span aria-hidden="true">+ items</span>
+          <span className="sr-only">plus requested items</span>
+        </div>
+      ) : null}
+    </>
+  )
+}
+
 const PRICE_COLUMN: Column = {
   key: 'price',
   label: 'Price (ISK)',
   sortField: 'price',
   align: 'right',
   cellClass: 'text-data text-ink',
-  cell: (contract) => formatIsk(contract.price),
+  cell: priceCell,
 }
 
 const LOCATION_COLUMN: Column = {
@@ -232,7 +253,7 @@ export const AUCTION_COLUMNS: Column[] = [
     sortField: 'price',
     align: 'right',
     cellClass: 'text-data text-ink',
-    cell: (contract) => formatIsk(contract.price),
+    cell: priceCell,
   },
   {
     key: 'buyout',

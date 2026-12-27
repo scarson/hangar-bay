@@ -9,12 +9,14 @@ This approach keeps the main application entry point clean and separates logging
 """
 
 import logging
+import re
 import sys
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict
 
+import httpx
 import structlog
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -23,6 +25,69 @@ from .config import Settings
 
 # Context variable for storing request ID across async contexts
 request_id_contextvar: ContextVar[str] = ContextVar("request_id", default="")
+
+
+# A Discord webhook token is a credential. It appears in the request path, and in the
+# "{id}/{token}" form that is encrypted for storage. Either can also arrive percent-encoded,
+# any number of times: a URL pasted into a search box is logged as part of a query string.
+_SLASH = r"(?:/|%(?:25)*2[Ff])"
+_WEBHOOK_TOKEN_PATTERNS = (
+    re.compile(rf"(webhooks{_SLASH}\d+{_SLASH})[\w%.~-]+"),
+    re.compile(rf"(?<!\d)(\d{{17,20}}{_SLASH})[A-Za-z0-9_%-]{{32,}}"),
+)
+
+# uvicorn attaches its own handlers to these and stops propagation, so records logged
+# through them never reach the root logger's handlers.
+_UVICORN_LOGGER_NAMES = ("uvicorn", "uvicorn.error", "uvicorn.access")
+
+
+class RedactingFormatter(logging.Formatter):
+    """Removes Discord webhook tokens from the text another formatter produced.
+
+    It works on the final string rather than on the record, so tracebacks and
+    already-serialised JSON are covered as well as messages.
+    """
+
+    def __init__(self, inner: logging.Formatter) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def format(self, record: logging.LogRecord) -> str:
+        rendered = self.inner.format(record)
+        for pattern in _WEBHOOK_TOKEN_PATTERNS:
+            rendered = pattern.sub(r"\1[redacted]", rendered)
+        return rendered
+
+
+def _is_discord_host(host: str) -> bool:
+    return host in ("discord.com", "discordapp.com") or host.endswith(
+        (".discord.com", ".discordapp.com")
+    )
+
+
+class DiscordRequestFilter(logging.Filter):
+    """Drops httpx's per-request INFO line when the request went to Discord.
+
+    httpx logs the full URL, and in a webhook URL the path is the secret.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args if isinstance(record.args, tuple) else ()
+        return not any(isinstance(arg, httpx.URL) and _is_discord_host(arg.host) for arg in args)
+
+
+def install_discord_request_filter() -> None:
+    """Attach the filter to the httpx logger; safe to call repeatedly."""
+    httpx_logger = logging.getLogger("httpx")
+    if not any(isinstance(f, DiscordRequestFilter) for f in httpx_logger.filters):
+        httpx_logger.addFilter(DiscordRequestFilter())
+
+
+def _redact_uvicorn_handlers() -> None:
+    for name in _UVICORN_LOGGER_NAMES:
+        for handler in logging.getLogger(name).handlers:
+            if not isinstance(handler.formatter, RedactingFormatter):
+                handler.setFormatter(RedactingFormatter(handler.formatter or logging.Formatter()))
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
@@ -89,7 +154,7 @@ def setup_logging(settings: Settings) -> None:
 
     # Add new handler
     handler = logging.StreamHandler(sys.stdout)
-    formatter = logging.Formatter("%(message)s")
+    formatter = RedactingFormatter(logging.Formatter("%(message)s"))
     handler.setFormatter(formatter)
     root_logger.addHandler(handler)
 
@@ -107,6 +172,8 @@ def setup_logging(settings: Settings) -> None:
 
     # Prevent duplicate log messages
     root_logger.propagate = False
+
+    _redact_uvicorn_handlers()
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import datetime, timedelta  # Added for next_run_time
 
@@ -6,11 +7,21 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
 
 from ..core.config import Settings  # Keep for type hint if settings obj is still passed for interval
-from ..services.scheduled_jobs import run_aggregation_job, run_watchlist_matcher_job
+from ..services.scheduled_jobs import (
+    run_aggregation_job,
+    run_discord_delivery_job,
+    run_watchlist_matcher_job,
+    wait_for_running_jobs,
+)
 from ..services.background_aggregation import ContractAggregationService  # Import the service
+from ..services.discord_delivery import DiscordDeliveryService
 from ..services.watchlist_matcher import WatchlistMatcherService
 
 logger = logging.getLogger(__name__)
+
+# How long a stopping process waits for cancelled jobs to roll back and release their locks.
+# Render kills a service 30 s after asking it to stop, and open requests are drained first.
+JOB_STOP_TIMEOUT_SECONDS = 10
 
 
 def create_scheduler(app: FastAPI, settings: Settings) -> AsyncIOScheduler:
@@ -26,6 +37,25 @@ def create_scheduler(app: FastAPI, settings: Settings) -> AsyncIOScheduler:
     return scheduler
 
 
+async def stop_scheduler(scheduler: AsyncIOScheduler) -> None:
+    """Cancel the running jobs and wait for them to clean up.
+
+    The process exits as soon as the application's shutdown returns. A job that has not
+    finished by then leaves its lock behind, and the next process skips its first run.
+    """
+    scheduler.shutdown()
+    # The scheduler cancels its jobs from a callback, which has to run before the wait can
+    # tell the jobs that are stopping from any that were about to start.
+    await asyncio.sleep(0)
+    still_running = await wait_for_running_jobs(JOB_STOP_TIMEOUT_SECONDS)
+    if still_running:
+        logger.warning(
+            "%s scheduled job(s) still running %ss after being cancelled; their locks may "
+            "outlive this process.",
+            still_running, JOB_STOP_TIMEOUT_SECONDS,
+        )
+
+
 def add_aggregation_job(scheduler: AsyncIOScheduler, aggregation_service: ContractAggregationService, settings: Settings):  # Add service, keep settings for interval
     """Adds the contract aggregation job to the scheduler."""
     scheduler.add_job(
@@ -36,11 +66,11 @@ def add_aggregation_job(scheduler: AsyncIOScheduler, aggregation_service: Contra
         id="aggregate_public_contracts",
         replace_existing=True,
         misfire_grace_time=300,  # 5 minutes
-        # Serializes runs in-process: the Valkey lock's TTL is shorter than a
-        # full-corpus resweep, so this — not the lock — is what prevents a
-        # concurrent runner (see the ENRICHMENT_VERSION runbook in
-        # services/background_aggregation.py). Explicit, though it matches the
-        # library default, because the runbook's safety argument depends on it.
+        # Serializes runs in-process. The Valkey lock cannot be relied on for that:
+        # a run's ESI time is limited to less than the lock's TTL, but its database
+        # time is not, so a run can still outlast the lock. Explicit, though it
+        # matches the library default, because the run's deadline is kept on a client
+        # that two runs at once would share (services/background_aggregation.py).
         max_instances=1,
         next_run_time=datetime.now()  # Run immediately on startup
     )
@@ -71,4 +101,29 @@ def add_watchlist_matcher_job(
     logger.info(
         f"Scheduled watchlist matcher job to run every "
         f"{settings.WATCHLIST_MATCH_INTERVAL_SECONDS} seconds (first run in 120s)."
+    )
+
+
+def add_discord_delivery_job(
+    scheduler: AsyncIOScheduler, delivery_service: DiscordDeliveryService, settings: Settings
+):
+    """Register Discord delivery. Registered even with the feature off: the job then only
+    reports that it runs, and the switch needs no scheduler change.
+
+    First run is offset now+180s, after the matcher's first run.
+    """
+    scheduler.add_job(
+        run_discord_delivery_job,
+        trigger="interval",
+        args=[delivery_service],
+        seconds=settings.DISCORD_DELIVERY_INTERVAL_SECONDS,
+        id="deliver_discord_alerts",
+        replace_existing=True,
+        misfire_grace_time=60,
+        max_instances=1,
+        next_run_time=datetime.now() + timedelta(seconds=180),
+    )
+    logger.info(
+        f"Scheduled Discord delivery job to run every "
+        f"{settings.DISCORD_DELIVERY_INTERVAL_SECONDS} seconds (first run in 180s)."
     )

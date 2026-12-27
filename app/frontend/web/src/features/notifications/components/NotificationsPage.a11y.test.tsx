@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { screen } from '@testing-library/react'
 import { axe } from 'vitest-axe'
 import * as matchers from 'vitest-axe/matchers'
-import { jsonResponse } from '../../../test/http'
+import { discordWebhookStatus, jsonResponse } from '../../../test/http'
 import { renderApp } from '../../../test/renderApp'
 import { minutesFromNow } from '../../../test/dates'
 
@@ -30,6 +30,7 @@ describe('accessibility (axe) — notifications', () => {
     stubFetch((url) => {
       if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
       if (/\/me\/notification-settings/.test(url)) return jsonResponse({ watchlist_alerts_enabled: true })
+      if (/\/me\/discord-webhook/.test(url)) return jsonResponse(discordWebhookStatus())
       if (/is_read=false&size=1/.test(url)) return jsonResponse({ total: 1, page: 1, size: 1, items: [] })
       if (/\/me\/notifications\//.test(url)) return jsonResponse({ total: 1, page: 1, size: 20, items: [NOTE] })
       return jsonResponse({}, 404)

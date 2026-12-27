@@ -111,6 +111,29 @@ describe('useCreateSavedSearch', () => {
     expect(spy).not.toHaveBeenCalledWith({ queryKey: ['savedSearches'] })
   })
 
+  it('carries the server explanation of a 400 and does NOT invalidate', async () => {
+    const { spy, wrapper } = wrap()
+    stubFetch(() => meResponse(400, { detail: 'Saved search limit reached (maximum 50).' }))
+    const { result } = renderHook(() => useCreateSavedSearch(), { wrapper })
+    result.current.mutate(body)
+    await waitFor(() => expect(result.current.isError).toBe(true))
+    expect(result.current.error).toMatchObject({ status: 400, detail: 'Saved search limit reached (maximum 50).' })
+    expect(spy).not.toHaveBeenCalledWith({ queryKey: ['savedSearches'] })
+  })
+
+  it.each([
+    { label: 'a validation array', body: JSON.stringify({ detail: [{ loc: ['body', 'name'], msg: 'too long' }] }) },
+    { label: 'an unreadable body', body: '<html>' },
+  ])('surfaces a 422 with $label as a status without a detail', async ({ body: responseBody }) => {
+    const { spy, wrapper } = wrap()
+    stubFetch(() => new Response(responseBody, { status: 422 }))
+    const { result } = renderHook(() => useCreateSavedSearch(), { wrapper })
+    result.current.mutate(body)
+    await waitFor(() => expect(result.current.isError).toBe(true))
+    expect(result.current.error).toMatchObject({ status: 422, detail: undefined })
+    expect(spy).not.toHaveBeenCalledWith({ queryKey: ['savedSearches'] })
+  })
+
   it('does NOT invalidate on a network failure', async () => {
     const { spy, wrapper } = wrap()
     stubFetch(() => { throw new TypeError('Failed to fetch') })

@@ -10,7 +10,7 @@ The downgrade drops derived data that the next run rebuilds, so it needs no
 refusal guard.
 
 Revision ID: e48b5d2096c1
-Revises: a7c44d19e582
+Revises: e19d5c0b7a42
 Create Date: 2026-12-22 00:00:00.000000
 
 """
@@ -22,7 +22,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'e48b5d2096c1'
-down_revision: Union[str, None] = 'a7c44d19e582'
+down_revision: Union[str, None] = 'e19d5c0b7a42'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

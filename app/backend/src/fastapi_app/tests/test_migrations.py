@@ -318,6 +318,184 @@ def test_clean_downgrade_restores_int32_issuer_columns(blank_migrated_sync_conne
         conn.commit()
 
 
+def test_item_fetch_retry_migration_makes_every_stored_contract_due_now(
+    blank_migrated_sync_connection,
+):
+    """A contract stored before the upgrade must come out of it with no attempts and no
+    waiting time: anything else would hold its items back for a failure that never happened.
+
+    The insert after the upgrade names neither column, as the release before this one does.
+    It must still succeed, because that release keeps running until the deploy finishes and
+    is what a rollback returns to. Session-scoped fixture: undone in `finally` (TEST-23).
+    """
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import text
+
+    conn = blank_migrated_sync_connection
+    cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    cfg.attributes["connection"] = conn
+    migration = next(
+        script
+        for script in ScriptDirectory.from_config(cfg).walk_revisions()
+        if script.path.endswith("_contracts_item_fetch_retry.py")
+    )
+
+    def insert_contract(contract_id: int) -> None:
+        conn.execute(
+            text(
+                """
+                INSERT INTO contracts
+                    (contract_id, collateral, status, type, issuer_id,
+                     issuer_corporation_id, for_corporation, date_issued, date_expired,
+                     item_processing_status, is_ship_contract)
+                VALUES
+                    (:contract_id, 0, 'outstanding', 'item_exchange', 1, 1, FALSE,
+                     '2026-07-01T00:00:00Z', '2026-12-31T00:00:00Z', 'PENDING_ITEMS',
+                     FALSE)
+                """
+            ),
+            {"contract_id": contract_id},
+        )
+        conn.commit()
+
+    def retry_columns() -> dict[str, tuple]:
+        """Name to (type, nullable), for whichever of the two columns exist."""
+        rows = conn.execute(
+            text(
+                "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+                "WHERE table_name = 'contracts' "
+                "AND column_name IN ('item_fetch_attempts', 'next_item_fetch_at')"
+            )
+        )
+        return {name: (kind, nullable) for name, kind, nullable in rows}
+
+    added = {
+        "item_fetch_attempts": ("integer", "NO"),
+        "next_item_fetch_at": ("timestamp with time zone", "YES"),
+    }
+    assert retry_columns() == added
+    try:
+        command.downgrade(cfg, migration.down_revision)
+        conn.commit()
+        assert retry_columns() == {}
+        insert_contract(990010)
+
+        command.upgrade(cfg, "head")
+        conn.commit()
+        insert_contract(990011)
+        assert retry_columns() == added
+        assert conn.execute(
+            text(
+                "SELECT contract_id, item_fetch_attempts, next_item_fetch_at "
+                "FROM contracts ORDER BY contract_id"
+            )
+        ).all() == [(990010, 0, None), (990011, 0, None)]
+    finally:
+        conn.rollback()
+        command.upgrade(cfg, "head")
+        conn.execute(text("DELETE FROM contracts WHERE contract_id IN (990010, 990011)"))
+        conn.commit()
+
+
+def test_discord_delivery_migration_round_trips_and_leaves_existing_alerts_unqueued(
+    blank_migrated_sync_connection,
+):
+    """A notification written before the upgrade must come out of it unqueued: a NULL
+    discord_state is what stops a new webhook from being flooded with old alerts.
+
+    The CHECK constraints are probed here as well as on the models, because Alembic's
+    metadata comparison ignores CHECKs and so cannot notice one missing from the migration.
+    Session-scoped fixture: everything is undone in `finally` (TEST-23).
+    """
+    from pathlib import Path
+
+    import pytest
+    from alembic import command
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    conn = blank_migrated_sync_connection
+    cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    cfg.attributes["connection"] = conn
+    scripts = ScriptDirectory.from_config(cfg)
+    migration = next(
+        s for s in scripts.walk_revisions() if s.path.endswith("_discord_alert_delivery.py")
+    )
+
+    def table_exists() -> bool:
+        return conn.execute(text("SELECT to_regclass('discord_webhooks')")).scalar() is not None
+
+    def discord_columns() -> set[str]:
+        return set(
+            conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'notifications' AND column_name LIKE 'discord%'"
+                )
+            ).scalars()
+        )
+
+    added = {"discord_state", "discord_attempts", "discord_delivered_at"}
+    assert table_exists() and discord_columns() == added
+    try:
+        command.downgrade(cfg, migration.down_revision)
+        assert not table_exists() and discord_columns() == set()
+
+        user_id = conn.execute(
+            text(
+                "INSERT INTO users (character_id, character_name, owner_hash) "
+                "VALUES (990003, 'Pilot', 'OWN') RETURNING id"
+            )
+        ).scalar_one()
+        conn.execute(
+            text(
+                "INSERT INTO notifications (user_id, type, message) "
+                "VALUES (:user_id, 'watchlist_match', 'written before the upgrade')"
+            ),
+            {"user_id": user_id},
+        )
+        conn.commit()
+
+        command.upgrade(cfg, "head")
+        conn.commit()
+        assert conn.execute(
+            text("SELECT discord_state, discord_attempts, discord_delivered_at FROM notifications")
+        ).all() == [(None, 0, None)]
+
+        refused = {
+            "ck_notifications_discord_state": "UPDATE notifications SET discord_state = 'sent'",
+            "ck_discord_webhooks_status": (
+                "INSERT INTO discord_webhooks "
+                "(user_id, credential_ciphertext, id_hint, owner_hash, status) "
+                f"VALUES ({user_id}, 'c', '0001', 'OWN', 'paused')"
+            ),
+            "ck_discord_webhooks_disabled_reason": (
+                "INSERT INTO discord_webhooks "
+                "(user_id, credential_ciphertext, id_hint, owner_hash, disabled_reason) "
+                f"VALUES ({user_id}, 'c', '0001', 'OWN', 'unavailable')"
+            ),
+        }
+        for constraint, statement in refused.items():
+            with pytest.raises(IntegrityError, match=constraint):
+                conn.execute(text(statement))
+            conn.rollback()
+
+        assert conn.execute(
+            text("SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_notifications_discord_pending'")
+        ).scalar_one().endswith("WHERE ((discord_state)::text = 'pending'::text)")
+    finally:
+        conn.rollback()
+        command.upgrade(cfg, "head")
+        conn.execute(text("DELETE FROM users WHERE character_id = 990003"))
+        conn.commit()
+
+
 def test_downgrading_past_courier_jump_counts_removes_only_those_columns(
     blank_migrated_sync_connection,
 ):
@@ -329,12 +507,18 @@ def test_downgrading_past_courier_jump_counts_removes_only_those_columns(
 
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
     from sqlalchemy import text
 
     conn = blank_migrated_sync_connection
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     cfg.attributes["connection"] = conn
     jump_columns = {"shortest_jumps", "high_sec_jumps"}
+    migration = next(
+        s
+        for s in ScriptDirectory.from_config(cfg).walk_revisions()
+        if s.path.endswith("_courier_jump_counts.py")
+    )
 
     def contract_columns() -> set[str]:
         return set(
@@ -350,7 +534,7 @@ def test_downgrading_past_courier_jump_counts_removes_only_those_columns(
     assert jump_columns <= at_head
 
     try:
-        command.downgrade(cfg, "a7c44d19e582")
+        command.downgrade(cfg, migration.down_revision)
         conn.commit()
         assert contract_columns() == at_head - jump_columns
     finally:

@@ -51,6 +51,7 @@ These principles, particularly "Assume Breach" and "Zero Trust," inform decision
 *   **Scope:** This applies to data stored in the primary database (PostgreSQL), caching layer (Valkey, if persisting data or storing sensitive items), and any other persistent storage.
 *   **Sensitive Data Requiring Encryption at Rest:**
     *   EVE SSO refresh tokens MUST be encrypted at rest in the database.
+    *   Discord webhook credentials MUST be encrypted at rest. Anyone holding a webhook URL can post to its channel.
     *   User alert configurations or watchlist parameters, if they contain user-defined sensitive thresholds or notes, should be encrypted.
     *   Any other Personally Identifiable Information (PII) or user-specific sensitive data that must be stored.
 *   **Encryption Methods:**
@@ -213,6 +214,12 @@ Crucial for preventing injection attacks (XSS, SQLi, etc.).
         *   For API errors, TanStack Query exposes `isError`/`error`; the UI renders a generic `role="alert"` message with a retry action (see `ContractsPage.tsx`), never surfacing raw API/status internals to the user.
         *   Log detailed errors to a remote logging service or the console (for development).
 
+### 3.5. User-Supplied Destinations and Credentials
+*   **Scope:** any value a user pastes that our server then connects to, or that grants access to something of theirs. Discord webhook URLs are both.
+*   **Never request a pasted URL.** Extract the parts that vary with a strict whole-string pattern and build the request from a constant scheme and host. Do not follow redirects.
+*   **Never repeat the value.** It MUST NOT appear in a response, validation error, log line, metric label or exception text. In the browser it MUST NOT reach a query or mutation cache, the address bar or storage.
+*   **Reference:** the [Discord alert delivery design](../../docs/superpowers/specs/2026-12-22-discord-alert-delivery-design.md) §4 (threat model) and §5 (URL rule) hold the full list of threats and controls. The traps behind these rules are HTTPX-1 (httpx logs full request URLs), FASTAPI-4 (422 responses echo the request) and WEB-3 (React and TanStack Query keep submitted values) in the [implementation pitfalls](../../docs/pitfalls/implementation-pitfalls.md).
+
 ## 4. Application-Specific Vulnerabilities
 
 *(To be detailed: e.g., ESI data manipulation risks, race conditions in contract aggregation, DoS/DDoS mitigation strategies)*
@@ -248,7 +255,7 @@ Essential for detecting and responding to security incidents.
     *   Critical application errors.
     *   Changes to sensitive user data (e.g., watchlist modifications, if applicable).
     *   Validation failures for critical inputs.
-*   **Log Content:** Include timestamp, event type, user ID (if authenticated), source IP, relevant details. AVOID logging sensitive data like passwords, full ESI tokens, or excessive PII in logs.
+*   **Log Content:** Include timestamp, event type, user ID (if authenticated), source IP, relevant details. AVOID logging sensitive data like passwords, full ESI tokens, Discord webhook URLs, or excessive PII in logs.
 *   **Log Storage:** Store logs securely, preferably centralized (e.g., ELK stack, cloud provider logging services). Protect logs from unauthorized access or tampering.
 
     *   **AI Implementation Pattern (FastAPI Logging):**
