@@ -4,6 +4,7 @@ from ..core.cache import CacheManager
 from ..core.config import settings
 from ..db import AsyncSessionLocal as async_session_factory
 from .background_aggregation import ContractAggregationService
+from .ingestion_backlog import publish_enrichment_backlog
 from ..core.esi_client_class import ESIClient
 import httpx
 
@@ -23,6 +24,8 @@ async def run_aggregation_job(aggregation_service: ContractAggregationService):
         logger.error(f"An error occurred during the scheduled aggregation job: {e}", exc_info=True)
     finally:
         logger.info("Finished scheduled job: run_aggregation_job")
+
+    await publish_enrichment_backlog()
 
 
 async def run_watchlist_matcher_job(matcher_service):

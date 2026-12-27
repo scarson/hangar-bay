@@ -53,4 +53,5 @@ async def get_esi_client(
         http_client=http_client,
         redis_client=redis_client,
         rate_limit_wait_budget=1.0,
+        caller="request",
     )

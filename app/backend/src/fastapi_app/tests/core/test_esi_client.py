@@ -12,13 +12,17 @@ conditional requests, the 304 cache-serve, TTL derivation, pagination
 termination, and error propagation — pinning observed behavior so the loop can
 be decomposed without drift.
 
-The last section covers contract item pages, which are read without the cache and
+The next section covers contract item pages, which are read without the cache and
 must be complete: real `httpx` responses over a controlled transport, because the
 item reader decides completeness from the status, headers and body of each one.
+
+The request-counting section at the end uses the same controlled transport and reads
+the counter back from the Prometheus registry.
 """
 
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -31,8 +35,11 @@ from fastapi_app.core.esi_client_class import (
     RATE_LIMIT_SLEEP_CEILING,
     ESIClient,
     _rate_limit_wait,
+    esi_outcome_label,
+    esi_route_label,
 )
 from fastapi_app.core.exceptions import ESIRequestFailedError
+from fastapi_app.tests.metric_samples import label_values, metric_value
 
 pytestmark = pytest.mark.asyncio
 
@@ -1214,3 +1221,193 @@ async def test_an_item_page_recovers_within_the_retry_budget():
 
     assert rows == ITEM_ROWS
     _assert_unconditional_item_requests(requests, [1, 2, 3, 3])
+
+
+# --- request counting -------------------------------------------------------
+# ESI charges its error budget per HTTP attempt, so the counter must see every attempt,
+# retries included, whatever the attempt came to.
+
+ESI_REQUESTS = "hangar_bay_esi_requests_total"
+ESI_ROUTES = {
+    "contract_items", "region_contracts", "universe_static", "universe_resolve", "other",
+}
+ESI_OUTCOMES = {
+    "ok", "not_modified", "client_error", "rate_limited", "server_error", "network_error",
+}
+
+
+def _request_counts(caller: str = "ingestion") -> dict[tuple[str, str], float]:
+    """The request counter for one caller, keyed (route, outcome), over every series.
+
+    Routes and outcomes outside the documented sets are read too, so an attempt filed
+    under an unexpected label shows up as a difference instead of going unseen.
+    """
+    return {
+        (route, outcome): metric_value(ESI_REQUESTS, route=route, caller=caller, outcome=outcome)
+        for route in ESI_ROUTES | label_values(ESI_REQUESTS, "route")
+        for outcome in ESI_OUTCOMES | label_values(ESI_REQUESTS, "outcome")
+    }
+
+
+def _counted_since(
+    before: dict[tuple[str, str], float], caller: str = "ingestion"
+) -> dict[tuple[str, str], float]:
+    """Only the (route, outcome) series that moved since `before`, and by how much."""
+    return {
+        key: value - before.get(key, 0.0)
+        for key, value in _request_counts(caller).items()
+        if value != before.get(key, 0.0)
+    }
+
+
+@asynccontextmanager
+async def _client_over(respond, **client_kwargs):
+    """An ESIClient whose requests are answered by `respond(request)`."""
+    async with httpx.AsyncClient(
+        base_url="https://esi.evetech.net", transport=httpx.MockTransport(respond)
+    ) as http_client:
+        yield ESIClient(_item_settings(), http_client, _EmptyRecordingCache(), **client_kwargs)
+
+
+async def test_each_http_attempt_is_counted_including_retries(caplog):
+    """Two 503s and then a 200 are three attempts, and ESI charges the two failures."""
+    responses = [
+        httpx.Response(503),
+        httpx.Response(503),
+        httpx.Response(200, json=[ITEM_ROWS[0]], headers={"X-Pages": "1"}),
+    ]
+    before = _request_counts()
+
+    with patch("fastapi_app.core.esi_client_class.asyncio.sleep", new=AsyncMock()):
+        async with _client_over(lambda request: responses.pop(0)) as client:
+            assert await client.get_contract_items(ITEM_CONTRACT_ID) == [ITEM_ROWS[0]]
+
+    assert _counted_since(before) == {
+        ("contract_items", "server_error"): 2,
+        ("contract_items", "ok"): 1,
+    }
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        "ESI request to /v1/contracts/public/items/999/?page=1 failed with status 503. "
+        f"Attempt {n}/3."
+        for n in (1, 2)
+    ]
+
+
+@pytest.mark.parametrize(
+    "status, outcome",
+    [
+        (200, "ok"),
+        (204, "ok"),
+        (304, "not_modified"),
+        (400, "client_error"),
+        (403, "client_error"),
+        (404, "client_error"),
+        (420, "rate_limited"),
+        (429, "rate_limited"),
+        (500, "server_error"),
+        (520, "server_error"),
+    ],
+)
+async def test_esi_outcome_label_matrix(status, outcome):
+    assert esi_outcome_label(status) == outcome
+
+
+async def test_network_errors_are_counted_and_still_raised(caplog):
+    """An attempt that never got a response is still an attempt, and counting it must
+    not change what the retry loop sees: three timeouts, then the usual error."""
+
+    def time_out(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    before = _request_counts()
+
+    with patch("fastapi_app.core.esi_client_class.asyncio.sleep", new=AsyncMock()):
+        async with _client_over(time_out) as client:
+            with pytest.raises(ESIRequestFailedError) as excinfo:
+                await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    path = f"/v1/contracts/public/items/{ITEM_CONTRACT_ID}/?page=1"
+    assert (excinfo.value.status_code, excinfo.value.message) == (
+        0, f"Network error for {path}: no answer",
+    )
+    assert _counted_since(before) == {("contract_items", "network_error"): 3}
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        f"Network error for {path} on attempt {n}/3: no answer" for n in (1, 2, 3)
+    ]
+
+
+async def test_an_error_the_retry_loop_does_not_handle_is_counted_once_and_propagates():
+    """The retry loop catches two transport errors only. Any other must reach the
+    caller as itself, having been counted as the one attempt it was."""
+
+    def drop(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("connection dropped", request=request)
+
+    before = _request_counts()
+
+    async with _client_over(drop) as client:
+        with pytest.raises(httpx.RemoteProtocolError, match="connection dropped"):
+            await client.get_contract_items(ITEM_CONTRACT_ID)
+
+    assert _counted_since(before) == {("contract_items", "network_error"): 1}
+
+
+async def test_name_resolution_posts_are_counted_per_chunk():
+    """1,001 ids are two requests; each id must also still go out exactly once."""
+    posted: list[list[int]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        ids = json.loads(request.content)
+        posted.append(ids)
+        return httpx.Response(200, json=[{"id": i, "name": f"Name {i}"} for i in ids])
+
+    before = _request_counts()
+
+    async with _client_over(respond) as client:
+        names = await client.resolve_ids_to_names(list(range(1, 1002)))
+
+    assert _counted_since(before) == {("universe_resolve", "ok"): 2}
+    assert posted == [list(range(1, 1001)), [1001]]
+    assert names == {i: f"Name {i}" for i in range(1, 1002)}
+
+
+ID_IN_PATH = 60003760
+
+
+@pytest.mark.parametrize(
+    "call, route",
+    [
+        (lambda c: c.get_public_contracts(ID_IN_PATH), "region_contracts"),
+        (lambda c: c.get_contract_items(ID_IN_PATH), "contract_items"),
+        (lambda c: c.get_universe_type(ID_IN_PATH), "universe_static"),
+        (lambda c: c.get_universe_group(ID_IN_PATH), "universe_static"),
+        (lambda c: c.get_universe_category(ID_IN_PATH), "universe_static"),
+        (lambda c: c.get_universe_station(ID_IN_PATH), "universe_static"),
+        (lambda c: c.resolve_ids_to_names([ID_IN_PATH]), "universe_resolve"),
+        (lambda c: c.resolve_names(["Rifter"]), "universe_resolve"),
+        (lambda c: c.get_esi_data_with_etag_caching(f"/v1/killmails/{ID_IN_PATH}/"), "other"),
+    ],
+)
+async def test_route_label_never_contains_an_id(call, route):
+    """A label holding an id would mint one time series per contract, for ever. Every
+    fetch the client offers must therefore land on a fixed label."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/v1/contracts/") or path.startswith("/v1/killmails/"):
+            return httpx.Response(200, json=[ITEM_ROWS[0]], headers={"X-Pages": "1"})
+        return httpx.Response(200, json=[] if path == "/v3/universe/names/" else {"name": "x"})
+
+    before = _request_counts("request")
+
+    async with _client_over(respond, caller="request") as client:
+        await call(client)
+
+    assert _counted_since(before, "request") == {(route, "ok"): 1}
+    assert label_values(ESI_REQUESTS, "route") <= ESI_ROUTES
+
+
+async def test_route_label_ignores_the_version_prefix():
+    """A route-version bump must not move a route's requests to another series."""
+    assert esi_route_label("/contracts/public/items/1/?page=2") == "contract_items"
+    assert esi_route_label("/v12/contracts/public/10000002/?page=2") == "region_contracts"
