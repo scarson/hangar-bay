@@ -26,6 +26,10 @@ from sqlalchemy import Select, Update, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import fastapi_app.services.background_aggregation as bg_agg
+import fastapi_app.services.contract_enrichment as contract_enrichment
+import fastapi_app.services.db_upsert as db_upsert
+import fastapi_app.services.esi_lookups as esi_lookups
+import fastapi_app.services.job_lock as job_lock
 from fastapi_app.core.esi_client_class import ESIClient, esi_route_label
 from fastapi_app.core.esi_governor import ERROR_BUDGET_FLOOR, EsiGovernor, Lane
 from fastapi_app.core.exceptions import ESIRequestFailedError
@@ -302,13 +306,13 @@ async def test_reingestion_with_a_failed_item_fetch_keeps_ship_flag(
 
     async with _service_over(server) as service:
         await service._process_contracts(db_session, [_ship_contract_dict(900104)])
-        stamped_version = bg_agg.ENRICHMENT_VERSION
+        stamped_version = contract_enrichment.ENRICHMENT_VERSION
         assert await _enrichment_state(db_session, 900104) == (True, "COMPLETED", stamped_version)
         assert _loud_records(caplog) == []
 
         # Second run: same contract, re-queued by a version bump, items unreachable
         # until the client's retries are spent.
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", stamped_version + 1)
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", stamped_version + 1)
         server.item_pages[900104] = [_item_transport_failure]
         server.requests.clear()
         await service._process_contracts(db_session, [_ship_contract_dict(900104)])
@@ -332,7 +336,7 @@ async def test_reingestion_with_a_failed_item_fetch_keeps_ship_flag(
             for n in (1, 2, 3)
         ),
         (
-            "fastapi_app.services.background_aggregation", "ERROR",
+            "fastapi_app.services.contract_enrichment", "ERROR",
             "Failed to fetch items for contract 900104: ESI request failed with status 0: "
             f"Network error for {path}: item transport unavailable",
         ),
@@ -347,7 +351,7 @@ async def test_id_list_updates_batch_across_the_chunk_boundary(
     forced to 2 and THREE ship contracts, every contract must still be flagged
     and completed — i.e. the loop crosses the batch boundary (TEST-4 spirit).
     Before batching, one oversized IN() would have rolled back the whole run."""
-    monkeypatch.setattr(bg_agg, "UPDATE_ID_CHUNK_SIZE", 2)
+    monkeypatch.setattr(db_upsert, "UPDATE_ID_CHUNK_SIZE", 2)
 
     service = _make_service()
     service.esi_client.get_contract_items = AsyncMock(
@@ -376,7 +380,7 @@ async def test_id_list_updates_batch_across_the_chunk_boundary(
 async def test_lock_release_deletes_only_its_own_token():
     """Happy path: the holder acquires, then compare-and-deletes its own token."""
     store: dict = {}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         service = _make_service()
         async with service._concurrency_lock():
             assert bg_agg.AGGREGATION_LOCK_KEY in store  # held during the run
@@ -391,7 +395,7 @@ async def test_lock_ttl_exceeds_the_scheduler_interval():
     overlapping tick always finds the lock held and skips."""
     store: dict = {}
     fake = _FakeLockRedis(store)
-    with patch.object(bg_agg.aioredis, "from_url", return_value=fake):
+    with patch.object(job_lock.aioredis, "from_url", return_value=fake):
         service = _make_service()
         service.settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS = 3600
         async with service._concurrency_lock():
@@ -404,7 +408,7 @@ async def test_lock_ttl_follows_a_reconfigured_interval():
     above today's interval silently re-opens the gap when the interval grows."""
     store: dict = {}
     fake = _FakeLockRedis(store)
-    with patch.object(bg_agg.aioredis, "from_url", return_value=fake):
+    with patch.object(job_lock.aioredis, "from_url", return_value=fake):
         service = _make_service()
         service.settings.AGGREGATION_SCHEDULER_INTERVAL_SECONDS = 7200
         async with service._concurrency_lock():
@@ -417,7 +421,7 @@ async def test_lock_release_does_not_delete_a_reacquired_lock(caplog):
     first runner's finally must NOT delete the second runner's lock (fencing
     token mismatch), and it must warn — preventing cascading concurrent runs."""
     store: dict = {}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         service = _make_service()
         with caplog.at_level("WARNING"):
             async with service._concurrency_lock():
@@ -438,7 +442,7 @@ async def test_the_lock_is_released_when_the_locked_body_raises(caplog):
     key. Moving the release out of `finally` into the success path passes them all.
     """
     store: dict = {}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         service = _make_service()
         with pytest.raises(RuntimeError, match="body blew up"):
             async with service._concurrency_lock():
@@ -466,10 +470,10 @@ async def test_the_redis_client_is_closed_on_every_lock_path(path: str):
     already_held = {bg_agg.AGGREGATION_LOCK_KEY: "another-runners-token"}
     store: dict = already_held if path == "never_acquired" else {}
     fake = _FakeLockRedis(store)
-    with patch.object(bg_agg.aioredis, "from_url", return_value=fake):
+    with patch.object(job_lock.aioredis, "from_url", return_value=fake):
         service = _make_service()
         if path == "never_acquired":
-            with pytest.raises(bg_agg.ConcurrencyLockError):
+            with pytest.raises(job_lock.ConcurrencyLockError):
                 async with service._concurrency_lock():
                     pass
         elif path == "acquired_then_raised":
@@ -807,7 +811,7 @@ async def test_multipage_item_fetch_persists_every_row_and_completes(
     items = await _stored_items(db_session, 940001)
     assert {item["record_id"] for item in items} == {990001, 990002, 990003}
     assert await _enrichment_state(db_session, 940001) == (
-        True, "COMPLETED", bg_agg.ENRICHMENT_VERSION,
+        True, "COMPLETED", contract_enrichment.ENRICHMENT_VERSION,
     )
     assert _loud_records(caplog) == []
 
@@ -866,7 +870,7 @@ async def test_incomplete_item_fetch_preserves_enrichment_state(
 
     async with _service_over(server) as service:
         await service._process_contracts(db_session, [_ship_contract_dict(seeded)])
-        seeded_version = bg_agg.ENRICHMENT_VERSION
+        seeded_version = contract_enrichment.ENRICHMENT_VERSION
         seeded_items = await _stored_items(db_session, seeded)
         assert [item["record_id"] for item in seeded_items] == [991001, 991002, 991003]
         assert await _enrichment_state(db_session, seeded) == (True, "COMPLETED", seeded_version)
@@ -874,7 +878,7 @@ async def test_incomplete_item_fetch_preserves_enrichment_state(
 
         # A version bump re-queues the seeded contract. The readable pages carry record
         # ids stored nowhere yet, so a prefix that reaches the writer adds visible rows.
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", seeded_version + 1)
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", seeded_version + 1)
         server.item_pages[seeded] = [[_item_row(991004, 34)], [_item_row(991005, 34)], last_page]
         server.item_pages[fresh] = [*complete_pages[fresh][:2], last_page]
         server.requests.clear()
@@ -909,7 +913,7 @@ async def test_incomplete_item_fetch_preserves_enrichment_state(
                 ]
             expected_records.append(
                 (
-                    "fastapi_app.services.background_aggregation", "ERROR",
+                    "fastapi_app.services.contract_enrichment", "ERROR",
                     f"Failed to fetch items for contract {cid}: "
                     f"ESI request failed with status {error_status}: {message}",
                 )
@@ -954,7 +958,7 @@ async def test_successful_enrichment_stamps_the_current_version(db_session: Asyn
     row = (
         await db_session.execute(select(Contract).where(Contract.contract_id == 930101))
     ).scalar_one()
-    assert row.enrichment_version == bg_agg.ENRICHMENT_VERSION
+    assert row.enrichment_version == contract_enrichment.ENRICHMENT_VERSION
 
 
 async def test_already_enriched_contracts_are_not_refetched(
@@ -1032,7 +1036,7 @@ async def test_a_demoted_contract_is_refetched_despite_a_current_stamp(
         await db_session.execute(select(Contract).where(Contract.contract_id == 930203))
     ).scalar_one()
     assert row.item_processing_status == "COMPLETED"
-    assert row.enrichment_version == bg_agg.ENRICHMENT_VERSION
+    assert row.enrichment_version == contract_enrichment.ENRICHMENT_VERSION
 
 
 async def test_bumping_the_enrichment_version_requeues_a_contract(
@@ -1054,7 +1058,7 @@ async def test_bumping_the_enrichment_version_requeues_a_contract(
     await service._process_contracts(db_session, [_ship_contract_dict(930202)])
     before = service.esi_client.get_contract_items.await_count
 
-    monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+    monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
     await service._process_contracts(db_session, [_ship_contract_dict(930202)])
 
     assert service.esi_client.get_contract_items.await_count == before + 1
@@ -1065,7 +1069,7 @@ async def test_bumping_the_enrichment_version_requeues_a_contract(
     row = (
         await db_session.execute(select(Contract).where(Contract.contract_id == 930202))
     ).scalar_one()
-    assert row.enrichment_version == bg_agg.ENRICHMENT_VERSION
+    assert row.enrichment_version == contract_enrichment.ENRICHMENT_VERSION
 
 
 async def test_a_version_bump_clears_a_stale_ship_flag(
@@ -1094,7 +1098,7 @@ async def test_a_version_bump_clears_a_stale_ship_flag(
 
     # The repaired enrichment: same item, now correctly resolved as a non-ship. The
     # group RESOLVES — this is a corrected answer, not a degraded one.
-    monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+    monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
     service.esi_client.get_universe_group = AsyncMock(
         return_value={"name": "Mineral", "category_id": 4}
     )
@@ -1103,7 +1107,7 @@ async def test_a_version_bump_clears_a_stale_ship_flag(
     await db_session.refresh(row)
     assert row.is_ship_contract is False
     assert row.item_processing_status == "COMPLETED"
-    assert row.enrichment_version == bg_agg.ENRICHMENT_VERSION
+    assert row.enrichment_version == contract_enrichment.ENRICHMENT_VERSION
 
 
 async def test_unresolved_category_leaves_a_contract_retryable(db_session: AsyncSession):
@@ -1143,7 +1147,7 @@ async def test_unresolved_category_leaves_a_contract_retryable(db_session: Async
     assert service.esi_client.get_contract_items.await_count == before + 1
     await db_session.refresh(row)
     assert row.item_processing_status == "COMPLETED"
-    assert row.enrichment_version == bg_agg.ENRICHMENT_VERSION
+    assert row.enrichment_version == contract_enrichment.ENRICHMENT_VERSION
     assert row.is_ship_contract is True
 
 
@@ -1175,7 +1179,7 @@ async def test_degraded_category_resolution_does_not_clear_a_ship_flag(
     ).scalar_one()
     assert row.is_ship_contract is True
 
-    monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+    monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
     service.esi_client.get_universe_group = AsyncMock(side_effect=RuntimeError("ESI down"))
     await service._process_contracts(db_session, [_ship_contract_dict(930208)])
 
@@ -1262,7 +1266,7 @@ async def test_skip_select_reads_across_the_chunk_boundary(
     a read that stops after the first chunk silently re-fetches the rest — cheaper to
     miss than a crash, so it needs its own boundary crossing. With the chunk size
     forced to 2 and THREE enriched contracts, all three must be skipped."""
-    monkeypatch.setattr(bg_agg, "UPDATE_ID_CHUNK_SIZE", 2)
+    monkeypatch.setattr(db_upsert, "UPDATE_ID_CHUNK_SIZE", 2)
 
     service = _make_service()
     service.esi_client.get_contract_items = AsyncMock(
@@ -1961,7 +1965,7 @@ async def test_run_aggregation_reuses_app_session_factory_and_never_logs_databas
     monkeypatch.setattr(bg_agg, "AsyncSessionLocal", recording_factory, raising=False)
 
     store: dict = {}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         with caplog.at_level("INFO"):
             await service.run_aggregation()
 
@@ -2025,7 +2029,7 @@ async def test_freshness_success_when_all_regions_fetch_ok(
 
     store: dict = {}
     before = _gauge_value()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()
     await engine.dispose()
 
@@ -2073,7 +2077,7 @@ async def test_freshness_success_when_every_region_commits_its_contracts(
     before = _gauge_value()
     try:
         async with _service_over(server, settings=_freshness_service(regions).settings) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 await service.run_aggregation()
     finally:
         await engine.dispose()
@@ -2137,7 +2141,7 @@ async def test_a_healthy_sweep_does_not_freshen_a_run_whose_commit_fails(
         async with _service_over(
             server, settings=_freshness_service([10000002]).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 await service.run_aggregation()
     finally:
         await engine.dispose()
@@ -2171,7 +2175,7 @@ async def test_freshness_partial_when_one_region_fails(monkeypatch: pytest.Monke
 
     store: dict = {}
     before = _gauge_value()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()
 
     record = _json.loads(store[INGEST_KEY])
@@ -2224,7 +2228,7 @@ async def test_freshness_failure_when_commit_raises(
         )
     }
     before = _gauge_value()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()
     await engine.dispose()
 
@@ -2248,7 +2252,7 @@ async def test_freshness_recorder_overwrites_a_non_object_prior_record(caplog):
     async with _service_over(
         server, settings=_freshness_service([10000002]).settings
     ) as service:
-        with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+        with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
             await service.run_aggregation()
 
     assert server.regions_requested() == [10000002]
@@ -2280,7 +2284,7 @@ async def test_run_aggregation_skips_cleanly_when_the_lock_is_already_held(
 
     held_by_someone_else = "another-runners-token"
     store: dict = {bg_agg.AGGREGATION_LOCK_KEY: held_by_someone_else}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         with caplog.at_level("INFO"):
             await service.run_aggregation()  # must not raise
 
@@ -2320,7 +2324,7 @@ async def test_freshness_failure_when_every_region_fetch_fails(
         )
     }
     before = _gauge_value()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()
 
     record = _json.loads(store[INGEST_KEY])
@@ -2366,7 +2370,7 @@ async def test_a_freshness_cache_failure_never_fails_the_run(caplog, failing_op:
     async with _service_over(
         server, settings=_freshness_service([10000002]).settings
     ) as service:
-        with patch.object(bg_agg.aioredis, "from_url", return_value=_RecorderCacheFails(store)):
+        with patch.object(job_lock.aioredis, "from_url", return_value=_RecorderCacheFails(store)):
             with caplog.at_level("WARNING"):
                 await service.run_aggregation()  # must not raise
 
@@ -3213,7 +3217,7 @@ async def test_freshness_recorder_treats_an_unparseable_prior_as_no_prior(
     )
 
     store: dict = {INGEST_KEY: "not json at all"}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()
 
     # The key was REPAIRED, not left holding the garbage it started with.
@@ -3612,7 +3616,7 @@ async def test_a_run_that_persists_nothing_records_failure_though_the_fetch_work
             }
         )
     }
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()
 
     record = json.loads(store[INGEST_KEY])
@@ -3654,7 +3658,7 @@ async def test_a_run_that_persists_something_still_records_success(
     )
 
     store: dict = {}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()
 
     record = json.loads(store[INGEST_KEY])
@@ -3748,7 +3752,7 @@ async def test_zero_persistence_records_failure_even_when_a_region_also_failed(
             }
         )
     }
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()
 
     record = json.loads(store[INGEST_KEY])
@@ -4032,7 +4036,7 @@ async def test_the_known_station_read_back_crosses_the_chunk_boundary(
 
     # Every station is now stored. Force one chunk per station and re-ingest with the
     # lookup broken: anything the read-back misses cannot be recovered from ESI.
-    monkeypatch.setattr(bg_agg, "UPDATE_ID_CHUNK_SIZE", 1)
+    monkeypatch.setattr(db_upsert, "UPDATE_ID_CHUNK_SIZE", 1)
     service.esi_client.get_universe_station = AsyncMock(
         side_effect=RuntimeError("ESI is down")
     )
@@ -4109,7 +4113,7 @@ async def test_the_incomplete_status_update_crosses_the_chunk_boundary(
     """Every contract whose enrichment degraded must be marked retryable, not just the
     first chunk's worth — a contract left at its previous status is silently withheld
     from the recovery the status exists to trigger."""
-    monkeypatch.setattr(bg_agg, "UPDATE_ID_CHUNK_SIZE", 1)
+    monkeypatch.setattr(db_upsert, "UPDATE_ID_CHUNK_SIZE", 1)
 
     service = _make_service()
     service.esi_client.get_contract_items = AsyncMock(
@@ -4179,8 +4183,8 @@ async def test_the_non_ship_clear_crosses_the_chunk_boundary(
     ).scalars().all()
     assert flags == [True] * 3, "precondition: all three stale flags must be set first"
 
-    monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
-    monkeypatch.setattr(bg_agg, "UPDATE_ID_CHUNK_SIZE", 1)
+    monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
+    monkeypatch.setattr(db_upsert, "UPDATE_ID_CHUNK_SIZE", 1)
     service.esi_client.get_universe_group = AsyncMock(
         return_value={"name": "Mining Barge", "category_id": 25}
     )
@@ -4257,7 +4261,7 @@ async def test_a_failure_before_the_region_fetch_records_failure_with_zero_count
         )
     }
     before = _gauge_value()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         await service.run_aggregation()  # must not raise: the scheduler owns this job
 
     record = _json.loads(store[INGEST_KEY])
@@ -4418,7 +4422,7 @@ async def test_run_duration_is_observed_once_per_outcome(caplog, region_results,
 
     store: dict = {}
     before = _runs_observed()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         with caplog.at_level("INFO"):
             await service.run_aggregation()
 
@@ -4434,7 +4438,7 @@ async def test_an_aborted_run_observes_its_duration_as_a_failure(caplog):
     service._process_contracts = AsyncMock(side_effect=RuntimeError("simulated abort"))
 
     before = _runs_observed()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis({})):
         with caplog.at_level("INFO"):
             await service.run_aggregation()
 
@@ -4461,7 +4465,7 @@ async def test_run_duration_measures_from_lock_acquisition_to_the_outcome(
     run_before = metric_value(run_seconds, job="aggregation", outcome="success")
     sweep_before = metric_value(stage_seconds, stage="sweep")
 
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis({})):
         with caplog.at_level("INFO"):
             await service.run_aggregation()
 
@@ -4481,7 +4485,7 @@ async def test_a_lock_skipped_run_observes_no_duration(caplog):
 
     before = _runs_observed(), _stages_observed()
     store: dict = {bg_agg.AGGREGATION_LOCK_KEY: "another-runners-token"}
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
         with caplog.at_level("INFO"):
             await service.run_aggregation()
 
@@ -4505,7 +4509,7 @@ async def test_run_duration_survives_a_freshness_write_failure(caplog):
 
     store: dict = {}
     before = _runs_observed()
-    with patch.object(bg_agg.aioredis, "from_url", return_value=_FreshnessWriteFails(store)):
+    with patch.object(job_lock.aioredis, "from_url", return_value=_FreshnessWriteFails(store)):
         with caplog.at_level("INFO"):
             await service.run_aggregation()
 
@@ -4534,7 +4538,7 @@ async def test_each_stage_logs_its_duration(
         async with _service_over(
             server, settings=_freshness_service([10000002]).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis({})):
                 with caplog.at_level("INFO"):
                     await service.run_aggregation()
 
@@ -4544,7 +4548,7 @@ async def test_each_stage_logs_its_duration(
     ]
     assert _loud_records(caplog) == []
     assert await _enrichment_state(db_session, 940010) == (
-        True, "COMPLETED", bg_agg.ENRICHMENT_VERSION,
+        True, "COMPLETED", contract_enrichment.ENRICHMENT_VERSION,
     )
 
 
@@ -4618,7 +4622,7 @@ async def test_item_fetch_results_are_counted_by_contract(
         async with _service_over(
             server, settings=_freshness_service([10000002]).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis({})):
                 with caplog.at_level("INFO"):
                     await service.run_aggregation()
 
@@ -4668,7 +4672,7 @@ async def test_losing_the_page_total_header_shows_up_as_failed_item_fetches(
         async with _service_over(
             server, settings=_freshness_service([10000002]).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 with caplog.at_level("INFO"):
                     await service.run_aggregation()
                     await service.run_aggregation()
@@ -4701,7 +4705,7 @@ async def test_an_aborted_run_still_reports_the_item_fetches_it_made(
         async with _service_over(
             server, settings=_freshness_service([10000002]).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis({})):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis({})):
                 with caplog.at_level("INFO"):
                     await service.run_aggregation()
 
@@ -4758,7 +4762,7 @@ async def test_an_inconsistent_sweep_does_not_hide_live_contracts(
         async with _service_over(
             server, settings=_freshness_service(regions).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 await service.run_aggregation()
                 assert await _visible_contracts(db_session) == {950001, 950002, 950003, 950004}
                 assert _loud_records(caplog) == []
@@ -4801,7 +4805,7 @@ async def test_a_run_whose_only_region_is_never_read_whole_is_a_failure(
         async with _service_over(
             server, settings=_freshness_service([10000002]).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 await service.run_aggregation()
 
     record = json.loads(store[INGEST_KEY])
@@ -4831,7 +4835,7 @@ async def test_a_page_served_twice_does_not_hide_the_contracts_it_displaced(
         async with _service_over(
             server, settings=_freshness_service([10000002]).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 server.regions = {10000002: two_pages(ids[2:])}
                 await service.run_aggregation()
                 assert await _visible_contracts(db_session) == set(ids)
@@ -4868,7 +4872,7 @@ async def test_a_contract_listed_in_two_regions_is_stored_under_the_first(
         async with _service_over(
             server, settings=_freshness_service(regions).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 await service.run_aggregation()
 
     stored = await db_session.execute(
@@ -4900,7 +4904,7 @@ async def test_a_region_configured_twice_is_read_once(
         async with _service_over(
             server, settings=_freshness_service([10000002, 10000043, 10000002]).settings
         ) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 await service.run_aggregation()
 
     assert server.regions_requested() == [10000002, 10000043]
@@ -4928,7 +4932,7 @@ async def _ingestion_over(server, monkeypatch, *, interval=HOUR, budget=2700, re
     store: dict = {}
     async with _test_database_sessions(monkeypatch):
         async with _service_over(server, settings=settings) as service:
-            with patch.object(bg_agg.aioredis, "from_url", return_value=_FakeLockRedis(store)):
+            with patch.object(job_lock.aioredis, "from_url", return_value=_FakeLockRedis(store)):
                 yield service, store
 
 
@@ -5016,8 +5020,8 @@ async def test_items_not_reached_in_one_run_are_fetched_by_the_next(
             await service.run_aggregation()
 
         assert [await _enrichment_state(db_session, cid) for cid in ids] == [
-            (True, "COMPLETED", bg_agg.ENRICHMENT_VERSION),
-            (True, "COMPLETED", bg_agg.ENRICHMENT_VERSION),
+            (True, "COMPLETED", contract_enrichment.ENRICHMENT_VERSION),
+            (True, "COMPLETED", contract_enrichment.ENRICHMENT_VERSION),
             (False, "PENDING_ITEMS", 0),
             (False, "PENDING_ITEMS", 0),
         ]
@@ -5038,7 +5042,7 @@ async def test_items_not_reached_in_one_run_are_fetched_by_the_next(
     assert [len(server.item_pages_requested(cid)) for cid in ids] == [0, 0, 1, 1]
     for cid in ids:
         assert await _enrichment_state(db_session, cid) == (
-            True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+            True, "COMPLETED", contract_enrichment.ENRICHMENT_VERSION
         )
     assert _loud_records(caplog) == []
 
@@ -5077,7 +5081,7 @@ async def test_an_item_fetch_cut_short_leaves_the_reserve_whole(
     assert len(server.item_pages_requested(960002)) == 1
     assert server.item_pages_requested(960003) == []
     assert await _enrichment_state(db_session, 960001) == (
-        True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+        True, "COMPLETED", contract_enrichment.ENRICHMENT_VERSION
     )
     for cid in (960002, 960003):
         assert await _enrichment_state(db_session, cid) == (False, "PENDING_ITEMS", 0)
@@ -5226,8 +5230,8 @@ async def test_a_type_lookup_that_runs_out_of_time_leaves_the_contract_as_it_was
         ship_items = await _stored_items(db_session, ship)
         assert [item["type_name"] for item in ship_items] == ["Rifter", "Tritanium"]
 
-        current_version = bg_agg.ENRICHMENT_VERSION
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", current_version + 1)
+        current_version = contract_enrichment.ENRICHMENT_VERSION
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", current_version + 1)
         for cached in ("/v3/universe/types/587/", "/v1/universe/groups/25/"):
             del service.esi_client.redis_client.store[f"esi-object:{cached}"]
         server.late = True
@@ -5379,7 +5383,7 @@ async def test_lookups_in_flight_cannot_take_what_discovery_needs():
     async def respond(request: httpx.Request) -> httpx.Response:
         nonlocal remaining, in_flight
         in_flight += 1
-        if in_flight == bg_agg.ENRICHMENT_CONCURRENCY:
+        if in_flight == esi_lookups.ENRICHMENT_CONCURRENCY:
             all_in_flight.set()
         await all_in_flight.wait()
         remaining -= 1
@@ -5392,8 +5396,8 @@ async def test_lookups_in_flight_cannot_take_what_discovery_needs():
     ) as http_client:
         client = ESIClient(MagicMock(), http_client, _EsiCache(), governor=governor)
         async with asyncio.timeout(5):
-            await bg_agg._resolve_esi_objects(
-                client.get_universe_type, range(bg_agg.ENRICHMENT_CONCURRENCY), "Type"
+            await esi_lookups.resolve_esi_objects(
+                client.get_universe_type, range(esi_lookups.ENRICHMENT_CONCURRENCY), "Type"
             )
 
     assert governor.wait_needed(Lane.ENRICHMENT, "universe_static") == 60
@@ -5413,8 +5417,8 @@ async def test_a_type_lookup_the_budget_does_not_allow_leaves_the_contract_as_it
     async with _ingestion_over(server, monkeypatch) as (service, _):
         await service.run_aggregation()
         stored = await _stored_items(db_session, 960001)
-        old_version = bg_agg.ENRICHMENT_VERSION
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", old_version + 1)
+        old_version = contract_enrichment.ENRICHMENT_VERSION
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", old_version + 1)
         _forget_static_data(service)
         _govern(service, clock, after_errors_in=[Lane.ENRICHMENT])
         server.low_on = "/contracts/public/items/"
@@ -5534,8 +5538,8 @@ async def test_a_failed_lookup_keeps_what_is_already_stored(
             for i in ship_items
         ] == [("Rifter", 25, 64, 6, "ship"), ("Tritanium", 18, 1857, 4, None)]
 
-        old_version = bg_agg.ENRICHMENT_VERSION
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", old_version + 1)
+        old_version = contract_enrichment.ENRICHMENT_VERSION
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", old_version + 1)
         _forget_static_data(service)
         server.failing[path] = status
         server.requests.clear()
@@ -5572,7 +5576,7 @@ async def test_a_record_of_another_type_keeps_nothing_of_the_stored_one(
         await service.run_aggregation()
         assert [i["type_name"] for i in await _stored_items(db_session, 960001)] == ["Rifter"]
 
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
         server.item_pages[960001] = [[_item_row(1, 34)]]
         server.failing["/v3/universe/types/34/"] = 404
         await service.run_aggregation()
@@ -5625,7 +5629,7 @@ async def test_a_type_that_never_resolves_does_not_refetch_its_contract(
     for contract in (first, second):
         assert server.item_pages_requested(contract) == [1]
         assert await _enrichment_state(db_session, contract) == (
-            True, "COMPLETED", bg_agg.ENRICHMENT_VERSION
+            True, "COMPLETED", contract_enrichment.ENRICHMENT_VERSION
         )
         assert (await _stored_items(db_session, contract))[0]["type_name"] == "Rifter"
 
@@ -5665,7 +5669,7 @@ async def test_a_lookup_that_succeeds_still_replaces_what_is_stored(
     )
     async with _ingestion_over(server, monkeypatch) as (service, _):
         await service.run_aggregation()
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
         _forget_static_data(service)
         server.TYPES = {587: {"name": "Rifter Wreck", "group_id": 18}}
         await service.run_aggregation()
@@ -5687,7 +5691,7 @@ async def test_the_category_of_a_former_group_is_not_kept(
     )
     async with _ingestion_over(server, monkeypatch) as (service, _):
         await service.run_aggregation()
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
         _forget_static_data(service)
         server.TYPES = {587: {"name": "Rifter", "group_id": 18, "market_group_id": 64}}
         server.failing["/v1/universe/groups/18/"] = 404
@@ -5710,7 +5714,7 @@ async def test_a_type_answered_without_its_name_keeps_the_stored_one(
     )
     async with _ingestion_over(server, monkeypatch) as (service, _):
         await service.run_aggregation()
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
         _forget_static_data(service)
         server.TYPES = {587: {"group_id": 18, "market_group_id": 1857}}
         await service.run_aggregation()
@@ -5755,7 +5759,7 @@ async def test_items_a_failed_run_did_not_store_are_fetched_again(
     )
     async with _ingestion_over(server, monkeypatch) as (service, _):
         await service.run_aggregation()
-        monkeypatch.setattr(bg_agg, "ENRICHMENT_VERSION", bg_agg.ENRICHMENT_VERSION + 1)
+        monkeypatch.setattr(contract_enrichment, "ENRICHMENT_VERSION", contract_enrichment.ENRICHMENT_VERSION + 1)
         _forget_static_data(service)
         server.failing[RIFTER_TYPE] = 404
         with patch.object(
@@ -6043,7 +6047,7 @@ async def test_a_run_cancelled_while_taking_the_lock_does_not_leave_it_taken(hol
             await hold()
 
     redis = _ReplyNeverRead(store)
-    with patch.object(bg_agg.aioredis, "from_url", return_value=redis):
+    with patch.object(job_lock.aioredis, "from_url", return_value=redis):
         await _cancel_once_held(_freshness_service([10000002]), hold)
 
     assert store.get(bg_agg.AGGREGATION_LOCK_KEY) == holder

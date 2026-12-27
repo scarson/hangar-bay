@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.metrics import ingest_queue_depth
 from ..db import AsyncSessionLocal
 from ..models.contracts import Contract
-from .background_aggregation import ENRICHMENT_VERSION
+from .enrichment_version import ENRICHMENT_VERSION
 from .contract_service import live_item_bearing_contracts
 
 logger = logging.getLogger(__name__)

@@ -2,35 +2,32 @@ import asyncio
 import json
 import logging
 import time
-import uuid
 from collections import Counter
-from contextlib import asynccontextmanager, contextmanager, AbstractAsyncContextManager
-from typing import Iterable, Iterator, List, Callable  # Added Callable
+from contextlib import asynccontextmanager, contextmanager
+from typing import Iterator, List
 from datetime import datetime, timezone
 
-import redis.asyncio as aioredis  # For on-demand client creation
-from sqlalchemy import select, text, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings  # Settings type for hinting
 from ..core.deadline import Deadline
 from ..core.esi_client_class import ESIClient  # ESIClient class for type hint
-from ..core.exceptions import ESIRequestFailedError, ESIWorkStoppedError
 from ..core.metrics import (
     ITEM_FETCH_RESULTS,
     contracts_skipped_total,
-    ingest_contract_item_fetches_total,
-    ingest_items_fetched_total,
     ingest_run_duration_seconds,
     ingest_stage_duration_seconds,
     last_ingest_success_timestamp,
 )
 
 from ..db import AsyncSessionLocal
-from ..models.contracts import Contract, ContractItem, EsiTaxonomyCache  # Models
-from ..schemas.contracts import ITEM_BEARING_CONTRACT_TYPES
+from ..models.contracts import Contract, ContractItem  # Models
 # Removed incorrect import: from ..services.esi_client import ESIClient as ESIClientService
-from .db_upsert import bulk_upsert  # Upsert utility
+from .contract_enrichment import ContractEnrichmentService
+from .db_upsert import bulk_upsert, chunk_ids  # Upsert utility
+from .esi_lookups import resolve_esi_objects
+from .job_lock import ConcurrencyLockError, job_lock
 
 logger = logging.getLogger(__name__)
 
@@ -53,21 +50,6 @@ ITEM_FETCH_RESERVE_SECONDS = 300
 # overwritten each run; lost on cache restart, which self-heals within one tick.
 INGEST_LAST_RUN_KEY = "hangar-bay:ingest:last_run"
 
-# Atomic compare-and-delete: only release the lock if THIS runner still holds it
-# (the stored value equals our token). Guards against the TTL expiring mid-run
-# and a second scheduler tick reacquiring the key — an unconditional DELETE would
-# then drop the other runner's lock and cascade into concurrent runs.
-_RELEASE_LOCK_LUA = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] then "
-    "return redis.call('del', KEYS[1]) else return 0 end"
-)
-
-# asyncpg caps a statement at 32767 bind parameters; a single UPDATE ... WHERE
-# contract_id IN (<all ids>) over a whole run (production scale ~35k contracts)
-# blows that ceiling and rolls back the entire aggregation transaction. Chunk the
-# id-list UPDATEs so no statement ever exceeds the cap.
-UPDATE_ID_CHUNK_SIZE = 1000
-
 # Rows per upsert statement, sized against the same 32767 bind-parameter ceiling.
 # Two constants rather than one because the two writers bind different widths:
 # contract rows supply ~26 columns (500 rows binds ~13,000 parameters), item rows
@@ -77,11 +59,6 @@ UPDATE_ID_CHUNK_SIZE = 1000
 CONTRACT_UPSERT_BATCH_SIZE = 500
 ITEM_UPSERT_BATCH_SIZE = 500
 
-# Bounded concurrency for the cold-cache type/group enrichment fan-out: without
-# it, thousands of unique types resolve as strictly sequential ESI round-trips,
-# minutes of added runtime that also push a run past the lock TTL.
-ENRICHMENT_CONCURRENCY = 8
-
 # EVE assigns NPC stations (and the conquerable outposts sharing their ESI route) ids
 # in [60,000,000, 64,000,000). GET /v2/universe/stations/ answers for those without a
 # token. Player-owned Upwell structures fall outside the range and have no tokenless
@@ -89,22 +66,6 @@ ENRICHMENT_CONCURRENCY = 8
 # budget (100 errors/60s buys a 420) on a location it still could not resolve.
 NPC_STATION_ID_MIN = 60_000_000
 NPC_STATION_ID_MAX = 64_000_000
-
-# Bump to re-queue every contract for re-enrichment after an enrichment-logic fix.
-# Runbook for a bump: the resweep of the whole corpus (~80 min of fetching at ~46k
-# contracts) spans several runs, because each one stops at its ESI budget and commits what
-# it has. Expect a warning per run naming how many contracts are left, and a queue depth
-# that falls from run to run. Contracts are taken in the order ESI lists them, oldest
-# first, so one listed during the resweep waits its turn. Deploying mid-resweep costs
-# only the run it interrupts.
-ENRICHMENT_VERSION = 2
-
-
-def _chunk_ids(ids: Iterable[int]) -> Iterator[list[int]]:
-    """Yield id-list slices capped at UPDATE_ID_CHUNK_SIZE (asyncpg bind limit)."""
-    id_list = list(ids)
-    for start in range(0, len(id_list), UPDATE_ID_CHUNK_SIZE):
-        yield id_list[start : start + UPDATE_ID_CHUNK_SIZE]
 
 
 @contextmanager
@@ -121,13 +82,6 @@ def _stage(name: str) -> Iterator[None]:
         duration = time.perf_counter() - started_at
         ingest_stage_duration_seconds.labels(name).observe(duration)
         logger.info("Ingest stage finished: stage=%s duration=%.1fs", name, duration)
-
-
-def _failed_item_fetch_result(error: Exception) -> str:
-    """Whether ESI refused the contract itself ("gone") or the fetch simply failed."""
-    if isinstance(error, ESIRequestFailedError) and error.status_code in (403, 404):
-        return "gone"
-    return "failed"
 
 
 class MalformedContractDate(ValueError):
@@ -226,107 +180,6 @@ def _collect_resolvable_ids(contracts: List[dict]) -> list[int]:
     if original_id_count > filtered_count:
         logger.info(f"Filtered out {original_id_count - filtered_count} unresolvable structure IDs.")
     return all_ids_to_resolve
-
-
-async def _resolve_esi_objects(
-    fetch: Callable, obj_ids: Iterable[int], kind: str, stopped_ids: set[int] | None = None
-) -> dict[int, dict]:
-    """Fan single-object ESI lookups out under bounded concurrency, dropping failures.
-
-    Bounded because without it thousands of unique ids resolve as strictly sequential
-    round-trips — minutes of added runtime that can also push a run past the lock TTL.
-    Each lookup keeps its own try/except and shape guard, so one bad or failing id
-    degrades to an absent entry rather than killing the run; gather never sees an
-    exception. An absent id means "could not resolve", which callers must not conflate
-    with a resolved falsy value.
-
-    stopped_ids, when given, is filled with the ids that a limit of our own kept from
-    being looked up. They are absent from the result like any failure, but nothing was
-    learned about them. A cached id still resolves after the limit is reached.
-    """
-    if stopped_ids is None:
-        stopped_ids = set()
-    semaphore = asyncio.Semaphore(ENRICHMENT_CONCURRENCY)
-
-    async def _resolve(obj_id: int) -> tuple[int, dict | None]:
-        async with semaphore:
-            try:
-                payload = await fetch(obj_id)
-            except ESIWorkStoppedError:
-                stopped_ids.add(obj_id)
-                return obj_id, None
-            except Exception as e:
-                logger.warning(f"{kind} resolution failed for {kind.lower()} {obj_id}: {e}")
-                return obj_id, None
-        # Shape guard (outside the semaphore): a surprise payload must degrade this
-        # one id, never kill the run (this happened live when the list-shaped ETag
-        # helper flattened object payloads into keys).
-        if isinstance(payload, dict):
-            return obj_id, payload
-        logger.warning(
-            f"Unexpected {kind.lower()} payload shape for {obj_id}: {type(payload).__name__}"
-        )
-        return obj_id, None
-
-    results = await asyncio.gather(*(_resolve(obj_id) for obj_id in obj_ids))
-    if stopped_ids:
-        logger.warning(
-            "%s resolution stopped with %s of %s ids left.",
-            kind, len(stopped_ids), len(results),
-        )
-    return {obj_id: payload for obj_id, payload in results if payload is not None}
-
-
-# Loose index scan over ix_contract_items_category_id. SELECT DISTINCT category_id
-# reads the whole index on a corpus this size (the contract-list perf audit,
-# docs/perf-audits/2026-08-02-contract-list-watermark-subquery.md §4, measured the
-# equivalent region query at 602 ms; PG18's btree skip scan does not engage), while
-# the recursive CTE costs one index probe per distinct category — a set of a few dozen.
-# min() ignores NULLs, so items whose taxonomy never resolved drop out on their own.
-_OBSERVED_CATEGORY_IDS_SQL = text("""
-    WITH RECURSIVE categories(category_id) AS (
-        SELECT min(category_id) FROM contract_items
-        UNION ALL
-        SELECT (SELECT min(category_id) FROM contract_items
-                 WHERE category_id > categories.category_id)
-        FROM categories WHERE categories.category_id IS NOT NULL
-    )
-    SELECT category_id FROM categories WHERE category_id IS NOT NULL
-""")
-
-# Same loose-index-scan shape over ix_contract_items_group_id: the distinct group
-# set is O(hundreds), so the CTE costs one probe per group where DISTINCT would
-# read the whole index.
-_OBSERVED_GROUP_IDS_SQL = text("""
-    WITH RECURSIVE groups(group_id) AS (
-        SELECT min(group_id) FROM contract_items
-        UNION ALL
-        SELECT (SELECT min(group_id) FROM contract_items
-                 WHERE group_id > groups.group_id)
-        FROM groups WHERE groups.group_id IS NOT NULL
-    )
-    SELECT group_id FROM groups WHERE group_id IS NOT NULL
-""")
-
-
-async def _observed_category_ids(db_session: AsyncSession) -> set[int]:
-    """The distinct dogma categories present on stored contract items.
-
-    Feeds the name-cache writer's retry set. Deliberately unscoped to live
-    contracts: fetching a name for a category seen only on delisted rows is a
-    harmless one-time cost, and names are immutable. The taxonomy endpoint's
-    readiness condition asks a different question (live contracts only) and owns
-    its own query.
-    """
-    rows = await db_session.execute(_OBSERVED_CATEGORY_IDS_SQL)
-    return set(rows.scalars())
-
-
-async def _observed_group_ids(db_session: AsyncSession) -> set[int]:
-    """The distinct dogma groups present on stored contract items (same contract
-    as _observed_category_ids, one taxonomy level down)."""
-    rows = await db_session.execute(_OBSERVED_GROUP_IDS_SQL)
-    return set(rows.scalars())
 
 
 def _npc_station_ids(contracts: List[dict]) -> set[int]:
@@ -439,11 +292,6 @@ def _build_one_contract_row(
     )
 
 
-class ConcurrencyLockError(Exception):
-    """Custom exception for when the aggregation lock cannot be acquired."""
-    pass
-
-
 class ContractAggregationService:
     """
     Service responsible for aggregating public contract data from the ESI API
@@ -465,13 +313,7 @@ class ContractAggregationService:
         # no limit. A finished run's deadline stays until the next run replaces it. Kept
         # here as well as on the client, whose deadline moves during the run.
         self._run_deadline: Deadline | None = None
-        # Contracts whose items are stored as this process's ENRICHMENT_VERSION reads them
-        # and lack only a type or group lookup that failed. Held in memory rather than on
-        # the row: after a restart each is fetched once more, and nothing stored can be
-        # wrong about which version fetched it. _unresolved_after_run is what this becomes
-        # if the run in progress commits.
-        self._awaiting_lookups: set[int] = set()
-        self._unresolved_after_run: set[int] = set()
+        self.enrichment = ContractEnrichmentService(esi_client=esi_client, settings=settings)
 
     def _lock_ttl_seconds(self) -> int:
         """Mutual-exclusion window for one aggregation run: the scheduler interval
@@ -519,53 +361,22 @@ class ContractAggregationService:
     @asynccontextmanager
     async def _concurrency_lock(self):
         """
-        An async context manager to handle concurrency locking via Redis.
-        Creates its own Redis client on-demand.
+        Hold the aggregation lock for one run, or raise ConcurrencyLockError if it is taken.
         """
-        redis_client = aioredis.from_url(str(self.settings.CACHE_URL))
-        lock_ttl = self._lock_ttl_seconds()
-        # Unique fencing token: the lock value identifies THIS runner so release
-        # can verify ownership (see _RELEASE_LOCK_LUA) instead of blindly deleting.
-        lock_token = uuid.uuid4().hex
-        lock_acquired = False
         try:
-            try:
-                lock_acquired = await redis_client.set(
-                    AGGREGATION_LOCK_KEY, lock_token, nx=True, ex=lock_ttl
-                )
-            except asyncio.CancelledError:
-                # The lock may have been granted without the reply being read.
-                await redis_client.eval(_RELEASE_LOCK_LUA, 1, AGGREGATION_LOCK_KEY, lock_token)
-                raise
-            if not lock_acquired:
-                logger.warning("Contract aggregation job is already running. Skipping this run.")
-                # Do not raise here, allow the finally to close the client, then re-raise or return
-                # For context manager, it's better to let it exit cleanly if lock not acquired.
-                # The caller of the context manager should check if the lock was acquired.
-                # However, the current design raises, so we'll stick to it but ensure client closes.
-                raise ConcurrencyLockError("Could not acquire aggregation lock.")
-
-            logger.info("Concurrency lock acquired for contract aggregation.")
-            # The live client is yielded so run-outcome recording (freshness) can
-            # happen INSIDE the lock context, before release closes the client.
-            yield redis_client  # If this raises, the finally block below still runs
-        finally:
-            if lock_acquired:
-                logger.info("Releasing concurrency lock for contract aggregation.")
-                # Compare-and-delete: release only if we still hold the token. A
-                # zero result means the TTL expired mid-run and another runner
-                # reacquired the key — deleting it would drop THEIR lock.
-                released = await redis_client.eval(
-                    _RELEASE_LOCK_LUA, 1, AGGREGATION_LOCK_KEY, lock_token
-                )
-                if not released:
-                    logger.warning(
-                        "Aggregation lock token mismatch on release: the %ss lock TTL "
-                        "likely expired mid-run and was reacquired by another runner. "
-                        "Leaving the current holder's lock intact.",
-                        lock_ttl,
-                    )
-            await redis_client.aclose()  # Ensure redis client is closed
+            async with job_lock(
+                self.settings, AGGREGATION_LOCK_KEY, self._lock_ttl_seconds(), "aggregation"
+            ) as redis_client:
+                logger.info("Concurrency lock acquired for contract aggregation.")
+                # The live client is yielded so run-outcome recording (freshness) can
+                # happen INSIDE the lock context, before release closes the client.
+                try:
+                    yield redis_client
+                finally:
+                    logger.info("Releasing concurrency lock for contract aggregation.")
+        except ConcurrencyLockError:
+            logger.warning("Contract aggregation job is already running. Skipping this run.")
+            raise
 
     def _usable_region_ids(self) -> List[int] | None:
         """Validate the configured region list, or None when the run must be skipped.
@@ -686,7 +497,9 @@ class ContractAggregationService:
                                 commit_state = "interrupted"
                                 await db_session.commit()
                                 commit_state = "done"
-                                self._awaiting_lookups = self._unresolved_after_run
+                                self.enrichment.awaiting_lookups = (
+                                    self.enrichment.unresolved_after_run
+                                )
                                 logger.info("Public contract aggregation run finished successfully and changes committed.")
 
                                 # Fetched contracts but stored none: the run ingested
@@ -874,12 +687,12 @@ class ContractAggregationService:
 
         logger.info(f"Finished upserting all {total_contracts} contracts.")
 
-        already_enriched = await self._select_already_enriched(db_session, contracts)
-        stored_items = await self._select_items_awaiting_lookups(db_session, contracts)
+        already_enriched = await self.enrichment.select_already_enriched(db_session, contracts)
+        stored_items = await self.enrichment.select_items_awaiting_lookups(db_session, contracts)
         stored_contract_ids = {item["contract_id"] for item in stored_items}
 
         with _stage("fetch_items"), self._item_fetch_deadline():
-            all_items, processed_contract_ids = await self._fetch_item_rows(
+            all_items, processed_contract_ids = await self.enrichment.fetch_item_rows(
                 contracts, already_enriched | stored_contract_ids, item_fetch_results
             )
         # Counts the EFFECT, not the intent: a skip that silently stopped working still
@@ -905,7 +718,7 @@ class ContractAggregationService:
         stopped_contract_ids: set[int] = set()
         with _stage("enrich"):
             ship_contract_ids, unresolved_category_contract_ids, group_info = (
-                await self._enrich_items_and_find_ships(all_items, stopped_contract_ids)
+                await self.enrichment.enrich_items_and_find_ships(all_items, stopped_contract_ids)
             )
         if stopped_contract_ids:
             # Nothing was asked about these types, so nothing was learned that could change
@@ -925,11 +738,11 @@ class ContractAggregationService:
         unresolved_contract_ids = unresolved_category_contract_ids | {
             item["contract_id"] for item in all_items if item["type_name"] is None
         }
-        self._unresolved_after_run = (
-            self._awaiting_lookups - processed_contract_ids
+        self.enrichment.unresolved_after_run = (
+            self.enrichment.awaiting_lookups - processed_contract_ids
         ) | unresolved_contract_ids
-        await self._keep_stored_lookups(db_session, all_items)
-        await self._upsert_taxonomy_names(db_session, group_info)
+        await self.enrichment.keep_stored_lookups(db_session, all_items)
+        await self.enrichment.upsert_taxonomy_names(db_session, group_info)
 
         with _stage("persist_items"):
             if all_items:
@@ -943,7 +756,7 @@ class ContractAggregationService:
             else:
                 logger.info("No new contract items to process.")
 
-        for chunk in _chunk_ids(ship_contract_ids):
+        for chunk in chunk_ids(ship_contract_ids):
             await db_session.execute(
                 update(Contract)
                 .where(Contract.contract_id.in_(chunk))
@@ -952,7 +765,7 @@ class ContractAggregationService:
         if ship_contract_ids:
             logger.info(f"Flagged {len(ship_contract_ids)} contracts as ship contracts.")
 
-        await self._update_item_processing_status(
+        await self.enrichment.update_item_processing_status(
             db_session,
             processed_contract_ids,
             all_items,
@@ -988,7 +801,7 @@ class ContractAggregationService:
         if not unresolved:
             return station_to_system
 
-        payloads = await _resolve_esi_objects(
+        payloads = await resolve_esi_objects(
             self.esi_client.get_universe_station, unresolved, "Station"
         )
         for station_id, payload in payloads.items():
@@ -1020,7 +833,7 @@ class ContractAggregationService:
         failed.
         """
         known: dict[int, int] = {}
-        for chunk in _chunk_ids(station_ids):
+        for chunk in chunk_ids(station_ids):
             for location_column, system_column in (
                 (Contract.start_location_id, Contract.start_location_system_id),
                 (Contract.end_location_id, Contract.end_location_system_id),
@@ -1035,398 +848,3 @@ class ContractAggregationService:
                 )
                 known.update({station_id: system_id for station_id, system_id in rows})
         return known
-
-    async def _select_already_enriched(
-        self, db_session: AsyncSession, contracts: List[dict]
-    ) -> set[int]:
-        """Return the contract IDs already enriched at the current ENRICHMENT_VERSION.
-
-        Public contracts are immutable, so a contract already enriched at the current
-        version never needs re-fetching. This is what turns a corpus-sized run into a
-        churn-sized one. Reads back the status column that enrichment writes; a
-        contract at any other status (PENDING_ITEMS from a failed fetch,
-        ENRICHMENT_INCOMPLETE from degraded type resolution) is tried again, so transient
-        failures keep recovering on the next run. Its items are fetched again too, unless
-        _select_items_awaiting_lookups finds them stored.
-        """
-        already_enriched: set[int] = set()
-        for chunk in _chunk_ids(c["contract_id"] for c in contracts):
-            rows = await db_session.execute(
-                select(Contract.contract_id).where(
-                    Contract.contract_id.in_(chunk),
-                    Contract.item_processing_status == "COMPLETED",
-                    Contract.enrichment_version == ENRICHMENT_VERSION,
-                )
-            )
-            already_enriched.update(rows.scalars())
-        return already_enriched
-
-    async def _select_items_awaiting_lookups(
-        self, db_session: AsyncSession, contracts: List[dict]
-    ) -> list[dict]:
-        """The stored items of the contracts that lack only a type or group lookup.
-
-        Shaped like the rows _fetch_item_rows returns, enrichment columns included, which
-        looking them up again overwrites. This is what keeps a type ESI can never describe
-        from costing an item fetch per contract on every run.
-        """
-        awaiting = {c["contract_id"] for c in contracts} & self._awaiting_lookups
-        items: list[dict] = []
-        for chunk in _chunk_ids(awaiting):
-            rows = await db_session.execute(
-                select(ContractItem.__table__).where(ContractItem.contract_id.in_(chunk))
-            )
-            items.extend(dict(row) for row in rows.mappings())
-        return items
-
-    async def _keep_stored_lookups(
-        self, db_session: AsyncSession, items: list[dict]
-    ) -> None:
-        """Give each item whose type or group lookup failed the values stored for it and its type.
-
-        Without this the upsert would write "could not tell" over an answer. Filled in per
-        failed lookup rather than by keeping every NULL, because a lookup that succeeded may
-        itself answer NULL: a non-ship has no `category`, an unmarketed type no market group.
-        """
-        unresolved = {
-            item["record_id"]: item
-            for item in items
-            if item["type_name"] is None or item["category_id"] is None
-        }
-        for chunk in _chunk_ids(unresolved):
-            rows = await db_session.execute(
-                select(ContractItem.__table__).where(ContractItem.record_id.in_(chunk))
-            )
-            for stored in rows.mappings():
-                item = unresolved[stored["record_id"]]
-                if item["type_id"] != stored["type_id"]:
-                    continue
-                if item["type_name"] is None:
-                    item["type_name"] = stored["type_name"]
-                # Every type has a group, so one without came from no usable answer.
-                if item["group_id"] is None:
-                    item["group_id"] = stored["group_id"]
-                    item["market_group_id"] = stored["market_group_id"]
-                # A category belongs to a group, so it is kept only while the group is the same.
-                if item["category_id"] is None and item["group_id"] == stored["group_id"]:
-                    item["category_id"] = stored["category_id"]
-                    item["category"] = stored["category"]
-
-    async def _fetch_item_rows(
-        self,
-        contracts: List[dict],
-        already_enriched: set[int],
-        item_fetch_results: Counter[str] | None = None,
-    ) -> tuple[list[dict], set[int]]:
-        """Fetch contract items from ESI, returning the item rows and the contract IDs reached.
-
-        A per-contract fetch failure is isolated: that contract is left out of the
-        processed set and the run continues. Contracts in already_enriched are not
-        fetched at all, and are likewise absent from the processed set — the status
-        bookkeeping keys off that set, so their existing COMPLETED status stands.
-
-        Each contract asked for its items is counted once, under one of
-        ITEM_FETCH_RESULTS, in the metric and in item_fetch_results when given.
-
-        Stops when the time for item fetching is up, or when ESI's rate limits hold it back
-        for longer than the client will wait. The contracts left over, one whose
-        fetch was cut short included, are neither processed nor counted: they keep their
-        status, and the next run fetches them.
-        """
-        if item_fetch_results is None:
-            item_fetch_results = Counter()
-        all_items: List[dict] = []
-        processed_contract_ids: set[int] = set()
-        to_fetch = [
-            contract
-            for contract in contracts
-            if contract["type"] in ITEM_BEARING_CONTRACT_TYPES
-            and contract["contract_id"] not in already_enriched
-        ]
-        for position, contract in enumerate(to_fetch):
-            try:
-                items = await self.esi_client.get_contract_items(contract["contract_id"])
-                processed_contract_ids.add(contract["contract_id"])
-                logger.debug(f"Fetched {len(items)} items for contract {contract['contract_id']}.")
-
-                item_values = [
-                    {
-                        "record_id": i["record_id"],
-                        "contract_id": contract["contract_id"],
-                        "type_id": i["type_id"],
-                        "quantity": i["quantity"],
-                        "is_included": i["is_included"],
-                        "is_singleton": i.get("is_singleton", False),
-                        # ESI item payloads carry is_blueprint_copy; without this
-                        # mapping the column stayed NULL and the is_bpc filter was
-                        # dead on real data (same class as the ship-flag gap).
-                        "is_blueprint_copy": i.get("is_blueprint_copy"),
-                        "raw_quantity": i.get("raw_quantity"),
-                        # Blueprint stats and the dynamic-item join key. A blueprint
-                        # ORIGINAL omits `runs` rather than sending a sentinel, so
-                        # absence must stay NULL (ESI-3).
-                        "runs": i.get("runs"),
-                        "material_efficiency": i.get("material_efficiency"),
-                        "time_efficiency": i.get("time_efficiency"),
-                        "item_id": i.get("item_id"),
-                    }
-                    for i in items
-                ]
-                all_items.extend(item_values)
-                # Counted only once the rows are mapped: a row the mapping cannot read
-                # makes this a failed fetch, and must not also have counted as complete.
-                result = "complete" if item_values else "empty"
-                ingest_items_fetched_total.inc(len(item_values))
-            except ESIWorkStoppedError as e:
-                logger.warning(
-                    "Item fetching stopped with %s contracts left for the next run: %s",
-                    len(to_fetch) - position, e,
-                )
-                break
-            except Exception as e:
-                logger.error(f"Failed to fetch items for contract {contract['contract_id']}: {e}", exc_info=True)
-                result = _failed_item_fetch_result(e)
-            item_fetch_results[result] += 1
-            ingest_contract_item_fetches_total.labels(result).inc()
-
-        return all_items, processed_contract_ids
-
-    async def _update_item_processing_status(
-        self,
-        db_session: AsyncSession,
-        processed_contract_ids: set[int],
-        all_items: list[dict],
-        ship_contract_ids: set[int],
-        incomplete_contract_ids: set[int],
-    ) -> None:
-        """Record per-contract item enrichment outcome on the Contract rows."""
-        # item_processing_status must not imply enrichment SUCCESS: a contract
-        # whose type/group resolution failed keeps NULL or last-known enrichment
-        # (the graceful-degrade path), so a future consumer trusting 'COMPLETED' would
-        # skip re-enriching a transiently-failed row. Mark COMPLETED only when every
-        # fetched item resolved a type_name AND a category; the rest are
-        # ENRICHMENT_INCOMPLETE. An unresolved category is a half-done enrichment
-        # exactly like an unresolved type — it decides the ship flag and the
-        # per-category rendering of both contract sides — and stamping it COMPLETED
-        # would hand it to the skip, which withholds it from every later run:
-        # silently unenriched with no route back.
-        # incomplete_contract_ids records what this run failed to look up. The items
-        # cannot show it, since they carry stored values where a lookup failed.
-        # A contract that produced NO items cannot have succeeded: item_exchange and
-        # auction contracts always carry at least one item. Excluding it from the
-        # COMPLETED set means it is not recorded as successfully enriched, so it
-        # remains in the re-fetch set. COMPLETED must mean the items were actually
-        # fetched; a zero-item result must not claim success.
-        contracts_with_items = {item["contract_id"] for item in all_items}
-        empty_contract_ids = processed_contract_ids - contracts_with_items
-        completed_contract_ids = (
-            processed_contract_ids - incomplete_contract_ids - empty_contract_ids
-        )
-        for chunk in _chunk_ids(completed_contract_ids):
-            await db_session.execute(
-                update(Contract)
-                .where(Contract.contract_id.in_(chunk))
-                .values(
-                    item_processing_status="COMPLETED",
-                    enrichment_version=ENRICHMENT_VERSION,
-                )
-            )
-        # A completed contract's ship verdict is authoritative in BOTH directions, so
-        # it may clear the flag as well as set it: without this the flag is monotonic
-        # and a false positive from a past enrichment bug survives every re-enrichment,
-        # which is precisely what an ENRICHMENT_VERSION bump is meant to repair.
-        # "Could not tell" never reaches here to begin with: an unresolved category
-        # makes the contract incomplete above, and completed excludes incomplete. That
-        # is what keeps a degraded group lookup — which reads as "not a ship" while the
-        # type_name still resolves — from stripping correct flags off the ships-only
-        # default view during an ESI blip.
-        non_ship_completed = completed_contract_ids - ship_contract_ids
-        for chunk in _chunk_ids(non_ship_completed):
-            await db_session.execute(
-                update(Contract)
-                .where(Contract.contract_id.in_(chunk))
-                .values(is_ship_contract=False)
-            )
-        for chunk in _chunk_ids(incomplete_contract_ids):
-            await db_session.execute(
-                update(Contract)
-                .where(Contract.contract_id.in_(chunk))
-                .values(item_processing_status="ENRICHMENT_INCOMPLETE")
-            )
-        if incomplete_contract_ids:
-            logger.info(
-                f"{len(incomplete_contract_ids)} contracts left ENRICHMENT_INCOMPLETE "
-                "(item type or category resolution degraded)."
-            )
-        if empty_contract_ids:
-            logger.warning(
-                f"{len(empty_contract_ids)} contracts returned zero items and were not "
-                "marked COMPLETED (an item_exchange/auction contract cannot be empty); "
-                "they stay in the item re-fetch set."
-            )
-
-    async def _upsert_taxonomy_names(
-        self, db_session: AsyncSession, group_info: dict[int, dict]
-    ) -> None:
-        """Persist dogma names for the taxonomy option list (spec §5.2).
-
-        Group names ride payloads enrichment already fetched. Category names need
-        the one ESI call this feature adds — issued cache-first, because the set is
-        tiny and immutable, so steady state fetches zero categories.
-
-        Both levels consider this run's payloads PLUS every id observed on stored
-        items that has no cache row yet. That second source is what makes the cache
-        self-healing: a contract stamped COMPLETED is withheld from the item
-        re-fetch, so its payloads never reach this writer again, and a name whose
-        first fetch failed (or a group payload that arrived nameless) would
-        otherwise stay absent until some unrelated contract happened to carry it.
-        """
-        now = datetime.now(timezone.utc)
-        group_rows = [
-            {"kind": "group", "esi_id": group_id, "name": info["name"],
-             "parent_category_id": info.get("category_id"), "fetched_at": now}
-            for group_id, info in group_info.items()
-            if info.get("name") is not None
-        ]
-        if group_rows:
-            await bulk_upsert(db_session, EsiTaxonomyCache, group_rows)
-
-        # Groups get the same DB-observed retry as categories: a payload that
-        # carried category_id but no name resolved its item (so the contract is
-        # COMPLETED and skipped forever) while writing no cache row above.
-        observed_groups = await _observed_group_ids(db_session)
-        if observed_groups:
-            cached_groups = set((await db_session.execute(
-                select(EsiTaxonomyCache.esi_id).where(
-                    EsiTaxonomyCache.kind == "group",
-                    EsiTaxonomyCache.esi_id.in_(sorted(observed_groups)),
-                )
-            )).scalars())
-            missing_groups = observed_groups - cached_groups
-            if missing_groups:
-                group_payloads = await _resolve_esi_objects(
-                    self.esi_client.get_universe_group, missing_groups, "Group"
-                )
-                repair_rows = [
-                    {"kind": "group", "esi_id": group_id, "name": payload["name"],
-                     "parent_category_id": payload.get("category_id"),
-                     "fetched_at": now}
-                    for group_id, payload in group_payloads.items()
-                    if payload.get("name") is not None
-                ]
-                if repair_rows:
-                    await bulk_upsert(db_session, EsiTaxonomyCache, repair_rows)
-                # Their categories join the fetch set below so a repaired group
-                # never dangles without its parent's name.
-                group_info = dict(group_info)
-                group_info.update(group_payloads)
-
-        category_ids = {
-            info["category_id"] for info in group_info.values()
-            if info.get("category_id") is not None
-        }
-        category_ids |= await _observed_category_ids(db_session)
-        if not category_ids:
-            return
-        cached = set((await db_session.execute(
-            select(EsiTaxonomyCache.esi_id).where(
-                EsiTaxonomyCache.kind == "category",
-                EsiTaxonomyCache.esi_id.in_(sorted(category_ids)),
-            )
-        )).scalars())
-        missing = category_ids - cached
-        if not missing:
-            return
-        payloads = await _resolve_esi_objects(
-            self.esi_client.get_universe_category, missing, "Category"
-        )
-        category_rows = [
-            {"kind": "category", "esi_id": category_id, "name": payload["name"],
-             "parent_category_id": None, "fetched_at": now}
-            for category_id, payload in payloads.items()
-            if payload.get("name") is not None
-        ]
-        if category_rows:
-            await bulk_upsert(db_session, EsiTaxonomyCache, category_rows)
-
-    SHIP_CATEGORY_ID = 6  # EVE static category: Ship
-
-    async def _enrich_items_and_find_ships(
-        self, item_values: List[dict], stopped_contract_ids: set[int] | None = None
-    ) -> tuple[set[int], set[int], dict[int, dict]]:
-        """Resolve type -> group -> category for fetched items (ESI static data,
-        ETag-cached in Valkey, so repeat runs are near-free), enrich the item
-        dicts in place (type_name, market_group_id, category, group_id,
-        category_id), and return
-        (ship_contract_ids, unresolved_category_contract_ids, group_info): the
-        contract_ids whose INCLUDED items contain a ship (EVE category 6), those
-        with ANY item whose category could not be determined, and the group
-        payloads this run resolved, keyed by group_id.
-
-        Resolution failures degrade gracefully: the item keeps NULL enrichment
-        and the contract stays unflagged; the aggregation run never dies here.
-        The second set is what keeps "not a ship" distinguishable from "we could
-        not tell" — only the former may clear an existing flag. The third value
-        carries the group names and owning categories on to the name cache, which
-        would otherwise need a second fan-out over the same ids.
-
-        stopped_contract_ids, when given, is filled with the contracts holding an item
-        whose type or group a limit of our own kept from being looked up.
-        """
-        if not item_values:
-            return set(), set(), {}
-
-        stopped_type_ids: set[int] = set()
-        stopped_group_ids: set[int] = set()
-        type_info = await _resolve_esi_objects(
-            self.esi_client.get_universe_type,
-            {item["type_id"] for item in item_values},
-            "Type",
-            stopped_type_ids,
-        )
-
-        group_ids = {
-            info.get("group_id") for info in type_info.values() if info.get("group_id") is not None
-        }
-        group_info = await _resolve_esi_objects(
-            self.esi_client.get_universe_group, group_ids, "Group", stopped_group_ids
-        )
-        if stopped_contract_ids is not None:
-            stopped_contract_ids.update(
-                item["contract_id"]
-                for item in item_values
-                if item["type_id"] in stopped_type_ids
-                or type_info.get(item["type_id"], {}).get("group_id") in stopped_group_ids
-            )
-
-        ship_contract_ids: set[int] = set()
-        unresolved_category_contract_ids: set[int] = set()
-        for item in item_values:
-            info = type_info.get(item["type_id"]) or {}
-            group = group_info.get(info.get("group_id")) or {}
-            is_ship = group.get("category_id") == self.SHIP_CATEGORY_ID
-            # Keys must be uniform across every dict for the bulk upsert.
-            item["type_name"] = info.get("name")
-            item["market_group_id"] = info.get("market_group_id")
-            item["category"] = "ship" if is_ship else None
-            # The taxonomy ids the ship flag already walked past, kept for the
-            # category/group filter families. No extra ESI call: both payloads
-            # are in hand.
-            item["group_id"] = info.get("group_id")
-            item["category_id"] = group.get("category_id")
-            # Only INCLUDED items decide the flag, so only they classify the contract.
-            if is_ship and item["is_included"]:
-                ship_contract_ids.add(item["contract_id"])
-            # A NULL category_id means the category is UNKNOWN, not "not a ship": the
-            # group fetch failed, the payload arrived without a category_id, or the
-            # type carried no group_id. Testing the resolved value rather than the
-            # group dict is what covers that middle shape — a non-empty group payload
-            # missing category_id would otherwise read as success and stamp the
-            # contract COMPLETED with a permanently NULL category.
-            # Every item counts here, included or not: the requested side is rendered
-            # and summarized by category, so a NULL there is a blank half of the
-            # contract, not a missing badge. The ship-flag branch above stays
-            # offered-only — only included items decide what the contract IS.
-            elif item["category_id"] is None:
-                unresolved_category_contract_ids.add(item["contract_id"])
-        return ship_contract_ids, unresolved_category_contract_ids, group_info
