@@ -496,23 +496,24 @@ async def test_the_job_never_raises(caplog):
 async def test_the_application_gives_the_refresh_a_client_of_its_own(monkeypatch):
     """A client keeps its connections and deadline on itself, so two jobs cannot share one."""
     monkeypatch.setattr(main_mod.settings, "ENVIRONMENT", "test")
-    clients = {}
+    monkeypatch.setattr(main_mod.settings, "MARKET_PRICE_REFRESH_ENABLED", True)
     for name in ("init_cache", "close_cache", "close_http_client", "create_db_tables"):
         monkeypatch.setattr(main_mod, name, AsyncMock())
-    for name in ("setup_logging", "init_http_client", "create_scheduler"):
+    for name in ("setup_logging", "init_http_client"):
         monkeypatch.setattr(main_mod, name, MagicMock())
-    for name in ("add_aggregation_job", "add_market_price_refresh_job"):
-        monkeypatch.setattr(
-            main_mod, name,
-            lambda scheduler, service, _, name=name: clients.update({name: service.esi_client}),
-        )
-    for name in ("add_watchlist_matcher_job", "add_discord_delivery_job"):
-        monkeypatch.setattr(main_mod, name, MagicMock())
+    scheduler = MagicMock()
+    monkeypatch.setattr(main_mod, "create_scheduler", lambda app, settings: scheduler)
 
     async with main_mod.lifespan(main_mod.app):
         governor = main_mod.app.state.esi_governor
 
-    prices = clients["add_market_price_refresh_job"]
-    assert prices is not clients["add_aggregation_job"]
+    clients = {
+        job.kwargs["id"]: job.kwargs["args"][0].esi_client
+        for job in scheduler.add_job.call_args_list
+        if hasattr(job.kwargs["args"][0], "esi_client")
+    }
+    prices = clients.pop("refresh_market_prices")
+    assert clients
+    assert all(client is not prices for client in clients.values())
     assert prices.governor is governor
     assert prices.rate_limit_wait_budget == 0
