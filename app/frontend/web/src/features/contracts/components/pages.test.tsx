@@ -222,6 +222,50 @@ describe('ContractsPage', () => {
     expect(single.queryByText(/more/)).not.toBeInTheDocument()
   })
 
+  it.each([
+    { heading: 'Price (ISK)', type: 'item_exchange', url: '/contracts' },
+    { heading: 'Starting bid', type: 'auction', url: '/contracts?contract_type=auction' },
+  ])(
+    'says beside the $heading figure when the contract also requests items',
+    async ({ heading, type, url }) => {
+      // An Orca at 1 ISK plus 494 PLEX sorts first by price, so a bare "1" makes
+      // a trap read as the best bargain on the page. The cell is found by its
+      // accessible name, which carries the full wording; the "+ items" a sighted
+      // reader sees is the same statement at table density.
+      const trap = {
+        ...ROW,
+        type,
+        contract_id: 901,
+        price: 1,
+        primary_label: 'Orca',
+        requested_item_row_count: 1,
+      }
+      const sale = { ...ROW, type, contract_id: 902, requested_item_row_count: 0 }
+      const unfetched = {
+        ...ROW,
+        type,
+        contract_id: 903,
+        primary_label: 'Contract 903',
+        requested_item_row_count: null,
+      }
+      stubFetch(anonymousMe(() => jsonResponse(listPage([trap, sale, unfetched]))))
+
+      renderApp(url)
+
+      const trapRow = within(await screen.findByRole('row', { name: /Orca/ }))
+      expect(headerNames()).toContain(heading)
+      expect(trapRow.getByRole('cell', { name: '1 plus requested items' })).toBeInTheDocument()
+      expect(trapRow.getByText('+ items')).toBeInTheDocument()
+      // Neither a sale that requests nothing nor a contract whose items are not
+      // held says anything about requested items.
+      for (const name of [/Tristan/, /Contract 903/]) {
+        const row = within(screen.getByRole('row', { name }))
+        expect(row.getByRole('cell', { name: '1,000,000' })).toBeInTheDocument()
+        expect(row.queryByText(/items/)).not.toBeInTheDocument()
+      }
+    },
+  )
+
   it('shows the empty state for zero results', async () => {
     stubFetch(anonymousMe(() => jsonResponse(listPage([]))))
 
@@ -2350,6 +2394,29 @@ describe('ContractDetailPage item sides', () => {
     expect(requested.getByText(/Tritanium/)).toBeInTheDocument()
     expect(requested.queryByText(/Rifter/)).not.toBeInTheDocument()
   })
+
+  it.each([
+    { requested_item_row_count: 1, price: '1 ISK plus requested items' },
+    { requested_item_row_count: 0, price: '1 ISK' },
+    { requested_item_row_count: null, price: '1 ISK' },
+  ])(
+    'states the price as "$price" when $requested_item_row_count item rows are requested',
+    async ({ requested_item_row_count, price }) => {
+      // The Requested section follows the whole offered list, which on a large
+      // bundle is far below the headline price.
+      stubFetch(
+        anonymousMe(() =>
+          jsonResponse({ ...CONTRACT, price: 1, items: [OFFERED], requested_item_row_count }),
+        ),
+      )
+
+      renderApp('/contracts/101')
+
+      const economics = within(await screen.findByRole('region', { name: 'Economics' }))
+      const term = economics.getByText('Price')
+      expect(term.nextElementSibling).toHaveTextContent(new RegExp(`^${price}$`))
+    },
+  )
 
   it('renders the requested side of a want-to-buy contract that offers nothing', async () => {
     stubFetch(anonymousMe(() => jsonResponse({ ...CONTRACT, items: [REQUESTED] })))
