@@ -6,6 +6,7 @@ import re
 from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
 from datetime import datetime, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -57,6 +58,8 @@ _ESI_ROUTES = (
     ("region_contracts", re.compile(r"^(?:/v\d+)?/contracts/public/")),
     ("universe_static", re.compile(r"^(?:/v\d+)?/universe/(?:types|groups|categories|stations)/")),
     ("universe_resolve", re.compile(r"^(?:/v\d+)?/universe/(?:names|ids)/")),
+    ("market_orders", re.compile(r"^(?:/v\d+)?/markets/\d+/orders/")),
+    ("market_prices", re.compile(r"^(?:/v\d+)?/markets/prices/")),
 )
 
 
@@ -559,25 +562,40 @@ class ESIClient:
             raise ESIRequestFailedError(200, f"Repeated item records for {path}")
         return items
 
+    async def get_region_sell_orders_page(
+        self, region_id: int, page: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        """One page of a region's sell orders and the page total it advertises, or raises.
+
+        Prices are Decimals. Nothing is cached: a region's whole book is larger than the
+        Valkey instance, and storing it would evict user sessions (pitfall DEPLOY-3).
+
+        ESI replaces the book every five minutes, sooner than a caller can read all of it,
+        so pages can come from different versions. The total can change with them.
+        """
+        response = await self._get_with_transient_retry(
+            f"/v1/markets/{region_id}/orders/?order_type=sell&page={page}"
+        )
+        return self._read_page(response, "market order", parse_float=Decimal)
+
+    async def get_market_prices(self) -> list[dict[str, Any]]:
+        """ESI's average and adjusted price of every type, as Decimals, or raises.
+
+        Uncached for the same reason as the order pages. Either price can be absent.
+        """
+        response = await self._get_with_transient_retry("/v1/markets/prices/")
+        return self._read_rows(response, "market price", parse_float=Decimal)
+
     def _read_page(
-        self, response: httpx.Response, kind: str
+        self, response: httpx.Response, kind: str, **json_options: Any
     ) -> tuple[list[dict[str, Any]], int]:
         """One page's rows and the page total it advertises. `kind` names it in errors.
 
         ESI does not document X-Pages as required, so failing without it is this
         client's own policy: completeness cannot be established any other way.
         """
+        payload = self._read_rows(response, kind, **json_options)
         path = response.request.url.raw_path.decode("ascii")
-        if response.status_code != 200:
-            raise ESIRequestFailedError(
-                response.status_code, f"Unexpected {kind} response for {path}"
-            )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ESIRequestFailedError(200, f"Invalid {kind} JSON for {path}") from exc
-        if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
-            raise ESIRequestFailedError(200, f"Invalid {kind} array for {path}")
         try:
             total_pages = int(response.headers.get("X-Pages"))
         except (TypeError, ValueError) as exc:
@@ -585,6 +603,23 @@ class ESIClient:
         if total_pages < 1:
             raise ESIRequestFailedError(200, f"Invalid X-Pages for {path}")
         return payload, total_pages
+
+    def _read_rows(
+        self, response: httpx.Response, kind: str, **json_options: Any
+    ) -> list[dict[str, Any]]:
+        """The rows of a response that must be a 200 holding a list of objects."""
+        path = response.request.url.raw_path.decode("ascii")
+        if response.status_code != 200:
+            raise ESIRequestFailedError(
+                response.status_code, f"Unexpected {kind} response for {path}"
+            )
+        try:
+            payload = response.json(**json_options)
+        except ValueError as exc:
+            raise ESIRequestFailedError(200, f"Invalid {kind} JSON for {path}") from exc
+        if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
+            raise ESIRequestFailedError(200, f"Invalid {kind} array for {path}")
+        return payload
 
     async def _wait_out_rate_limit_or_give_up(
         self, path: str, response: httpx.Response, attempt: int, max_retries: int, backoff_factor: float

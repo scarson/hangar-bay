@@ -926,4 +926,9 @@ def test_the_manifest_declares_the_headers_that_prove_a_list_is_whole_and_no_oth
         "GET /contracts/public/items/{contract_id}": {
             "X-Pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_page",
         },
+        "GET /markets/{region_id}/orders": {
+            "X-Pages": (
+                "core/esi_client_class.py ESIClient.get_region_sell_orders_page / _read_page"
+            ),
+        },
     }
