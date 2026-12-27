@@ -80,3 +80,15 @@ async def run_discord_delivery_job(delivery_service):
         await delivery_service.run_delivery()
     except Exception as e:
         logger.error(f"An error occurred during the scheduled Discord delivery job: {e}", exc_info=True)
+
+
+@_awaited_on_shutdown
+async def run_market_price_refresh_job(refresh_service):
+    """Scheduler job entrypoint for reading Jita prices; never propagates exceptions."""
+    logger.info("Executing scheduled job: run_market_price_refresh_job")
+    try:
+        await refresh_service.run_refresh()
+    except Exception as e:
+        logger.error(f"An error occurred during the scheduled market price refresh job: {e}", exc_info=True)
+    finally:
+        logger.info("Finished scheduled job: run_market_price_refresh_job")

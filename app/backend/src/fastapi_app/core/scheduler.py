@@ -10,11 +10,13 @@ from ..core.config import Settings  # Keep for type hint if settings obj is stil
 from ..services.scheduled_jobs import (
     run_aggregation_job,
     run_discord_delivery_job,
+    run_market_price_refresh_job,
     run_watchlist_matcher_job,
     wait_for_running_jobs,
 )
 from ..services.background_aggregation import ContractAggregationService  # Import the service
 from ..services.discord_delivery import DiscordDeliveryService
+from ..services.market_price_refresh import MarketPriceRefreshService
 from ..services.watchlist_matcher import WatchlistMatcherService
 
 logger = logging.getLogger(__name__)
@@ -126,4 +128,33 @@ def add_discord_delivery_job(
     logger.info(
         f"Scheduled Discord delivery job to run every "
         f"{settings.DISCORD_DELIVERY_INTERVAL_SECONDS} seconds (first run in 180s)."
+    )
+
+
+def add_market_price_refresh_job(
+    scheduler: AsyncIOScheduler, refresh_service: MarketPriceRefreshService, settings: Settings
+):
+    """Register the hourly read of Jita prices, unless it is switched off.
+
+    First run is offset now+300s, to leave a new process to start serving and ingesting.
+    It is skipped if the stored prices are recent, so frequent deploys cost no extra reads.
+    """
+    if not settings.MARKET_PRICE_REFRESH_ENABLED:
+        logger.info("Market price refresh is switched off; not scheduled.")
+        return
+    scheduler.add_job(
+        run_market_price_refresh_job,
+        trigger="interval",
+        args=[refresh_service],
+        seconds=settings.MARKET_PRICE_REFRESH_INTERVAL_SECONDS,
+        id="refresh_market_prices",
+        replace_existing=True,
+        misfire_grace_time=300,
+        # The run's deadline is kept on a client that two runs at once would share.
+        max_instances=1,
+        next_run_time=datetime.now() + timedelta(seconds=300),
+    )
+    logger.info(
+        f"Scheduled market price refresh job to run every "
+        f"{settings.MARKET_PRICE_REFRESH_INTERVAL_SECONDS} seconds (first run in 300s)."
     )

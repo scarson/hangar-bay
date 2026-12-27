@@ -91,6 +91,12 @@ class Settings(BaseSettings):
     DISCORD_DELIVERY_ENABLED: bool = False
     DISCORD_DELIVERY_INTERVAL_SECONDS: int = 60
 
+    # --- Jita prices, for appraising contracts ---
+    # Off by default: a development backend restarts on every saved file, and each restart
+    # would begin another read of about 300 pages.
+    MARKET_PRICE_REFRESH_ENABLED: bool = False
+    MARKET_PRICE_REFRESH_INTERVAL_SECONDS: int = 3600
+
     # Database + cache
     DATABASE_URL: str = Field(..., description="SQLAlchemy database connection string.")
     CACHE_URL: str = Field(..., description="Redis/Valkey cache connection string.")
