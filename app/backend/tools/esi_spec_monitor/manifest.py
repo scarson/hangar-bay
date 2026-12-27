@@ -21,6 +21,9 @@ should quote back, because that is the string a reader will grep for.
 Fields the spec carries that we ignore are still captured by the projection (so their
 arrival or departure is visible) but a change to them is not attributed to a consumer.
 
+`consumed_response_headers` does the same for headers of the 200 response, except that
+headers we ignore are not captured at all.
+
 `known_absent_fields` records fields our code reads that the spec does **not** carry —
 the ESI-3 family of traps. They are declared rather than silently tolerated so that
 (a) nobody re-derives the same discovery by hand, and (b) if ESI ever starts sending
@@ -56,6 +59,9 @@ class Endpoint:
     caller: str
     consumed_fields: dict[str, str] = field(default_factory=dict)
     known_absent_fields: tuple[KnownAbsentField, ...] = ()
+    # Headers of the 200 response our code reads, by name in any letter case, each
+    # mapped to the reader. Headers of other statuses are not covered.
+    consumed_response_headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -115,6 +121,9 @@ MANIFEST: tuple[Endpoint, ...] = (
             "material_efficiency": "background_aggregation._fetch_item_rows -> ContractItem.material_efficiency; blueprint display and the min_me/max_me filter (F008)",
             "time_efficiency": "background_aggregation._fetch_item_rows -> ContractItem.time_efficiency; blueprint display and the min_te/max_te filter (F008)",
             "item_id": "background_aggregation._fetch_item_rows -> ContractItem.item_id; the dynamic-item join key, absent on requested items (F008)",
+        },
+        consumed_response_headers={
+            "X-Pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_contract_item_page",
         },
         known_absent_fields=(
             KnownAbsentField(
