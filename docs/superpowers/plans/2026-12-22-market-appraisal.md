@@ -83,8 +83,7 @@ the volume column must be 64-bit.
   that against the fake Redis: zero keys after a fetch.
 - Do not reuse `get_esi_data_with_etag_caching`: it caches every page (spec §6) and appends `?page=`
   itself, so it cannot carry `order_type`.
-- Add both routes to `tools/esi_spec_monitor/manifest.py` and regenerate its snapshot. The monitor
-  sends an email address in its User-Agent; have Sam run it, or change that first.
+- Add both routes to `tools/esi_spec_monitor/manifest.py` and regenerate its snapshot.
 
 ### Task 1.4: Refresh job
 
