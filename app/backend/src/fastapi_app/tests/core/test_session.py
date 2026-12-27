@@ -22,7 +22,7 @@ async def test_create_then_read_renews_idle_window():
     now = 1_000_000
     clock = {"t": float(now)}
     r = FakeRedis(clock=lambda: clock["t"])
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=now)
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=now)
     key = f"session:{sid}"
     assert r.ttl_for(key) == IDLE
     # Degrade the TTL first so the post-read IDLE assertion observes the renewal
@@ -45,7 +45,7 @@ async def test_read_caps_ttl_so_key_never_outlives_absolute_deadline():
     created = 1_000_000
     clock = {"t": float(created)}
     r = FakeRedis(clock=lambda: clock["t"])
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=created)
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=created)
     key = f"session:{sid}"
     # 100s before the 30-day deadline: renewal must cap at 100, not idle (604800).
     # Pin the fake's TTL bookkeeping to "freshly renewed" before the jump — this
@@ -65,7 +65,7 @@ async def test_read_caps_ttl_so_key_never_outlives_absolute_deadline():
 async def test_read_over_absolute_cap_deletes_and_returns_none():
     r = FakeRedis()
     created = 1_000_000
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=created)
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=created)
     key = f"session:{sid}"
     now = created + ABSOLUTE + 1     # one second past the hard cap
     assert await sess.read_session(r, sid, now=now) is None
@@ -76,7 +76,7 @@ async def test_read_over_absolute_cap_deletes_and_returns_none():
 async def test_read_exactly_at_absolute_cap_deletes_and_returns_none():
     r = FakeRedis()
     created = 1_000_000
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=created)
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=created)
     key = f"session:{sid}"
     # Exactly at the deadline: session lifetime is [created, created+ABSOLUTE),
     # so now == deadline is already expired (pins the >= boundary).
@@ -94,7 +94,7 @@ async def test_read_missing_returns_none():
 @pytest.mark.asyncio
 async def test_destroy_deletes_the_key():
     r = FakeRedis()
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=1)
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=1)
     await sess.destroy_session(r, sid)
     assert await r.exists(f"session:{sid}") == 0
 
@@ -102,7 +102,7 @@ async def test_destroy_deletes_the_key():
 @pytest.mark.asyncio
 async def test_created_at_is_integer_epoch_seconds():
     r = FakeRedis()
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=1_700_000_000)
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=1_700_000_000)
     stored = json.loads(r.store[f"session:{sid}"])
     assert stored["created_at"] == 1_700_000_000
     assert isinstance(stored["created_at"], int)
@@ -185,7 +185,7 @@ async def test_read_non_object_json_payload_is_treated_as_absent():
 async def test_read_payload_missing_created_at_is_treated_as_absent():
     r = FakeRedis()
     key = "session:bad-sid"
-    r.store[key] = json.dumps({"user_id": 1, "character_id": 91, "character_name": "X"})
+    r.store[key] = json.dumps({"user_id": 1, "character_id": 91, "character_name": "X", "owner_hash": "OWN1"})
     assert await sess.read_session(r, "bad-sid", now=1) is None
     assert await r.exists(key) == 0
 
@@ -195,7 +195,19 @@ async def test_read_payload_with_non_int_created_at_is_treated_as_absent():
     r = FakeRedis()
     key = "session:bad-sid"
     r.store[key] = json.dumps(
-        {"user_id": 1, "character_id": 91, "character_name": "X", "created_at": "not-a-number"}
+        {"user_id": 1, "character_id": 91, "character_name": "X", "owner_hash": "OWN1", "created_at": "not-a-number"}
+    )
+    assert await sess.read_session(r, "bad-sid", now=1) is None
+    assert await r.exists(key) == 0
+
+
+@pytest.mark.asyncio
+async def test_read_payload_missing_owner_hash_is_treated_as_absent():
+    """A session that cannot say who signed in cannot be checked against a character transfer."""
+    r = FakeRedis()
+    key = "session:bad-sid"
+    r.store[key] = json.dumps(
+        {"user_id": 1, "character_id": 91, "character_name": "X", "created_at": 1}
     )
     assert await sess.read_session(r, "bad-sid", now=1) is None
     assert await r.exists(key) == 0
@@ -236,7 +248,7 @@ async def test_read_caps_ttl_with_absolute_expireat_immune_to_command_latency():
     r = FakeRedis(clock=lambda: clock["t"])
     created = 1_000_000
     clock["t"] = float(created)
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=created)
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=created)
     key = f"session:{sid}"
 
     now = created + ABSOLUTE - 100   # 100s from the hard cap: renewal must cap
@@ -268,7 +280,7 @@ async def test_read_idle_renewal_cannot_outlive_deadline_under_latency():
     r = FakeRedis(clock=lambda: clock["t"])
     created = 1_000_000
     clock["t"] = float(created)
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=created)
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=created)
     key = f"session:{sid}"
     deadline = created + ABSOLUTE
 
@@ -293,7 +305,7 @@ async def test_idle_expiry_actually_expires_key_when_never_renewed():
     # exercised honestly — read_session would still "succeed" via a stale GETEX.
     clock = {"t": 1_000_000.0}
     r = FakeRedis(clock=lambda: clock["t"])
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=int(clock["t"]))
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=int(clock["t"]))
     clock["t"] += IDLE + 1   # idle window lapsed with no intervening renewal
     assert await sess.read_session(r, sid, now=int(clock["t"])) is None
 
@@ -305,7 +317,7 @@ async def test_get_optional_session_returns_payload_for_valid_cookie():
     r = FakeRedis()
     # Real-clock now is fine here: only "created within the last 30 days" matters,
     # and expiry semantics are already pinned by read_session's injected-clock tests.
-    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", now=int(time.time()))
+    sid = await sess.create_session(r, user_id=1, character_id=91, character_name="X", owner_hash="OWN1", now=int(time.time()))
     request = SimpleNamespace(cookies={settings.SESSION_COOKIE_NAME: sid})
     payload = await sess.get_optional_session(request, redis=r)
     assert payload is not None and payload["character_id"] == 91

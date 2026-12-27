@@ -37,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi_app.models import Contract, ContractItem
 from fastapi_app.models.contracts import EsiTaxonomyCache
 from fastapi_app.schemas.contracts import ContractFilters
-from fastapi_app.services.background_aggregation import ENRICHMENT_VERSION
+from fastapi_app.services.enrichment_version import ENRICHMENT_VERSION
 from fastapi_app.services.contract_service import NULLABLE_SORTS
 
 # Mark all tests in this file as asyncio

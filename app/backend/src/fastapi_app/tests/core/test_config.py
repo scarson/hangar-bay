@@ -74,7 +74,8 @@ def test_reconciled_non_sso_defaults(monkeypatch):
     # Isolated instance, same pattern as the SSO-defaults test. 3600 pins the
     # scheduler-interval default the consolidation chose (over the 900 alternative).
     for var in (
-        "AGGREGATION_SCHEDULER_INTERVAL_SECONDS", "ESI_TIMEOUT", "AGGREGATION_REGION_IDS",
+        "AGGREGATION_SCHEDULER_INTERVAL_SECONDS", "AGGREGATION_RUN_BUDGET_SECONDS",
+        "ESI_TIMEOUT", "AGGREGATION_REGION_IDS",
         "AGGREGATION_DEV_CONTRACT_LIMIT", "ENVIRONMENT", "LOG_LEVEL", "ESI_BASE_URL",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -85,6 +86,7 @@ def test_reconciled_non_sso_defaults(monkeypatch):
         ESI_USER_AGENT="test",
     )
     assert s.AGGREGATION_SCHEDULER_INTERVAL_SECONDS == 3600
+    assert s.AGGREGATION_RUN_BUDGET_SECONDS == 2700
     assert s.ESI_TIMEOUT == 20.0
     assert s.AGGREGATION_REGION_IDS == [10000002]
     assert s.AGGREGATION_DEV_CONTRACT_LIMIT == 100

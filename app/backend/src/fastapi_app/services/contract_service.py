@@ -29,7 +29,7 @@ from ..schemas.contracts import (
     TaxonomyGroup,
     TaxonomyResponse,
 )
-from .background_aggregation import ENRICHMENT_VERSION
+from .enrichment_version import ENRICHMENT_VERSION
 
 # Initialize logger for this module
 logger = get_logger(__name__)
@@ -726,6 +726,20 @@ def _offered_items(contract: Contract) -> list[ContractItem]:
     )
 
 
+def _requested_item_row_count(contract: Contract) -> int | None:
+    """How many item rows the contract asks for in addition to its price.
+
+    NULL when the contract holds no item rows at all: its items are not fetched yet, or
+    its type never has any, and neither is evidence that nothing is requested. Item rows
+    are written only from a fetch that returned them, with `is_included` taken directly
+    from ESI, so holding any is enough to state the figure — an ENRICHMENT_INCOMPLETE
+    contract is missing a name or a category, not a side of the trade.
+    """
+    if not contract.items:
+        return None
+    return sum(1 for item in contract.items if not item.is_included)
+
+
 def _reward_per_volume(contract: Contract) -> float | None:
     """Reward per m3, the figure haulers compare offers on.
 
@@ -869,6 +883,7 @@ def _contract_fields(contract: Contract, names: dict[int, str]) -> dict:
         "primary_label": _primary_label(contract, offered),
         "composition": _composition(contract, offered, names),
         "blueprint_summary": _blueprint_summary(offered),
+        "requested_item_row_count": _requested_item_row_count(contract),
     }
 
 
@@ -892,7 +907,7 @@ def _detail_item(contract: Contract, names: dict[int, str]) -> ContractDetailSch
     )
 
 
-def _live_item_bearing_contracts():
+def live_item_bearing_contracts():
     """The population the readiness signal measures, as filter criteria.
 
     Expired and delisted rows are out because ingestion never revisits them: their
@@ -930,7 +945,7 @@ async def _enrichment_is_current(db: AsyncSession) -> bool:
             ),
         )
         .select_from(Contract)
-        .where(*_live_item_bearing_contracts())
+        .where(*live_item_bearing_contracts())
     )
     live, enriched = counts.one()
     return live > 0 and enriched / live >= _ENRICHMENT_READINESS_RATIO
@@ -950,7 +965,7 @@ async def _live_category_ids(db: AsyncSession) -> set[int]:
     rows = await db.execute(
         select(ContractItem.category_id)
         .join(Contract, Contract.contract_id == ContractItem.contract_id)
-        .where(*_live_item_bearing_contracts(), ContractItem.category_id.is_not(None))
+        .where(*live_item_bearing_contracts(), ContractItem.category_id.is_not(None))
         .distinct()
     )
     return set(rows.scalars())
