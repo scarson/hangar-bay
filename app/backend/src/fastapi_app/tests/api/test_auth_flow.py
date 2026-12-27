@@ -10,6 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app.core import session as sess
 from fastapi_app.core.config import settings
@@ -308,10 +310,10 @@ async def test_callback_upsert_integrity_error_rolls_back_not_500(
     # miniature: two concurrent same-character callbacks both insert character_id
     # -> IntegrityError.
     #
-    # auth_client's default get_db override returns the begin()-wrapped db_session,
-    # which never runs get_db's post-yield commit — the exact step that 500s. So
-    # model production get_db faithfully here: a plain session (no begin() wrapper)
-    # that commits after the request and rolls back + re-raises on error, on the
+    # auth_client's default get_db override returns the test's own db_session, which
+    # never runs get_db's post-yield commit — the exact step that 500s. So model
+    # production get_db faithfully here: a separate session that commits after the
+    # request and rolls back + re-raises on error, on the
     # same test engine (tables already created by the db_session fixture).
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -407,6 +409,84 @@ async def test_callback_owner_hash_transfer(auth_client, configured_sso, httpx_m
 
 # ---------- state single-use ([TIMING]) ----------
 @pytest.mark.asyncio
+async def test_seller_session_ends_when_the_buyer_signs_in(auth_client, configured_sso, httpx_mock, rsa_keypair, monkeypatch):
+    """A character transfer keeps the users row, so the seller's cookie still points at a
+    live account. Once the buyer has signed in, that cookie must stop opening it."""
+    priv, pub = rsa_keypair
+    _inject_jwks(monkeypatch, pub)
+
+    async def sign_in(state, owner):
+        httpx_mock.add_response(url=TOKEN_URL, json={"access_token": _sign_access_token(priv, owner=owner), "expires_in": 1200, "token_type": "Bearer"})
+        await _seed_state(auth_client, state=state)
+        auth_client.cookies.set("hb_sso_state", state)
+        resp = await auth_client.get("/auth/sso/callback", params={"state": state, "code": "C"}, follow_redirects=False)
+        return resp.cookies[settings.SESSION_COOKIE_NAME]
+
+    async def saved_searches_status(sid):
+        auth_client.cookies.clear()  # the callback's own cookie would otherwise be sent as well
+        auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
+        return (await auth_client.get("/me/saved-searches/")).status_code
+
+    seller = await sign_in("s1", "OWN1")
+    assert await saved_searches_status(seller) == 200
+    buyer = await sign_in("s2", "OWN2")
+    assert await saved_searches_status(seller) == 401
+    assert await saved_searches_status(buyer) == 200
+
+
+@pytest.mark.asyncio
+async def test_login_is_committed_before_its_session_exists(auth_client, configured_sso, httpx_mock, rsa_keypair, monkeypatch, db_session):
+    """Account requests read users on their own connection. A session that exists before the
+    login commits meets the previous owner's row there, and the ownership check destroys it."""
+    from fastapi_app.api import auth as auth_api
+    from fastapi_app.models import User
+    priv, pub = rsa_keypair
+    _inject_jwks(monkeypatch, pub)
+    owners_seen = []
+
+    async def create_session_observing_the_stored_owner(*args, **kwargs):
+        async with AsyncSession(db_session.bind) as other_connection:
+            owners_seen.append(await other_connection.scalar(
+                select(User.owner_hash).where(User.character_id == 91000001)))
+        return await sess.create_session(*args, **kwargs)
+
+    monkeypatch.setattr(auth_api, "create_session", create_session_observing_the_stored_owner)
+    for state, owner in (("s1", "OWN1"), ("s2", "OWN2")):
+        httpx_mock.add_response(url=TOKEN_URL, json={"access_token": _sign_access_token(priv, owner=owner), "expires_in": 1200, "token_type": "Bearer"})
+        await _seed_state(auth_client, state=state)
+        auth_client.cookies.set("hb_sso_state", state)
+        await auth_client.get("/auth/sso/callback", params={"state": state, "code": "C"}, follow_redirects=False)
+
+    assert owners_seen == ["OWN1", "OWN2"]
+
+
+@pytest.mark.asyncio
+async def test_login_without_a_session_store_redirects_error_and_keeps_the_transfer(auth_client, configured_sso, httpx_mock, rsa_keypair, monkeypatch, db_session):
+    """The login commits first, so a transfer is recorded even when no session can be made."""
+    from fastapi_app.api import auth as auth_api
+    from fastapi_app.models import User
+    priv, pub = rsa_keypair
+    _inject_jwks(monkeypatch, pub)
+    db_session.add(User(character_id=91000001, character_name="Sesta Hound", owner_hash="OWN1"))
+    await db_session.commit()
+
+    async def session_store_down(*args, **kwargs):
+        raise ConnectionError("valkey unavailable")
+
+    monkeypatch.setattr(auth_api, "create_session", session_store_down)
+    httpx_mock.add_response(url=TOKEN_URL, json={"access_token": _sign_access_token(priv, owner="OWN2"), "expires_in": 1200, "token_type": "Bearer"})
+    await _seed_state(auth_client, state="s1")
+    auth_client.cookies.set("hb_sso_state", "s1")
+    resp = await auth_client.get("/auth/sso/callback", params={"state": "s1", "code": "C"}, follow_redirects=False)
+
+    assert resp.status_code == 302 and "sso=error" in resp.headers["location"]
+    assert settings.SESSION_COOKIE_NAME not in resp.cookies
+    async with AsyncSession(db_session.bind) as other_connection:
+        assert await other_connection.scalar(
+            select(User.owner_hash).where(User.character_id == 91000001)) == "OWN2"
+
+
+@pytest.mark.asyncio
 async def test_state_is_single_use(auth_client, configured_sso):
     await _seed_state(auth_client, state="ONCE")
     # First callback: binding MISMATCH → hard 400 — but the GETDEL has already consumed
@@ -454,7 +534,7 @@ async def test_logout_is_idempotent_204_and_expires_cookie(auth_client, configur
 
 @pytest.mark.asyncio
 async def test_logout_deletes_existing_session(auth_client, configured_sso):
-    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="X")
+    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="X", owner_hash="OWN1")
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     resp = await auth_client.post("/auth/sso/logout")
     assert resp.status_code == 204
@@ -470,7 +550,7 @@ async def test_me_401_when_anonymous(auth_client, configured_sso):
 
 @pytest.mark.asyncio
 async def test_me_200_from_session_payload(auth_client, configured_sso):
-    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="Sesta Hound")
+    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="Sesta Hound", owner_hash="OWN1")
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     resp = await auth_client.get("/me")
     assert resp.status_code == 200
@@ -503,7 +583,7 @@ async def test_logout_works_when_sso_not_configured(auth_client, monkeypatch):
     from pydantic import SecretStr
     monkeypatch.setattr(settings, "ESI_CLIENT_ID", "")
     monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr(""))
-    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="X")
+    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="X", owner_hash="OWN1")
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     resp = await auth_client.post("/auth/sso/logout")
     assert resp.status_code == 204
@@ -517,7 +597,7 @@ async def test_me_works_when_sso_not_configured(auth_client, monkeypatch):
     from pydantic import SecretStr
     monkeypatch.setattr(settings, "ESI_CLIENT_ID", "")
     monkeypatch.setattr(settings, "TOKEN_CIPHER_KEYS", SecretStr(""))
-    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="Sesta Hound")
+    sid = await sess.create_session(auth_client.fake_redis, user_id=1, character_id=91000001, character_name="Sesta Hound", owner_hash="OWN1")
     auth_client.cookies.set(settings.SESSION_COOKIE_NAME, sid)
     resp = await auth_client.get("/me")
     assert resp.status_code == 200
