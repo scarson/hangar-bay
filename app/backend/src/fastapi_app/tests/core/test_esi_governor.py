@@ -155,6 +155,19 @@ def test_a_refused_price_request_does_not_hold_contracts_back(governor: EsiGover
     assert governor.wait_needed(Lane.PRICES, "market_orders") == 40
 
 
+def test_an_error_in_one_lane_does_not_set_when_the_errors_of_another_expire(
+    governor: EsiGovernor, clock: _Seconds
+):
+    """The order route reports no error window, so a minute is assumed for its errors."""
+    governor.observe(Lane.PRICES, "market_orders", 429, {})
+    clock.now += 1
+    _fail(governor, 20, _budget("60", "9"))
+    assert governor.wait_needed(Lane.ENRICHMENT, "contract_items") == 9
+    clock.now += 9
+    governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("100", "60"))
+    assert _waits(governor) == NO_WAITS
+
+
 @pytest.mark.parametrize("lane", list(Lane))
 def test_one_error_puts_only_its_own_lane_under_the_floor(governor: EsiGovernor, lane):
     governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("5", "30"))

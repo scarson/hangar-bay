@@ -1,6 +1,7 @@
 # ABOUTME: Tests for the hourly Jita price refresh: what it stores, when it keeps the old prices, what it logs.
 # ABOUTME: Runs the real ESI client over a scripted transport, against committed rows in Postgres.
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
@@ -283,8 +284,12 @@ async def test_one_failed_page_keeps_the_old_prices(world, answer, reason):
         httpx.Response(500),
         httpx.Response(200, json=[]),
         httpx.Response(200, json=[{"type_id": 587, "adjusted_price": 10.0}]),
+        httpx.Response(
+            200,
+            json=[{"type_id": 587, "average_price": -1}, {"type_id": 34, "average_price": 0}],
+        ),
     ],
-    ids=["failed", "empty", "no averages in it"],
+    ids=["failed", "empty", "no averages in it", "none above zero"],
 )
 async def test_a_pull_without_averages_keeps_the_old_prices(world, answer):
     """No Jita price can be used without an average to hold it against."""
@@ -356,6 +361,21 @@ async def test_waiting_for_the_database_counts_towards_the_time_allowed(world, m
     assert (event["success"], event["error_message"][:12]) == (False, "TimeoutError")
     assert world.market.requests == ["averages", "page 1"]
     assert await world.prices() == {587: 10}
+
+
+@pytest.mark.asyncio
+async def test_a_pull_that_reaches_its_commit_in_time_is_not_reported_as_discarded(
+    world, monkeypatch
+):
+    world.market.sell({587: 10})
+    await world.refresh()
+    monkeypatch.setattr(settings, "MARKET_PRICE_REFRESH_INTERVAL_SECONDS", 4)
+    sqla_event.listen(
+        world.sessions.kw["bind"].sync_engine, "commit", lambda connection: time.sleep(3.2)
+    )
+    world.market.sell({587: 11})
+    assert (await world.refresh())["success"] is True
+    assert await world.prices() == {587: 11}
 
 
 @pytest.mark.asyncio
@@ -497,6 +517,18 @@ async def test_a_failed_measurement_does_not_fail_the_refresh(world, monkeypatch
     assert event["success"] is False
     assert event["error_message"] == "RuntimeError: simulated rule failure"
     assert set(await world.prices()) == {587, 588, 589}
+
+
+@pytest.mark.asyncio
+async def test_a_measurement_that_hangs_is_given_up(world, monkeypatch):
+    monkeypatch.setattr(refresh_mod, "COVERAGE_TIMEOUT_SECONDS", 0.5)
+
+    async def hang(session, type_ids):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(refresh_mod, "_prices_of", hang)
+    event = await _refresh_with(world, [_ship_contract(1, {"type_id": 587})])
+    assert (event["success"], event["error_message"][:12]) == (False, "TimeoutError")
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,10 @@ FORGE_REGION_ID = 10000002
 # The most of the refresh interval that a pull may take, so that it ends before the next one.
 MAX_PULL_SHARE_OF_INTERVAL = 0.75
 
+# What a commit may take, which is not part of the time allowed for the pull. Cut off half way
+# it could take effect all the same, and the run would report prices it replaced as kept.
+COMMIT_TIMEOUT_SECONDS = 60
+
 # The most the measurement after a pull may take. The next pull waits for it.
 COVERAGE_TIMEOUT_SECONDS = 300
 
@@ -70,10 +74,10 @@ class MarketPriceRefreshService:
             # Around the database work too, which an ESI client's deadline would not limit.
             async with asyncio.timeout(
                 self.settings.MARKET_PRICE_REFRESH_INTERVAL_SECONDS * MAX_PULL_SHARE_OF_INTERVAL
-            ):
+            ) as time_limit:
                 if await self._can_wait_for_the_next_run(started_at):
                     return
-                figures = await self._pull(started_at)
+                figures = await self._pull(started_at, time_limit)
         except Exception as error:  # noqa: BLE001 — job boundary: whatever failed, the old prices stay
             log_key_event(
                 slog, "market_price_refresh", success=False,
@@ -132,13 +136,13 @@ class MarketPriceRefreshService:
         slog.info("market_price_refresh_skipped", priced_at=priced_at.isoformat())
         return True
 
-    async def _pull(self, started_at: datetime) -> dict[str, int]:
+    async def _pull(self, started_at: datetime, time_limit: asyncio.Timeout) -> dict[str, int]:
         """Read the market and store it, returning the figures to log."""
         async with self.esi_client as client:
             averages = {
                 row["type_id"]: row.get("average_price") for row in await client.get_market_prices()
             }
-            if not any(averages.values()):
+            if not any(average is not None and average > 0 for average in averages.values()):
                 raise PullRejectedError("ESI sent no average prices")
             supply, figures = await _read_supply(client)
 
@@ -152,6 +156,7 @@ class MarketPriceRefreshService:
             # Before the commit, so that nothing can fail once the prices are replaced.
             figures |= _movement(previous, supply)
             await _replace_prices(session, supply, averages, started_at)
+            time_limit.reschedule(asyncio.get_running_loop().time() + COMMIT_TIMEOUT_SECONDS)
             await session.commit()
         return figures
 

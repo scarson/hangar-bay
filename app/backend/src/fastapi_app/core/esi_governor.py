@@ -93,7 +93,7 @@ class EsiGovernor:
         self._remaining = 0
         self._window_ends = clock()
         self._own_errors: Counter[Lane] = Counter()
-        self._own_errors_expire = clock()
+        self._own_errors_expire = dict.fromkeys(Lane, clock())
         self._all_blocked_until = clock()
         self._route_blocked_until: dict[str, float] = {}
         self._token_bucket_routes: set[str] = set()
@@ -101,12 +101,12 @@ class EsiGovernor:
     def wait_needed(self, lane: Lane, route: str) -> float:
         """Seconds until this lane may send a request to this route; 0.0 means now."""
         now = self._clock()
-        own_errors = self._own_errors[lane] if now < self._own_errors_expire else 0
+        own_errors = self._own_errors[lane] if now < self._own_errors_expire[lane] else 0
         blocks = [self._all_blocked_until, self._route_blocked_until.get(route, 0.0)]
         if own_errors and self._remaining <= ERROR_BUDGET_FLOOR[lane]:
             blocks.append(self._window_ends)
         if lane is Lane.ENRICHMENT and own_errors >= ENRICHMENT_ERROR_ALLOWANCE:
-            blocks.append(self._own_errors_expire)
+            blocks.append(self._own_errors_expire[lane])
         return max(0.0, max(blocks) - now)
 
     def observe(
@@ -123,9 +123,9 @@ class EsiGovernor:
             self._note_error_budget(remaining, now + until_reset)
         # ESI counts every response that is neither 2xx nor 3xx.
         if status not in range(200, 400):
-            if now >= self._own_errors_expire:
-                self._own_errors.clear()
-                self._own_errors_expire = now + until_reset
+            if now >= self._own_errors_expire[lane]:
+                self._own_errors[lane] = 0
+                self._own_errors_expire[lane] = now + until_reset
             self._own_errors[lane] += 1
         if status == 420:
             self._all_blocked_until = now + until_reset

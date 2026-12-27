@@ -7,7 +7,7 @@ from itertools import count
 import pytest
 
 from fastapi_app.models import Contract, ContractItem, MarketTypePrice
-from fastapi_app.services.appraisal import Appraisal, appraise
+from fastapi_app.services.appraisal import Appraisal, _ratio, appraise
 from fastapi_app.services.market_pricing import SellOrderBook
 
 NOW = datetime(2026, 12, 27, 13, 0, tzinfo=timezone.utc)
@@ -351,6 +351,14 @@ def test_an_auction_is_compared_by_its_buyout_only(price, buyout, ratio):
     assert result.buyout_to_value == (None if ratio is None else Decimal(ratio))
     assert result.reasons == ("auction",)
     assert (result.status, result.item_value) == ("complete", 100 * M)
+
+
+@pytest.mark.parametrize(
+    "amount, value, ratio", [(0, 5, 0), (5, 10, "0.5"), (5, 0, None), (5, -5, None), (5, None, None)]
+)
+def test_a_comparison_needs_a_value_above_zero(amount, value, ratio):
+    result = _ratio(Decimal(amount), None if value is None else Decimal(value))
+    assert result == (None if ratio is None else Decimal(ratio))
 
 
 def test_an_auction_with_rigs_has_both_buyout_comparisons():
