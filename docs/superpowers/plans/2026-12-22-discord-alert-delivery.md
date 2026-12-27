@@ -7,7 +7,7 @@
 
 **Spec:** [`2026-12-22-discord-alert-delivery-design.md`](../specs/2026-12-22-discord-alert-delivery-design.md). It is authoritative for behaviour; section numbers below (§) refer to it. This plan covers files, interfaces, tests and order only.
 
-**Status:** Tasks 1–12 are built on the defaults in the spec's decision table (§2). Sam has not reviewed the spec yet, so merging still waits for that review.
+**Status:** Tasks 1–12 are merged into `dev` (backend `f7c797d`, [PR #220](https://github.com/scarson/hangar-bay/pull/220); settings card `6896e3a`, [PR #224](https://github.com/scarson/hangar-bay/pull/224)) on the defaults in the spec's decision table (§2). Sam handed over the merges on 2026-12-27 without reviewing the spec, so those defaults are still open to change. Nothing is posted until Task 13 turns `DISCORD_DELIVERY_ENABLED` on.
 
 | Task | Status |
 |---|---|

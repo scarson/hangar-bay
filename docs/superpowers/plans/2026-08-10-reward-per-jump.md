@@ -117,11 +117,11 @@ notes and commit messages.
 | Phase | Status | Ship SHA(s) | Notes |
 |---|---|---|---|
 | 0 — Falsify or confirm the data source | ✅ Closed | `733e7b1` | Task 0.1 done in [edge-list findings PR #185](https://github.com/scarson/hangar-bay/pull/185), merge `793b16f`. Task 0.2 superseded: Sam decided the question it was to inform |
-| 1 — Solar-system map and jump counts | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `532290a`, `4284ede`, `c4303f1` | Search, loader, file format and generator. The generator reads the SDE since `c4303f1` |
-| 2 — Storage and ingestion | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `eb8c8a5` | Migration `e48b5d2096c1`, on `a7c44d19e582` |
-| 3 — API surface | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `a0ae5b3` | |
-| 4 — Courier tab | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `06e6dc7`, `e281f77`, `af6b930` | |
-| 5 — The real map and acceptance | ✅ Built 2026-12-22, open in [PR #219](https://github.com/scarson/hangar-bay/pull/219) | `d5705cf` | Map of SDE release 20261217T111834Z |
+| 1 — Solar-system map and jump counts | ✅ SHIPPED 2026-12-27 in [PR #219](https://github.com/scarson/hangar-bay/pull/219) (`ae5a5ca`) | `532290a`, `4284ede`, `c4303f1` | Search, loader, file format and generator. The generator reads the SDE since `c4303f1` |
+| 2 — Storage and ingestion | ✅ SHIPPED 2026-12-27 in [PR #219](https://github.com/scarson/hangar-bay/pull/219) (`ae5a5ca`) | `eb8c8a5` | Migration `e48b5d2096c1`, on `e19d5c0b7a42` |
+| 3 — API surface | ✅ SHIPPED 2026-12-27 in [PR #219](https://github.com/scarson/hangar-bay/pull/219) (`ae5a5ca`) | `a0ae5b3` | |
+| 4 — Courier tab | ✅ SHIPPED 2026-12-27 in [PR #219](https://github.com/scarson/hangar-bay/pull/219) (`ae5a5ca`) | `06e6dc7`, `e281f77`, `af6b930` | |
+| 5 — The real map and acceptance | ✅ SHIPPED 2026-12-27 in [PR #219](https://github.com/scarson/hangar-bay/pull/219) (`ae5a5ca`) | `d5705cf` | Map of SDE release 20261217T111834Z |
 
 ### Deviations
 - 2026-12-22: Phases 1 and 2 reworked for [Decision 1's outcome](../specs/2026-08-10-reward-per-jump-spec.md#decisions-recorded-2026-12-22): a map crawled from ESI replaces the vendored Fuzzwork CSVs.
@@ -283,8 +283,8 @@ the same defect as a suppressed one.
 
 ## Phase 1 — Solar-system map and jump counts
 
-**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`532290a`, `4284ede`);
-open as [courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), not merged.
+**Execution Status:** ✅ SHIPPED 2026-12-27, merged into `dev` as `ae5a5ca` (`532290a`, `4284ede`) in
+[courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219).
 
 Three parts that meet only at a file, so the source can change without touching the rest:
 
@@ -361,8 +361,8 @@ byte-identical.
 
 ## Phase 2 — Storage and ingestion
 
-**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`eb8c8a5`);
-open as [courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), not merged.
+**Execution Status:** ✅ SHIPPED 2026-12-27, merged into `dev` as `ae5a5ca` (`eb8c8a5`) in
+[courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219).
 
 ### Task 2.1: Schema
 
@@ -414,8 +414,8 @@ existed; and ingestion with no map at all.
 
 ## Phase 3 — API surface
 
-**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`a0ae5b3`);
-open as [courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), not merged.
+**Execution Status:** ✅ SHIPPED 2026-12-27, merged into `dev` as `ae5a5ca` (`a0ae5b3`) in
+[courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219).
 
 ### Task 3.1: Expose the fields and the sorts
 
@@ -481,8 +481,8 @@ change, the service change, the tests, and both regenerated files:
 
 ## Phase 4 — Courier tab
 
-**Execution Status:** ✅ BUILT 2026-12-22 on `claude/courier-reward-per-jump` (`06e6dc7`, `e281f77`);
-open as [courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219), not merged.
+**Execution Status:** ✅ SHIPPED 2026-12-27, merged into `dev` as `ae5a5ca` (`06e6dc7`, `e281f77`) in
+[courier jumps PR #219](https://github.com/scarson/hangar-bay/pull/219).
 
 ### Task 4.1: The jumps and ISK/jump cells
 
