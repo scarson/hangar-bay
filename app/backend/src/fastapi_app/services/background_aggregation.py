@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings  # Settings type for hinting
 from ..core.esi_client_class import ESIClient  # ESIClient class for type hint
-from ..core.exceptions import ESINotModifiedError  # Restored ESINotModifiedError
 from ..core.metrics import contracts_skipped_total, last_ingest_success_timestamp
 
 from ..db import AsyncSessionLocal
@@ -378,7 +377,7 @@ def _build_one_contract_row(
             # is_ship_contract, item_processing_status and enrichment_version are
             # deliberately ABSENT: they are maintained by item enrichment, and the
             # upsert copies every mapped column on conflict — including them here
-            # decayed ship flags to False whenever items were ETag-304'd and
+            # decayed ship flags to False whenever a re-sighted contract
             # skipped re-enrichment, and would likewise reset a stamped
             # enrichment_version to 0 on every re-sighting, re-queueing the corpus
             # forever. Column defaults cover fresh inserts.
@@ -488,9 +487,10 @@ class ContractAggregationService:
     async def _fetch_regions(self, region_ids: List[int]) -> tuple[List[dict], int, int]:
         """Fetch public contracts for each region, returning (contracts, ok, failed).
 
-        The counters feed the freshness record: a 304 counts as CHECKED OK (ESI
-        answered healthily and our data is already current), while a fetch error
-        isolates that one region without aborting the others.
+        The counters feed the freshness record: a region ESI answers with a 304 counts
+        as CHECKED OK and contributes its cached contracts, which are processed like a
+        fresh download, while a fetch error isolates that one region without aborting
+        the others.
         """
         all_contracts_data: List[dict] = []
         regions_ok = 0
@@ -506,11 +506,6 @@ class ContractAggregationService:
                 for contract_data in contracts_page:
                     contract_data["_hb_region_id"] = region_id
                 all_contracts_data.extend(contracts_page)
-                regions_ok += 1
-            except ESINotModifiedError:
-                # ESI answered healthily and our data is already
-                # current — a 304 region counts as CHECKED OK.
-                logger.info(f"Contracts for region {region_id} not modified.")
                 regions_ok += 1
             except Exception as e:
                 logger.error(f"Failed to fetch contracts for region {region_id}: {e}", exc_info=True)
@@ -582,7 +577,8 @@ class ContractAggregationService:
                                     )
 
                     # The shared transaction committed (or completed as a valid
-                    # no-op — the all-304 path); outcome derives from the counters.
+                    # no-op — no region had any contract); outcome derives from the
+                    # counters.
                     await self._record_run_outcome(
                         redis_client, regions_ok, regions_failed,
                         forced_failure=ingested_nothing,
@@ -799,10 +795,11 @@ class ContractAggregationService:
         changes, so steady state costs zero station requests. It is also what keeps an
         ESI outage from blanking the filter: the upsert copies every supplied column on
         conflict, so a run that re-resolved from scratch and came back empty would write
-        NULL over every system the site already knew — the same decay that ETag-304s once
-        inflicted on is_ship_contract. Both the start and the end column pair are read
-        back for exactly that reason: a station known only as some contract's destination
-        would otherwise be re-fetched forever, and blanked whenever the fetch failed.
+        NULL over every system the site already knew — the same decay that skipped
+        enrichment once inflicted on is_ship_contract. Both the start and the end column
+        pair are read back for exactly that reason: a station known only as some contract's
+        destination would otherwise be re-fetched forever, and blanked whenever the fetch
+        failed.
         """
         known: dict[int, int] = {}
         for chunk in _chunk_ids(station_ids):
@@ -892,8 +889,6 @@ class ContractAggregationService:
                     for i in items
                 ]
                 all_items.extend(item_values)
-            except ESINotModifiedError:
-                logger.info(f"Items for contract {contract['contract_id']} not modified.")
             except Exception as e:
                 logger.error(f"Failed to fetch items for contract {contract['contract_id']}: {e}", exc_info=True)
 
