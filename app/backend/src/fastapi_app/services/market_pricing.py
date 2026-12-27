@@ -49,7 +49,7 @@ class SellOrderBook:
         for order in orders:
             if order["is_buy_order"] or order["location_id"] != JITA_STATION_ID:
                 continue
-            if order["order_id"] in self._seen:
+            if order["volume_remain"] <= 0 or order["order_id"] in self._seen:
                 continue
             self._seen.add(order["order_id"])
             type_id = order["type_id"]

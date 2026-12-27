@@ -31,13 +31,17 @@ the function on request. Later, the job stores results in their own table so the
 ### Deviations
 - **Task 1.3, 2026-12-27.** The ESI client gained deadlines and a shared rate-limit governor after
   this plan was written. The order fetch is named `get_region_sell_orders_page` because it asks for
-  sell orders only. The refresh has an `ESIClient` of its own, since a client holds its job's deadline.
+  sell orders only. The refresh has an `ESIClient` of its own, since a client's connections last for
+  one job's run.
 - **Task 1.4, 2026-12-27.** "Stop at a 420 or 429" is a client whose `rate_limit_wait_budget` is 0. It
-  also ends a pull that the governor would hold back. Market routes use the governor's discovery lane:
-  in the enrichment lane, item errors caused by ingestion could end a pull that ESI never refused.
+  also ends a pull that the governor would hold back. Market routes have a governor lane of their own,
+  `prices`, so that an error in one job does not hold the other back.
 - **Task 1.4, 2026-12-27.** Two rules were added. A pull may take at most three quarters of the
-  interval (pitfall ESI-9, httpx timeouts do not limit a whole call). An empty averages list discards
-  the pull, because it would make every price `price_disputed`.
+  interval, database work included (pitfall ESI-9, httpx timeouts do not limit a whole call). A pull is
+  also discarded if ESI sends no averages, which would make every price `price_disputed`, or if a page
+  within the total is empty.
+- **Task 1.5, 2026-12-27.** The measurement after a pull reads one `REPEATABLE READ` snapshot, so an
+  ingestion commit cannot mix two sweeps in its counts. It may take at most 5 minutes.
 - **Task 1.4, 2026-12-27.** Only the first run of a process is skipped for prices under an hour old.
   Applied to every run, the check would skip every second one.
 
@@ -145,7 +149,8 @@ unchanged.
 - First run 5 minutes after boot, skipped if stored prices are under an hour old. Later runs are never
   skipped for that reason.
 - The job has its own `ESIClient`, sharing the process's `EsiGovernor`, with `rate_limit_wait_budget=0`
-  so that the first 420 or 429 ends the pull. Its deadline is three quarters of the interval.
+  so that the first 420 or 429 ends the pull. The whole pull, database work included, may take at most
+  three quarters of the interval.
 - Take the page total from the page just read, because ESI rebuilds the book during a pull.
 - Start with one page at a time. Add concurrency (at most 4) only if a full pull takes over 15
   minutes in production.

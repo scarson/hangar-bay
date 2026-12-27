@@ -46,7 +46,7 @@ def _waits(governor: EsiGovernor, route: str = "contract_items") -> dict[str, fl
     return {lane.value: governor.wait_needed(lane, route) for lane in Lane}
 
 
-NO_WAITS = {"interactive": 0.0, "discovery": 0.0, "enrichment": 0.0}
+NO_WAITS = {"interactive": 0.0, "discovery": 0.0, "enrichment": 0.0, "prices": 0.0}
 
 
 def _fail(
@@ -69,6 +69,8 @@ def _fail(
         ("other", "ingestion", Lane.DISCOVERY),
         ("contract_items", "ingestion", Lane.ENRICHMENT),
         ("universe_static", "ingestion", Lane.ENRICHMENT),
+        ("market_orders", "ingestion", Lane.PRICES),
+        ("market_prices", "ingestion", Lane.PRICES),
         ("universe_static", "request", Lane.INTERACTIVE),
         ("universe_resolve", "request", Lane.INTERACTIVE),
     ],
@@ -119,15 +121,15 @@ def test_a_mock_response_never_blocks(governor: EsiGovernor):
     [
         (100, []),
         (21, []),
-        (20, ["enrichment"]),
-        (11, ["enrichment"]),
-        (10, ["enrichment", "discovery"]),
-        (6, ["enrichment", "discovery"]),
-        (5, ["enrichment", "discovery", "interactive"]),
-        (0, ["enrichment", "discovery", "interactive"]),
+        (20, ["prices", "enrichment"]),
+        (11, ["prices", "enrichment"]),
+        (10, ["prices", "enrichment", "discovery"]),
+        (6, ["prices", "enrichment", "discovery"]),
+        (5, ["prices", "enrichment", "discovery", "interactive"]),
+        (0, ["prices", "enrichment", "discovery", "interactive"]),
     ],
 )
-def test_enrichment_yields_before_discovery(governor: EsiGovernor, remain, held):
+def test_prices_and_enrichment_yield_before_discovery(governor: EsiGovernor, remain, held):
     """Of lanes that all have errors, each stops at its own floor, so what is left goes to
     the ones that matter more."""
     _fail(governor, 1, _budget(str(remain), "30"), lanes=Lane)
@@ -142,6 +144,15 @@ def test_errors_of_others_leave_healthy_lanes_alone(governor: EsiGovernor, remai
         for _ in range(200):
             governor.observe(lane, "contract_items", 200, _budget(remain, "30"))
             assert _waits(governor) == NO_WAITS
+
+
+def test_a_refused_price_request_does_not_hold_contracts_back(governor: EsiGovernor):
+    """Prices can be an hour late. A contract sweep that waits for them could not be."""
+    governor.observe(Lane.DISCOVERY, "region_contracts", 200, _budget("5", "30"))
+    governor.observe(Lane.PRICES, "market_orders", 429, {"Retry-After": "40"})
+    assert governor.wait_needed(Lane.DISCOVERY, "region_contracts") == 0
+    assert governor.wait_needed(Lane.ENRICHMENT, "contract_items") == 0
+    assert governor.wait_needed(Lane.PRICES, "market_orders") == 40
 
 
 @pytest.mark.parametrize("lane", list(Lane))

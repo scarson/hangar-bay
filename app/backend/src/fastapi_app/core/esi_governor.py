@@ -17,6 +17,7 @@ class Lane(StrEnum):
     INTERACTIVE = "interactive"
     DISCOVERY = "discovery"
     ENRICHMENT = "enrichment"
+    PRICES = "prices"
 
 
 # Each lane's series exists from startup because increase() cannot see the first jump of
@@ -34,7 +35,11 @@ for _lane in Lane:
 # discovery needs more than 10. A floor of 18 would do; 2 are spare for user requests that
 # fail meanwhile. The first 8 lookups of a window are not covered, because none has failed
 # yet when they are sent.
-ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20}
+# Prices stop as early as enrichment does. They have a lane of their own so that an error of
+# theirs never holds contracts back, nor an error of enrichment's a price refresh.
+ERROR_BUDGET_FLOOR = {
+    Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20, Lane.PRICES: 20,
+}
 
 # Enrichment also stops once its own requests have caused this many errors in a window. With
 # its lookups in flight it can reach 19 + 8 = 27. The other 73 are for user requests,
@@ -45,6 +50,7 @@ ENRICHMENT_ERROR_ALLOWANCE = 20
 ERROR_WINDOW_SECONDS = 60.0
 
 _ENRICHMENT_ROUTES = frozenset({"contract_items", "universe_static"})
+_PRICE_ROUTES = frozenset({"market_orders", "market_prices"})
 
 
 def lane_for(route: str, caller: str) -> Lane:
@@ -53,6 +59,8 @@ def lane_for(route: str, caller: str) -> Lane:
         return Lane.INTERACTIVE
     if route in _ENRICHMENT_ROUTES:
         return Lane.ENRICHMENT
+    if route in _PRICE_ROUTES:
+        return Lane.PRICES
     return Lane.DISCOVERY
 
 

@@ -1,10 +1,12 @@
 # ABOUTME: Hourly job that reads The Forge's sell orders from ESI and replaces the stored Jita prices.
 # ABOUTME: A pull either replaces every price in one transaction or changes nothing.
+import asyncio
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from itertools import batched
 from typing import Optional
 
 from sqlalchemy import delete, func, insert, select
@@ -12,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..core.config import Settings
-from ..core.deadline import Deadline
 from ..core.esi_client_class import ESIClient
 from ..core.logging import get_logger, log_key_event
 from ..db import AsyncSessionLocal
@@ -20,7 +21,7 @@ from ..models.contracts import Contract
 from ..models.market import MarketTypePrice
 from .appraisal import AppraisalStatus, ItemReason, appraise
 from .contract_service import live_item_bearing_contracts
-from .market_pricing import PriceLevel, SellOrderBook, TypeSupply
+from .market_pricing import SellOrderBook, TypeSupply
 
 slog = get_logger(__name__)
 
@@ -29,6 +30,12 @@ FORGE_REGION_ID = 10000002
 
 # The most of the refresh interval that a pull may take, so that it ends before the next one.
 MAX_PULL_SHARE_OF_INTERVAL = 0.75
+
+# The most the measurement after a pull may take. The next pull waits for it.
+COVERAGE_TIMEOUT_SECONDS = 300
+
+# Rows per insert. Other work in the process gets a turn between two of them.
+INSERT_BATCH_SIZE = 1000
 
 # Contracts appraised at a time, which limits how many are in memory at once.
 APPRAISAL_BATCH_SIZE = 500
@@ -42,7 +49,7 @@ class PullRejectedError(Exception):
 
 
 class MarketPriceRefreshService:
-    """Needs an ESI client of its own: each pull sets that client's deadline."""
+    """Needs an ESI client of its own, which it opens and closes with each pull."""
 
     def __init__(
         self,
@@ -60,9 +67,13 @@ class MarketPriceRefreshService:
         started_at = self._now()
         started = time.perf_counter()
         try:
-            if await self._can_wait_for_the_next_run(started_at):
-                return
-            figures = await self._pull(started_at)
+            # Around the database work too, which an ESI client's deadline would not limit.
+            async with asyncio.timeout(
+                self.settings.MARKET_PRICE_REFRESH_INTERVAL_SECONDS * MAX_PULL_SHARE_OF_INTERVAL
+            ):
+                if await self._can_wait_for_the_next_run(started_at):
+                    return
+                figures = await self._pull(started_at)
         except Exception as error:  # noqa: BLE001 — job boundary: whatever failed, the old prices stay
             log_key_event(
                 slog, "market_price_refresh", success=False,
@@ -86,7 +97,8 @@ class MarketPriceRefreshService:
         """
         started = time.perf_counter()
         try:
-            figures = await _measure_appraisal_coverage(prices_as_of, self._now())
+            async with asyncio.timeout(COVERAGE_TIMEOUT_SECONDS):
+                figures = await _measure_appraisal_coverage(prices_as_of, self._now())
         except Exception as error:  # noqa: BLE001 — see the docstring
             log_key_event(
                 slog, "market_appraisal_coverage", success=False,
@@ -122,52 +134,50 @@ class MarketPriceRefreshService:
 
     async def _pull(self, started_at: datetime) -> dict[str, int]:
         """Read the market and store it, returning the figures to log."""
-        self.esi_client.deadline = Deadline.after(
-            self.settings.MARKET_PRICE_REFRESH_INTERVAL_SECONDS * MAX_PULL_SHARE_OF_INTERVAL
-        )
         async with self.esi_client as client:
             averages = {
                 row["type_id"]: row.get("average_price") for row in await client.get_market_prices()
             }
-            if not averages:
+            if not any(averages.values()):
                 raise PullRejectedError("ESI sent no average prices")
-            book, pages = await _read_order_book(client)
-        supply = book.supply()
+            supply, figures = await _read_supply(client)
 
-        # Opened only now: a pull takes minutes, and the API shares the connection pool.
+        # Opened only now: reading the market takes a minute or more, and the API shares the connection pool.
         async with AsyncSessionLocal() as session:
-            previous = await _stored_levels(session)
+            previous = await _stored_unit_prices(session)
             if not supply or 2 * len(supply) < len(previous):
                 raise PullRejectedError(
                     f"The pull priced {len(supply)} types and the one before it {len(previous)}"
                 )
+            # Before the commit, so that nothing can fail once the prices are replaced.
+            figures |= _movement(previous, supply)
             await _replace_prices(session, supply, averages, started_at)
             await session.commit()
-        return {
-            "pages": pages,
-            "orders": book.order_count,
-            "types": len(supply),
-            **_movement(previous, supply),
-        }
+        return figures
 
 
-async def _read_order_book(client: ESIClient) -> tuple[SellOrderBook, int]:
-    """Every page of The Forge's sell orders, and how many there were.
+async def _read_supply(client: ESIClient) -> tuple[dict[int, TypeSupply], dict[str, int]]:
+    """What is on sale at Jita by type, and the size of the pull that found it.
 
-    The total is taken from the page just read, because ESI rebuilds the book during a pull.
+    The page total is taken from the page just read, because ESI rebuilds the book during a
+    pull. A page within that total always holds orders, so an empty one is a fault.
     """
     book = SellOrderBook()
     page, total_pages = 0, 1
     while page < total_pages:
         page += 1
         orders, total_pages = await client.get_region_sell_orders_page(FORGE_REGION_ID, page)
+        if not orders:
+            raise PullRejectedError(f"Page {page} is empty, of {total_pages}")
         book.add_page(orders)
-    return book, page
+    supply = book.supply()
+    return supply, {"pages": page, "orders": book.order_count, "types": len(supply)}
 
 
-async def _stored_levels(session: AsyncSession) -> dict[int, tuple[PriceLevel, ...]]:
+async def _stored_unit_prices(session: AsyncSession) -> dict[int, Decimal]:
+    """What one unit of each type cost at the last successful pull."""
     rows = await session.execute(select(MarketTypePrice.type_id, MarketTypePrice.sell_levels))
-    return {type_id: levels for type_id, levels in rows}
+    return {type_id: levels[0][0] for type_id, levels in rows}
 
 
 async def _replace_prices(
@@ -178,24 +188,28 @@ async def _replace_prices(
 ) -> None:
     """Swap the whole table. Readers see the old prices until the caller commits."""
     await session.execute(delete(MarketTypePrice))
-    await session.execute(
-        insert(MarketTypePrice),
-        [
-            {
-                "type_id": type_id,
-                "sell_levels": on_sale.levels,
-                "sell_volume": on_sale.units,
-                "sell_order_count": on_sale.order_count,
-                "average_price": averages.get(type_id),
-                "priced_at": priced_at,
-            }
-            for type_id, on_sale in supply.items()
-        ],
-    )
+    for batch in batched(supply.items(), INSERT_BATCH_SIZE):
+        await session.execute(
+            insert(MarketTypePrice),
+            [
+                {
+                    "type_id": type_id,
+                    "sell_levels": on_sale.levels,
+                    "sell_volume": on_sale.units,
+                    "sell_order_count": on_sale.order_count,
+                    "average_price": averages.get(type_id),
+                    "priced_at": priced_at,
+                }
+                for type_id, on_sale in batch
+            ],
+            # Otherwise a missing average is left out of its row, and rows of a different
+            # shape cannot share a statement.
+            execution_options={"render_nulls": True},
+        )
 
 
 def _movement(
-    previous: Mapping[int, tuple[PriceLevel, ...]], supply: Mapping[int, TypeSupply]
+    previous: Mapping[int, Decimal], supply: Mapping[int, TypeSupply]
 ) -> dict[str, int]:
     """How many types cost over 2% more or less for one unit than in the last successful pull.
 
@@ -205,7 +219,7 @@ def _movement(
     moved = sum(
         1
         for type_id in compared
-        if _moved(previous[type_id][0][0], supply[type_id].levels[0][0])
+        if _moved(previous[type_id], supply[type_id].levels[0][0])
     )
     return {"types_moved": moved, "types_compared": len(compared)}
 
@@ -219,6 +233,11 @@ async def _measure_appraisal_coverage(prices_as_of: datetime, now: datetime) -> 
     contracts = complete = comparable = 0
     rejected: Counter[ItemReason] = Counter()
     async with AsyncSessionLocal() as session:
+        # One snapshot for all batches. Ingestion decides which contracts are still listed, so
+        # a commit of its own between two batches would mix the contracts of two sweeps.
+        await session.connection(
+            execution_options={"isolation_level": "REPEATABLE READ", "postgresql_readonly": True}
+        )
         async for batch in _live_ship_contracts(session):
             prices = await _prices_of(
                 session, {item.type_id for contract in batch for item in contract.items}

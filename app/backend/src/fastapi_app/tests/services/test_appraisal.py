@@ -341,8 +341,9 @@ def test_a_missing_asking_price_is_not_a_price_of_zero():
 
 @pytest.mark.parametrize(
     "price, buyout, ratio",
-    [(1 * M, 120 * M, "1.2"), (None, 120 * M, "1.2"), (1 * M, None, None), (1 * M, 0, None)],
-    ids=["buyout", "no starting bid", "no buyout", "zero buyout"],
+    [(1 * M, 120 * M, "1.2"), (None, 120 * M, "1.2"), (1 * M, None, None), (1 * M, 0, None),
+     (1 * M, -1, None)],
+    ids=["buyout", "no starting bid", "no buyout", "zero buyout", "negative buyout"],
 )
 def test_an_auction_is_compared_by_its_buyout_only(price, buyout, ratio):
     result = _appraise([_hull()], type="auction", price=price, buyout=buyout)
@@ -355,6 +356,12 @@ def test_an_auction_is_compared_by_its_buyout_only(price, buyout, ratio):
 def test_an_auction_with_rigs_has_both_buyout_comparisons():
     result = _appraise([_hull(), _rig()], type="auction", buyout=Decimal(110 * M))
     assert _comparisons(result) == (None, None, Decimal("1.1"), 1)
+
+
+@pytest.mark.parametrize("kind", ["courier", "loan", "unknown"])
+def test_only_exchanges_and_auctions_are_compared(kind):
+    result = _appraise([_hull(), _rig()], type=kind, buyout=Decimal(50 * M))
+    assert _comparisons(result) == NO_COMPARISON
 
 
 def test_a_buyout_on_an_item_exchange_means_nothing():
@@ -397,6 +404,21 @@ def test_prices_that_were_never_loaded_blame_no_item():
     assert (result.status, result.reasons) == ("none", ("prices_missing",))
     assert (result.prices_as_of, result.items) == (None, {})
     assert (result.priced_rows, result.unpriced_rows) == (0, 2)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"prices_as_of": None}, {"item_processing_status": "ENRICHMENT_INCOMPLETE"}]
+)
+def test_rigs_are_counted_apart_even_when_nothing_can_be_priced(overrides):
+    result = _appraise([_hull(), _rig(), _rig(RIG_2), _item(GUN)], **overrides)
+    assert (result.priced_rows, result.unpriced_rows, result.excluded_rig_rows) == (0, 2, 2)
+    assert result.excluded_rig_value is None
+
+
+def test_a_copy_is_a_blueprint_whatever_its_category():
+    row = _item(SCROLL, copy=True)
+    result = _appraise([row], market=[_plenty(SCROLL, 2 * M)])
+    assert result.items[row.record_id].unpriced_reason == "blueprint"
 
 
 def test_prices_loaded_without_any_of_the_types_blame_the_market():

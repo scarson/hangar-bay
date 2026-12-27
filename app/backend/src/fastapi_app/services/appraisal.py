@@ -153,21 +153,23 @@ def appraise(
     contract_reasons = _contract_reasons(
         contract, len(offered) != len(items), prices_as_of, still_listed, now
     )
+    offers_ship = any(item.category_id == SHIP_CATEGORY_ID for item in offered)
+    rig_rows: list[ContractItem] = []
+    counted_rows: list[ContractItem] = []
+    for item in offered:
+        excluded = offers_ship and item.group_id in RIG_GROUP_IDS
+        (rig_rows if excluded else counted_rows).append(item)
     if (
         ContractReason.ITEMS_INCOMPLETE in contract_reasons
         or ContractReason.PRICES_MISSING in contract_reasons
     ):
         return Appraisal(
-            AppraisalStatus.NONE, contract_reasons, prices_as_of, unpriced_rows=len(offered)
+            AppraisalStatus.NONE, contract_reasons, prices_as_of,
+            unpriced_rows=len(counted_rows), excluded_rig_rows=len(rig_rows),
         )
 
-    offers_ship = any(item.category_id == SHIP_CATEGORY_ID for item in offered)
-    rigs: list[_OfferedType] = []
-    counted: list[_OfferedType] = []
-    for offered_type in _by_type(offered, prices):
-        excluded = offers_ship and offered_type.rows[0].group_id in RIG_GROUP_IDS
-        (rigs if excluded else counted).append(offered_type)
-
+    rigs = _by_type(rig_rows, prices)
+    counted = _by_type(counted_rows, prices)
     priced = [each for each in counted if each.cost is not None]
     unpriced = [each for each in counted if each.cost is None]
     status = _status(priced, unpriced)
@@ -185,7 +187,7 @@ def appraise(
         prices_as_of=prices_as_of,
         priced_rows=_row_count(priced),
         unpriced_rows=_row_count(unpriced),
-        excluded_rig_rows=_row_count(rigs),
+        excluded_rig_rows=len(rig_rows),
         item_value=item_value,
         priced_subtotal=subtotal if status is AppraisalStatus.PARTIAL else None,
         excluded_rig_value=excluded_rig_value,
@@ -217,7 +219,9 @@ def _contract_reasons(
     checks = {
         ContractReason.ITEMS_REQUESTED: requests_items,
         ContractReason.AUCTION: is_auction,
-        ContractReason.NO_ASKING_PRICE: contract.price is None and not is_auction,
+        ContractReason.NO_ASKING_PRICE: (
+            contract.price is None and contract.type == ContractType.item_exchange.value
+        ),
         ContractReason.EXPIRED: contract.date_expired <= now,
         ContractReason.NO_LONGER_LISTED: not still_listed,
         ContractReason.ITEMS_INCOMPLETE: contract.item_processing_status != "COMPLETED",
@@ -302,11 +306,14 @@ def _comparable_amounts(
     if not _NOT_BLOCKING.issuperset(reasons):
         return None, None
     if contract.type == ContractType.auction.value:
-        return None, contract.buyout or None
-    return contract.price, None
+        has_buyout = contract.buyout is not None and contract.buyout > 0
+        return None, contract.buyout if has_buyout else None
+    if contract.type == ContractType.item_exchange.value:
+        return contract.price, None
+    return None, None
 
 
 def _ratio(amount: Optional[Decimal], value: Optional[Decimal]) -> Optional[Decimal]:
-    if amount is None or not value:
+    if amount is None or value is None or value <= 0:
         return None
     return Decimal(amount) / value

@@ -77,8 +77,8 @@ async def lifespan(app: FastAPI):
     delivery_service = DiscordDeliveryService(settings, app.state.discord_pause)
     add_discord_delivery_job(scheduler, delivery_service, settings)
     price_service = MarketPriceRefreshService(
-        # Its own client, because each pull sets the client's deadline. It has no patience for
-        # rate limits: a refused pull ends, which leaves what remains to contract ingestion.
+        # Its own client, because a client's connections last for one job's run. It has no
+        # patience for rate limits: a refused pull ends, which leaves the rest to ingestion.
         esi_client=ESIClient(
             settings=settings, governor=app.state.esi_governor, rate_limit_wait_budget=0
         ),

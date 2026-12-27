@@ -73,6 +73,11 @@ def test_each_type_has_its_own_supply():
     )
 
 
+def test_an_order_with_nothing_left_is_not_on_sale():
+    assert _supply(_order(1, 100, 0), _order(2, 5, 4, type_id=TRITANIUM)).keys() == {TRITANIUM}
+    assert _supply(_order(1, 100, 0), _order(2, 200, 4))[ROKH].order_count == 1
+
+
 def test_an_empty_book_has_no_types():
     assert SellOrderBook().supply() == {}
 

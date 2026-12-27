@@ -2134,7 +2134,7 @@ def governed(monkeypatch):
 
 async def test_every_lane_has_a_wait_series_from_startup():
     """increase() cannot see the first jump of a series that appears holding a value."""
-    assert set(_governor_waited()) == {"interactive", "discovery", "enrichment"}
+    assert set(_governor_waited()) == {"interactive", "discovery", "enrichment", "prices"}
 
 
 async def test_a_client_waits_for_the_window_to_end_before_its_next_request(governed, caplog):
