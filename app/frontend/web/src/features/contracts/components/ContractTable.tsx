@@ -31,7 +31,9 @@ export function ContractTable({
     // The wrapper wins the scroll context because `overflow-x-auto` already makes
     // it a scroll container on both axes; a page-level sticky would need the
     // vertical scroll pulled out, so we keep it self-contained here instead.
-    <div className="max-h-[calc(100vh-11rem)] overflow-auto rounded-md border border-line">
+    // `relative` makes it contain the cells' absolutely positioned screen-reader
+    // text, which would otherwise lengthen the whole document.
+    <div className="relative max-h-[calc(100vh-11rem)] overflow-auto rounded-md border border-line">
       <table
         className={`w-full border-collapse transition-opacity duration-200 ${isRefreshing ? 'opacity-60' : ''}`}
       >
