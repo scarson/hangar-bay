@@ -25,7 +25,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import event, select, text
 from sqlalchemy.orm import selectinload
 
 from datetime import datetime, timedelta, timezone
@@ -74,6 +74,93 @@ async def test_search_by_contract_title(db_session: AsyncSession, setup_contract
 
     assert result.total == 1
     assert result.items[0].contract_id == 103
+
+
+async def test_item_name_search_can_use_the_name_index(db_session: AsyncSession, setup_contracts):
+    """A search reads the matching items, not every item ever stored.
+
+    The test tables are too small for PostgreSQL to prefer an index, so sequential
+    scans are priced out. A query that cannot use the index still scans.
+    """
+    await db_session.execute(text("SET LOCAL enable_seqscan = off"))
+    connection = await db_session.connection()
+    query = contract_service._apply_contract_filters(
+        select(Contract.contract_id), ContractFilters(search="Tristan")
+    )
+    statement = query.compile(
+        dialect=connection.dialect, compile_kwargs={"literal_binds": True}
+    )
+
+    plan = (await connection.exec_driver_sql(f"EXPLAIN {statement}")).scalars().all()
+
+    assert any("ix_contract_items_type_name_trigrams" in line for line in plan), "\n".join(plan)
+
+
+async def test_a_search_never_looks_for_its_page_by_walking_the_sort_order(
+    db_session: AsyncSession, setup_contracts
+):
+    """A search with few matches would walk every contract before it filled a page.
+
+    PostgreSQL cannot estimate how many contracts a search matches. It guesses half, and
+    then reads contracts in sort order expecting to stop early. Sorting is priced out
+    here, so a page query that can be read in that order is.
+    """
+    connection = await db_session.connection()
+    page_queries = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "LIMIT" in statement and "contracts.price" in statement:
+            page_queries.append(str(context.compiled.statement.compile(
+                dialect=conn.dialect, compile_kwargs={"literal_binds": True}
+            )))
+
+    event.listen(connection.sync_connection, "before_cursor_execute", record)
+    try:
+        await get_contracts(db=db_session, filters=ContractFilters(
+            search="Tristan",
+            sort_by=SortableContractFields.price,
+            sort_direction=SortDirection.asc,
+        ))
+    finally:
+        event.remove(connection.sync_connection, "before_cursor_execute", record)
+
+    [page_query] = page_queries
+    await connection.exec_driver_sql("SET LOCAL enable_sort = off")
+    await connection.exec_driver_sql("SET LOCAL enable_seqscan = off")
+    plan = (await connection.exec_driver_sql(f"EXPLAIN {page_query}")).scalars().all()
+    assert not any("using ix_contracts_price" in line for line in plan), "\n".join(plan)
+
+
+@pytest.mark.parametrize(
+    ("search", "plans", "hash_memory"),
+    [("Tristan", "force_custom_plan", "1"), (None, "auto", "2")],
+)
+async def test_a_search_is_planned_for_its_own_text_and_within_a_memory_limit(
+    db_session: AsyncSession, setup_contracts, search, plans, hash_memory
+):
+    """A plan reused for any text holds every matching item in memory, however many match."""
+    await get_contracts(db=db_session, filters=ContractFilters(search=search))
+
+    assert await db_session.scalar(text("SHOW plan_cache_mode")) == plans
+    assert await db_session.scalar(text("SHOW hash_mem_multiplier")) == hash_memory
+
+
+async def test_a_type_filter_and_a_search_may_be_met_by_different_items(
+    db_session: AsyncSession, setup_contracts
+):
+    """Each filter asks about the contract, so one item need not satisfy both."""
+    db_session.add(ContractItem(
+        record_id=990001, contract_id=101, type_id=990001, quantity=1,
+        is_included=True, is_singleton=False, type_name="Warp Core Stabilizer",
+    ))
+    await db_session.flush()
+
+    result = await get_contracts(
+        db=db_session, filters=ContractFilters(search="Tristan", type_ids=[990001])
+    )
+
+    assert [c.contract_id for c in result.items] == [101]
+    assert result.total == 1
 
 
 async def test_filter_by_min_price(db_session: AsyncSession, setup_contracts):
