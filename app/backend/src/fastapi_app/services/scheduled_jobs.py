@@ -68,3 +68,15 @@ async def run_watchlist_matcher_job(matcher_service):
         logger.error(f"An error occurred during the scheduled watchlist matcher job: {e}", exc_info=True)
     finally:
         logger.info("Finished scheduled job: run_watchlist_matcher_job")
+
+
+@_awaited_on_shutdown
+async def run_discord_delivery_job(delivery_service):
+    """Scheduler job entrypoint for Discord delivery; never propagates exceptions.
+
+    Logs nothing on success: it runs every minute, and the service logs its own event.
+    """
+    try:
+        await delivery_service.run_delivery()
+    except Exception as e:
+        logger.error(f"An error occurred during the scheduled Discord delivery job: {e}", exc_info=True)

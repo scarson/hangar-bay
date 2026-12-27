@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core import token_cipher
 from ..core.config import get_settings
 from ..models import User
-from . import sso
+from . import discord_webhook_service, sso
 from .sso import VerifiedIdentity
 
 
@@ -35,6 +35,7 @@ async def upsert_user(db: AsyncSession, identity: VerifiedIdentity, tokens: dict
         "esi_access_token_expires_at": expires_at,
         "last_login_at": now,
     }
+    await _remove_previous_owners_webhook(db, identity)
     stmt = (
         pg_insert(User)
         .values(character_id=identity.character_id, **mutable)
@@ -55,6 +56,25 @@ async def upsert_user(db: AsyncSession, identity: VerifiedIdentity, tokens: dict
         )
     ).scalar_one()
     return user
+
+
+async def _remove_previous_owners_webhook(db: AsyncSession, identity: VerifiedIdentity) -> None:
+    """The one exception to "data follows the character": a Discord webhook belongs to the person.
+
+    Left in place, it would post the new owner's watchlist alerts to the previous owner's channel.
+    The user row is locked first, so that a webhook the previous owner is saving at this moment
+    is either committed before the deletion or refused after it. NO KEY UPDATE, because the
+    matcher holds foreign-key locks on user rows for a whole run and a login must not wait for it.
+    """
+    known = (
+        await db.execute(
+            select(User.id, User.owner_hash)
+            .where(User.character_id == identity.character_id)
+            .with_for_update(key_share=True)
+        )
+    ).one_or_none()
+    if known is not None and known.owner_hash != identity.owner_hash:
+        await discord_webhook_service.delete_webhook(db, known.id)
 
 
 async def mark_for_reauth(db: AsyncSession, user: User) -> None:

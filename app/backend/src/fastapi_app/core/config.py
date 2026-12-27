@@ -85,6 +85,12 @@ class Settings(BaseSettings):
     WATCHLIST_MATCH_INTERVAL_SECONDS: int = 900        # 15 min; also derives the matcher lock TTL
     NOTIFICATION_RETENTION_DAYS: int = 90              # prune window (matcher §4.4 step 5)
 
+    # --- Discord delivery of watchlist alerts ---
+    # Off by default, and the kill switch: the settings API then refuses to save or test a
+    # webhook, and the delivery job sends nothing.
+    DISCORD_DELIVERY_ENABLED: bool = False
+    DISCORD_DELIVERY_INTERVAL_SECONDS: int = 60
+
     # Database + cache
     DATABASE_URL: str = Field(..., description="SQLAlchemy database connection string.")
     CACHE_URL: str = Field(..., description="Redis/Valkey cache connection string.")

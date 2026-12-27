@@ -11,6 +11,7 @@ from httpx import AsyncClient
 from fastapi_app.api import ops
 from fastapi_app.core.config import settings
 from fastapi_app.services.background_aggregation import INGEST_LAST_RUN_KEY
+from fastapi_app.services.discord_pause import DiscordPause
 
 pytestmark = pytest.mark.asyncio
 
@@ -256,3 +257,16 @@ async def test_ready_treats_non_object_freshness_json_as_absent(
     assert body["last_ingest_age_seconds"] is None
     assert body["last_ingest_outcome"] is None
     assert body["data_stale"] is True
+
+
+async def test_ready_does_not_depend_on_discord(
+    client: AsyncClient, test_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+):
+    _set_db_engine(monkeypatch, _FakeEngine())
+    _set_cache(test_app, monkeypatch, _OpsFakeCache({INGEST_LAST_RUN_KEY: _fresh_record()}))
+    pause = DiscordPause()
+    for webhook_id in range(3):
+        pause.record_failure(webhook_id)
+    assert pause.is_active()
+    monkeypatch.setattr(test_app.state, "discord_pause", pause)
+    assert (await client.get("/ready")).status_code == 200
