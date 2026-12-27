@@ -49,6 +49,7 @@ def test_export_openapi_writes_usable_schema(tmp_path):
         "buyout", "days_to_complete", "reward_per_volume", "end_location_name",
         "last_seen_at", "is_blueprint_copy_contract", "primary_label",
         "composition", "blueprint_summary",
+        "jumps", "shortest_jumps", "reward_per_jump", "route_security_tier",
     } <= set(row["properties"])
 
     detail_op = schema["paths"]["/contracts/{contract_id}"]["get"]

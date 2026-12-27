@@ -1,4 +1,4 @@
-// ABOUTME: F007 notifications page — auth-gated paginated list, mark-read-on-click (+deep-link), mark-all-read, and the watchlist-alerts settings checkbox.
+// ABOUTME: F007 notifications page — auth-gated paginated list, mark-read-on-click (+deep-link), mark-all-read, the watchlist-alerts settings checkbox and the Discord card.
 // ABOUTME: Unread rows are visually distinct; row activation marks read then (when a contract is present) navigates to it.
 import { useState } from 'react'
 import { Link } from '@tanstack/react-router'
@@ -17,6 +17,7 @@ import {
   useNotifications,
   useUpdateNotificationSettings,
 } from '../hooks/useNotifications'
+import { DiscordWebhookCard } from './DiscordWebhookCard'
 
 const PAGE_SIZE = 20
 
@@ -33,13 +34,16 @@ export function NotificationsPage() {
     )
   }
   if (!user) return <RequireSignIn feature="notifications" />
-  return <NotificationsBody />
+  // Keyed by character so that a half-typed webhook URL or a message about one character's settings
+  // cannot carry over when another signs in.
+  return <NotificationsBody key={user.character_id} />
 }
 
 function NotificationsBody() {
   const [page, setPage] = useState(1)
   const { data, isPending, isError } = useNotifications({ page, size: PAGE_SIZE })
   const markAll = useMarkAllRead()
+  const [announcement, setAnnouncement] = useState('')
 
   // Retention pruning can strand the current page past the end: the backend echoes {total>0,
   // items:[]}. Clamp back to the last valid page instead of rendering the "No notifications yet"
@@ -59,7 +63,7 @@ function NotificationsBody() {
 
   return (
     <div className="mx-auto max-w-3xl">
-      <p className="sr-only" role="status" aria-live="polite" />
+      <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <h1 className="text-h1 font-semibold">Notifications</h1>
         <Button className="ml-auto" onClick={() => markAll.mutate()} disabled={markAll.isPending}>
@@ -68,6 +72,7 @@ function NotificationsBody() {
       </div>
 
       <SettingsToggle />
+      <DiscordWebhookCard announce={setAnnouncement} />
 
       {isPending ? (
         loadingSkeleton

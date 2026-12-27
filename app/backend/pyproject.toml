@@ -51,3 +51,4 @@ makemigration = {shell = "cd src && python -m alembic revision --autogenerate -m
 migrate-check = {shell = "cd src && python -m alembic current"}
 provision-dashboards = "python observability/provision_dashboards.py"
 esi-spec-monitor = {cmd = "python -m esi_spec_monitor.monitor", env = {PYTHONPATH = "tools"}}
+generate-solar-system-map = {cmd = "python -m route_graph.generate", env = {PYTHONPATH = "tools"}}

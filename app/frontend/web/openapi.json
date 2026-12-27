@@ -252,6 +252,17 @@
             "title": "Items",
             "type": "array"
           },
+          "jumps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Jumps"
+          },
           "last_seen_at": {
             "anyOf": [
               {
@@ -301,6 +312,17 @@
             ],
             "title": "Reward"
           },
+          "reward_per_jump": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reward Per Jump"
+          },
           "reward_per_volume": {
             "anyOf": [
               {
@@ -311,6 +333,27 @@
               }
             ],
             "title": "Reward Per Volume"
+          },
+          "route_security_tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteSecurityTier"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shortest_jumps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shortest Jumps"
           },
           "start_location_id": {
             "anyOf": [
@@ -643,6 +686,17 @@
             ],
             "title": "Issuer Name"
           },
+          "jumps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Jumps"
+          },
           "last_seen_at": {
             "anyOf": [
               {
@@ -692,6 +746,17 @@
             ],
             "title": "Reward"
           },
+          "reward_per_jump": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reward Per Jump"
+          },
           "reward_per_volume": {
             "anyOf": [
               {
@@ -702,6 +767,27 @@
               }
             ],
             "title": "Reward Per Volume"
+          },
+          "route_security_tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteSecurityTier"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shortest_jumps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shortest Jumps"
           },
           "start_location_id": {
             "anyOf": [
@@ -902,6 +988,105 @@
         "title": "CurrentUserSchema",
         "type": "object"
       },
+      "DiscordWebhookStatusSchema": {
+        "description": "What the settings page may know. There is deliberately no URL, token or full id here.",
+        "properties": {
+          "available": {
+            "description": "False while Discord delivery is switched off or not fully configured.",
+            "title": "Available",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "disabled_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "gone",
+                  "unauthorized",
+                  "rejected"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disabled Reason"
+          },
+          "failing": {
+            "default": false,
+            "description": "True when the most recent attempt failed.",
+            "title": "Failing",
+            "type": "boolean"
+          },
+          "id_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Last four digits of the webhook id.",
+            "title": "Id Hint"
+          },
+          "last_delivered_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Delivered At"
+          },
+          "state": {
+            "enum": [
+              "not_configured",
+              "active",
+              "disabled"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "available",
+          "state"
+        ],
+        "title": "DiscordWebhookStatusSchema",
+        "type": "object"
+      },
+      "DiscordWebhookUpdate": {
+        "description": "The URL is a credential: SecretStr keeps it out of the model's repr.",
+        "properties": {
+          "url": {
+            "format": "password",
+            "title": "Url",
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "DiscordWebhookUpdate",
+        "type": "object"
+      },
       "ErrorDetail": {
         "description": "The FastAPI HTTPException / JSONResponse error body shape ({\"detail\": ...}),\ndeclared so the login/callback 400 and 503 responses carry their real JSON\nbody in the OpenAPI contract instead of an empty one.",
         "properties": {
@@ -1044,6 +1229,15 @@
         "title": "PaginatedResponse[NotificationSchema]",
         "type": "object"
       },
+      "RouteSecurityTier": {
+        "description": "Which route a courier's `jumps` was counted along. No route passes through Zarzakh,\nwhich haulers cannot cross, though one may begin or end there.\n\nDeliberately two values, neither of them \"safe\": this says whether the route stays in\nhigh-sec, not how dangerous it is.",
+        "enum": [
+          "high_sec",
+          "crosses_low_sec"
+        ],
+        "title": "RouteSecurityTier",
+        "type": "string"
+      },
       "SavedSearchCreate": {
         "properties": {
           "name": {
@@ -1052,7 +1246,7 @@
             "type": "string"
           },
           "search_parameters": {
-            "$ref": "#/components/schemas/SavedSearchParameters"
+            "$ref": "#/components/schemas/SavedSearchCreateParameters"
           }
         },
         "required": [
@@ -1062,9 +1256,227 @@
         "title": "SavedSearchCreate",
         "type": "object"
       },
+      "SavedSearchCreateParameters": {
+        "additionalProperties": false,
+        "description": "What a creation request may hold: the stored shape plus ContractFilters' limits on text and\nintegers, so a search the contract list would reject is never saved. The limits live here\nrather than on the stored model because that model validates every read: one row beyond them\nwould fail serialization and take its owner's whole list down with it (FASTAPI-3).",
+        "properties": {
+          "category_id": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "maximum": 2147483647.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category Id"
+          },
+          "contract_type": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ContractType"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contract Type"
+          },
+          "group_id": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "maximum": 2147483647.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Id"
+          },
+          "is_bpc": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Bpc"
+          },
+          "max_me": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Me"
+          },
+          "max_price": {
+            "anyOf": [
+              {
+                "maximum": 1000000000000000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Price"
+          },
+          "max_runs": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Runs"
+          },
+          "max_te": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Te"
+          },
+          "min_me": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Me"
+          },
+          "min_price": {
+            "anyOf": [
+              {
+                "maximum": 1000000000000000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Price"
+          },
+          "min_runs": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Runs"
+          },
+          "min_te": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Te"
+          },
+          "region_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "exclusiveMinimum": 0.0,
+                  "maximum": 2147483647.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region Ids"
+          },
+          "search": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Search"
+          },
+          "ships_only": {
+            "default": true,
+            "title": "Ships Only",
+            "type": "boolean"
+          },
+          "size": {
+            "default": 50,
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Size",
+            "type": "integer"
+          },
+          "sort_by": {
+            "$ref": "#/components/schemas/SortableContractFields",
+            "default": "date_issued"
+          },
+          "sort_direction": {
+            "$ref": "#/components/schemas/SortDirection",
+            "default": "desc"
+          }
+        },
+        "title": "SavedSearchCreateParameters",
+        "type": "object"
+      },
       "SavedSearchParameters": {
         "additionalProperties": false,
-        "description": "Server-side validation model for a saved search's stored filter blob. Mirrors the\nfrontend ContractSearch shape minus `page`; extra=\"forbid\" rejects the wire-only\n`is_ship_contract`, `page`, and arbitrary junk (design \u00a74.5). The type, taxonomy, and\nblueprint-attribute filters are held here because the contracts query honours them; their\nbounds match ContractFilters so a saved blob can never replay into a 422.",
+        "description": "Server-side validation model for a saved search's stored filter blob. Mirrors the\nfrontend ContractSearch shape minus `page`; extra=\"forbid\" rejects the wire-only\n`is_ship_contract`, `page`, and arbitrary junk (design \u00a74.5). The type, taxonomy, and\nblueprint-attribute filters are held here because the contracts query honours them, and their\nlower bounds match ContractFilters. Its upper bounds, and its ban on NUL in `search`, are\nabsent here because this model also reads stored rows; SavedSearchCreateParameters applies\nthem to what may be written.",
         "properties": {
           "category_id": {
             "anyOf": [
@@ -1336,6 +1748,8 @@
           "ship_name",
           "volume",
           "reward_per_volume",
+          "jumps",
+          "reward_per_jump",
           "days_to_complete",
           "buyout"
         ],
@@ -1505,6 +1919,7 @@
             "anyOf": [
               {
                 "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
@@ -1907,6 +2322,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": -1,
                   "type": "integer"
                 },
@@ -1926,6 +2342,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": -1,
                   "type": "integer"
                 },
@@ -1945,6 +2362,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -1964,6 +2382,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -1983,6 +2402,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -2002,6 +2422,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -2022,6 +2443,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2043,6 +2466,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2064,6 +2489,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 9223372036854775807,
+                    "minimum": -9223372036854775808,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2085,6 +2512,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2127,6 +2556,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2148,6 +2579,8 @@
               "anyOf": [
                 {
                   "items": {
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
                     "type": "integer"
                   },
                   "type": "array"
@@ -2204,6 +2637,7 @@
             "schema": {
               "default": 1,
               "description": "Page number.",
+              "maximum": 92233720368547759,
               "minimum": 1,
               "title": "Page",
               "type": "integer"
@@ -2378,6 +2812,229 @@
         ]
       }
     },
+    "/me/discord-webhook": {
+      "delete": {
+        "operationId": "delete_discord_webhook_me_discord_webhook_delete",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "Delete Discord Webhook",
+        "tags": [
+          "Notifications"
+        ]
+      },
+      "get": {
+        "operationId": "get_discord_webhook_me_discord_webhook_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscordWebhookStatusSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "Get Discord Webhook",
+        "tags": [
+          "Notifications"
+        ]
+      },
+      "put": {
+        "operationId": "save_discord_webhook_me_discord_webhook_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscordWebhookUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscordWebhookStatusSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "The URL was refused, or Discord refused the webhook"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not authenticated"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Too many test messages"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Discord did not accept the test message for a reason that may pass"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Discord delivery is off, paused or not configured"
+          }
+        },
+        "summary": "Save Discord Webhook",
+        "tags": [
+          "Notifications"
+        ]
+      }
+    },
+    "/me/discord-webhook/test": {
+      "post": {
+        "operationId": "retest_discord_webhook_me_discord_webhook_test_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscordWebhookStatusSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "The URL was refused, or Discord refused the webhook"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not authenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "No webhook is saved"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Too many test messages"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Discord did not accept the test message for a reason that may pass"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Discord delivery is off, paused or not configured"
+          }
+        },
+        "summary": "Retest Discord Webhook",
+        "tags": [
+          "Notifications"
+        ]
+      }
+    },
     "/me/notification-settings": {
       "get": {
         "operationId": "get_notification_settings_me_notification_settings_get",
@@ -2484,6 +3141,7 @@
             "required": false,
             "schema": {
               "default": 1,
+              "maximum": 92233720368547759,
               "minimum": 1,
               "title": "Page",
               "type": "integer"
@@ -2573,6 +3231,8 @@
             "name": "notification_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Notification Id",
               "type": "integer"
             }
@@ -2732,6 +3392,8 @@
             "name": "search_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Search Id",
               "type": "integer"
             }
@@ -2785,6 +3447,8 @@
             "name": "search_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Search Id",
               "type": "integer"
             }
@@ -2981,6 +3645,8 @@
             "name": "item_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Item Id",
               "type": "integer"
             }
@@ -3034,6 +3700,8 @@
             "name": "item_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Item Id",
               "type": "integer"
             }

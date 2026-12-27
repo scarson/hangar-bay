@@ -16,6 +16,7 @@ from .core.config import settings
 from .core.cache import init_cache, close_cache
 from .core.http_client import init_http_client, close_http_client
 from .core.scheduler import (
+    add_discord_delivery_job,
     add_discovery_job,
     add_enrichment_job,
     add_watchlist_matcher_job,
@@ -30,12 +31,15 @@ from .core.esi_governor import EsiGovernor
 from .services.background_aggregation import ContractAggregationService  # For manual service creation
 from .services.contract_enrichment import ContractEnrichmentService
 from .services.watchlist_matcher import WatchlistMatcherService
+from .services.discord_delivery import DiscordDeliveryService
+from .services.discord_pause import DiscordPause
 from .api import contracts as contracts_router
 from .api import auth as auth_router
 from .api import ops as ops_router
 from .api import saved_searches as saved_searches_router
 from .api import watchlist as watchlist_router
 from .api import notifications as notifications_router
+from .api import discord_webhook as discord_webhook_router
 from .models import contracts  # This import is crucial for Base.metadata to find the tables.
 from fastapi.responses import JSONResponse
 
@@ -81,6 +85,8 @@ async def lifespan(app: FastAPI):
     )
     add_enrichment_job(scheduler, enrichment_service, settings)
     add_watchlist_matcher_job(scheduler, matcher_service, settings)
+    delivery_service = DiscordDeliveryService(settings, app.state.discord_pause)
+    add_discord_delivery_job(scheduler, delivery_service, settings)
     scheduler.start()
     logging.info("Application startup complete with all services initialized.")
 
@@ -103,6 +109,9 @@ app = FastAPI(
     # Additional OpenAPI metadata can be added here
     # See: https://fastapi.tiangolo.com/tutorial/metadata/
 )
+
+# Shared by the webhook settings API and the delivery job, so that a pause stops both.
+app.state.discord_pause = DiscordPause()
 
 # Add global exception handler FIRST, before middleware
 
@@ -127,12 +136,15 @@ async def generic_exception_handler(request: Request, exc: Exception):
 
 
 def _json_safe(value):
-    """Coerce non-finite floats (inf/-inf/nan) to their string form, recursing through dict/list
-    containers, so a payload is renderable by Starlette's allow_nan=False JSON encoder."""
+    """Coerce what Starlette's JSON encoder cannot render, recursing through dict/list containers:
+    non-finite floats (inf/-inf/nan) to their string form, and lone surrogates, which UTF-8 cannot
+    encode, to their escape sequence."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, dict):
-        return {k: _json_safe(v) for k, v in value.items()}
+        return {_json_safe(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_json_safe(v) for v in value]
     return value
@@ -142,13 +154,14 @@ def _json_safe(value):
 async def validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    """Return the standard 422 body even when a rejected value is a non-finite float.
+    """Return the standard 422 body even when a rejected value cannot be rendered as JSON.
 
     Pydantic echoes the offending input in every error entry. A client sending the JSON number
     1e309 (which parses to inf) or a NaN token would otherwise crash Starlette's allow_nan=False
-    encoder while it renders the 422, surfacing a 500. Stringifying non-finite inputs keeps the
+    encoder while it renders the 422, surfacing a 500. So would text holding half of a surrogate
+    pair, which JSON can escape but UTF-8 cannot encode. Stringifying those inputs keeps the
     {"detail": [...]} shape valid JSON; behaviour is identical to FastAPI's default handler for
-    every finite input.
+    every other input.
     """
     return JSONResponse(
         status_code=422, content={"detail": _json_safe(jsonable_encoder(exc.errors()))}
@@ -267,6 +280,7 @@ app.include_router(saved_searches_router.router)   # /me/saved-searches/* (bare,
 app.include_router(watchlist_router.router)   # /me/watchlist-items (bare, PROXY-1)
 app.include_router(notifications_router.router)           # /me/notifications (bare, PROXY-1)
 app.include_router(notifications_router.settings_router)  # /me/notification-settings (bare)
+app.include_router(discord_webhook_router.router)         # /me/discord-webhook (bare)
 app.include_router(ops_router.router)                     # /ready (bare; Render health-check gate)
 
 # Further application setup, routers, middleware, etc., will go here

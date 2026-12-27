@@ -72,7 +72,7 @@ The motivating analysis, including competitive evidence and the measured composi
 **Story 5 — courier browsing**
 *   Criterion 5.1: Contract `days_to_complete` is persisted.
 *   Criterion 5.2: `end_location_name` is returned by the API. It is resolved at ingestion today but not served, so a destination currently reaches the client as a bare integer.
-*   Criterion 5.3: Courier rows display origin → destination, reward, collateral, volume, and deadline.
+*   Criterion 5.3: Courier rows display origin → destination, reward, and deadline. Collateral and volume are on the contract page, not in the list: Sam decided this on 2026-12-22, because with the two distance columns ([reward-per-jump plan](../../docs/superpowers/plans/2026-08-10-reward-per-jump.md)) the table no longer fitted its container at any screen width.
 *   Criterion 5.4: Reward per m³ is displayed and sortable.
 *   Criterion 5.5: `end_location_system_id` is resolved and persisted, using the same station-resolution path that already handles start locations. **Nothing in this feature reads it.** It exists so that the reward-per-jump follow-on (§4.2) needs no second full-corpus resweep — the same reasoning that puts `item_id` in this feature for the abyssal follow-on.
 *   Criterion 5.6: Reward per m³ is the courier normalization metric in v1, and the view does not display or imply a distance-based metric it cannot yet compute.

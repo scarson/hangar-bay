@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import {
   anonymousMe,
@@ -10,6 +10,7 @@ import {
 } from '../../../test/http'
 import { renderApp } from '../../../test/renderApp'
 import { daysFromNow, minutesFromNow } from '../../../test/dates'
+import type { ContractSearch } from '../filters'
 import { Pagination } from './Pagination'
 
 /**
@@ -59,7 +60,7 @@ const CONTRACT = {
  * — the request in these tests never filters by type, which is the one case
  * where the page's own rows ARE the segment population.
  */
-function listPage(rows: { type: string }[], overrides: Record<string, unknown> = {}) {
+function listPage(rows: { type: string; primary_label?: string }[], overrides: Record<string, unknown> = {}) {
   const segment_counts: Record<string, number> = {
     item_exchange: 0,
     auction: 0,
@@ -347,11 +348,13 @@ describe('ContractsPage', () => {
   it('keeps the out-of-range redirect transient state visibly loading', async () => {
     // Hold the corrective REPLACE at the real history boundary so the transient
     // render stays observable. Without this branch, the stale page-9 envelope
-    // would render as an empty 30-result table while the redirect is pending.
+    // would render as an empty 31-result table while the redirect is pending.
+    // The page-9 total differs from page 1's so the count below can only come from
+    // the page-9 response, never from the page-1 rows held while it loads.
     stubFetch(
       anonymousMe((url) =>
         url.includes('page=9')
-          ? jsonResponse(listPage([], { total: 30, page: 9 }))
+          ? jsonResponse(listPage([], { total: 31, page: 9 }))
           : jsonResponse(listPage([ROW], { total: 30 })),
       ),
     )
@@ -364,7 +367,7 @@ describe('ContractsPage', () => {
     try {
       await router.navigate({ to: '/contracts', search: (previous) => ({ ...previous, page: 9 }) })
 
-      expect(await screen.findByText('30 matching')).toBeInTheDocument()
+      expect(await screen.findByText('31 matching')).toBeInTheDocument()
       expect(router.state.location.search).toMatchObject({ page: 9 })
       expect(screen.getByRole('status', { name: 'Loading contracts' })).toBeInTheDocument()
       expect(screen.queryByRole('table')).not.toBeInTheDocument()
@@ -459,6 +462,292 @@ describe('ContractsPage', () => {
       expect(calls.at(-1)).toContain('is_bpc=true')
       expect(calls.at(-1)).toContain('page=1')
     })
+  })
+})
+
+/**
+ * A list response that names the request it answers, so an assertion on the
+ * rendered row identifies WHICH request's rows are on screen (TEST-25).
+ */
+function labelledPage(label: string, total: number, page: number) {
+  return jsonResponse(listPage([{ ...ROW, primary_label: `${label} page ${page}` }], { total, page }))
+}
+
+describe('page correction belongs to the response it was computed from', () => {
+  const params = (url: string) => new URL(url).searchParams
+  const isListRequest = (url: string) => new URL(url).pathname === '/api/v1/contracts/'
+
+  it('restores a valid page on Back from a search with fewer pages', async () => {
+    // Rifter's one-page total stays on screen for the whole debounce window
+    // after Back. It says nothing about how many pages Tristan has.
+    stubFetch(
+      withTaxonomy(
+        anonymousMe((url) => {
+          const search = params(url).get('search')!
+          return labelledPage(search, search === 'Rifter' ? 10 : 200, Number(params(url).get('page')))
+        }),
+      ),
+    )
+
+    const { router } = renderApp('/contracts?search=Tristan&page=3')
+    await screen.findByText('Tristan page 3')
+    await userEvent.click(screen.getByRole('button', { name: /Next/ }))
+    await screen.findByText('Tristan page 4')
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search' }), { target: { value: 'Rifter' } })
+    await screen.findByText('Rifter page 1')
+
+    act(() => router.history.back())
+
+    await screen.findByText('Tristan page 3')
+    expect(router.state.location.search).toMatchObject({ search: 'Tristan', page: 3 })
+    expect(screen.queryByText('Tristan page 1')).not.toBeInTheDocument()
+  })
+
+  it('counts each of two quick Next clicks before any new rows arrive', async () => {
+    // Only the page differs from the request the held rows answer, so their
+    // total still holds and the pager can follow the URL.
+    stubFetch(
+      withTaxonomy(
+        anonymousMe((url) => {
+          const page = Number(params(url).get('page'))
+          return page === 1 ? labelledPage('Tristan', 200, 1) : new Promise<Response>(() => {})
+        }),
+      ),
+    )
+    const { router } = renderApp('/contracts?search=Tristan')
+    await screen.findByText('Tristan page 1')
+    const pager = screen.getByRole('navigation', { name: 'Pagination' })
+    const next = screen.getByRole('button', { name: /Next/ })
+
+    await userEvent.click(next)
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ page: 2 }))
+    await waitFor(() => expect(pager).toHaveTextContent('Page 2 of 4 · 200 contracts'))
+    await userEvent.click(next)
+
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ page: 3 }))
+    expect(pager).toHaveTextContent('Page 3 of 4 · 200 contracts')
+    expect(screen.getByText('Tristan page 1')).toBeInTheDocument()
+  })
+
+  it('keeps the held rows readable through the debounce window after Back', async () => {
+    // The narrow search's rows are a settled response, not placeholder data, for
+    // the whole window. Judging them against the restored page would swap them
+    // for a skeleton even when the URL itself is left alone.
+    stubFetch(
+      withTaxonomy(
+        anonymousMe((url) => {
+          const search = params(url).get('search')!
+          return labelledPage(search, search === 'Rifter' ? 10 : 200, Number(params(url).get('page')))
+        }),
+      ),
+    )
+    const { router } = renderApp('/contracts?search=Tristan&page=3')
+    await screen.findByText('Tristan page 3')
+    await userEvent.click(screen.getByRole('button', { name: /Next/ }))
+    await screen.findByText('Tristan page 4')
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search' }), { target: { value: 'Rifter' } })
+    await screen.findByText('Rifter page 1')
+
+    vi.useFakeTimers()
+    try {
+      act(() => router.history.back())
+      await act(() => vi.advanceTimersByTimeAsync(100))
+      expect(router.state.location.search).toMatchObject({ search: 'Tristan', page: 3 })
+      expect(screen.getByText('Rifter page 1')).toBeInTheDocument()
+      expect(screen.queryByRole('status', { name: 'Loading contracts' })).not.toBeInTheDocument()
+      // The pager counts the held rows' pages, so it names their page too.
+      const pager = screen.getByRole('navigation', { name: 'Pagination' })
+      expect(pager).toHaveTextContent('Page 1 of 1 · 10 contracts')
+
+      await act(() => vi.advanceTimersByTimeAsync(300))
+      expect(screen.getByText('Tristan page 3')).toBeInTheDocument()
+      expect(pager).toHaveTextContent('Page 3 of 4 · 200 contracts')
+      expect(router.state.location.search).toMatchObject({ search: 'Tristan', page: 3 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('leaves the requested page alone while another population is still on screen', async () => {
+    // No text change, so nothing is debounced: the held rows are placeholder
+    // data for a request that is genuinely in flight.
+    let releaseAuctions: (() => void) | undefined
+    stubFetch(
+      withTaxonomy(
+        anonymousMe((url) => {
+          if (params(url).get('contract_type') !== 'auction') return labelledPage('Exchange', 10, 1)
+          return new Promise<Response>((resolve) => {
+            releaseAuctions = () => resolve(labelledPage('Auction', 200, Number(params(url).get('page'))))
+          })
+        }),
+      ),
+    )
+
+    const { router } = renderApp('/contracts?contract_type=item_exchange')
+    await screen.findByText('Exchange page 1')
+    await act(async () => {
+      await router.navigate({ to: '/contracts', search: { contract_type: ['auction'], page: 3 } })
+    })
+    await waitFor(() => expect(releaseAuctions).toBeDefined())
+
+    expect(screen.getByText('Exchange page 1')).toBeInTheDocument()
+    expect(router.state.location.search).toMatchObject({ contract_type: ['auction'], page: 3 })
+
+    releaseAuctions!()
+    await screen.findByText('Auction page 3')
+    expect(router.state.location.search).toMatchObject({ contract_type: ['auction'], page: 3 })
+  })
+
+  it.each([
+    { label: 'padding around the same term', first: 'Rifter', second: ' Rifter ' },
+    { label: 'a different term too short to be sent', first: 'ab', second: ' xy' },
+  ])('corrects from a cached response shared through $label', async ({ first, second }) => {
+    // Both raw texts make the same request, so they share one cache entry. The
+    // refetch behind the second visit never answers: the cached response is
+    // the only thing the correction can come from.
+    let holdPageNine = false
+    stubFetch(
+      withTaxonomy(
+        anonymousMe((url) => {
+          if (params(url).get('page') !== '9') return labelledPage('Shared', 30, 1)
+          if (holdPageNine) return new Promise<Response>(() => {})
+          return jsonResponse(listPage([], { total: 30, page: 9 }))
+        }),
+      ),
+    )
+
+    const { router } = renderApp(`/contracts?search=${encodeURIComponent(first)}&page=9`)
+    await screen.findByText('Shared page 1')
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ search: first, page: 1 }))
+
+    holdPageNine = true
+    await act(async () => {
+      await router.navigate({ to: '/contracts', search: { search: second, page: 9 } })
+    })
+
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ search: second, page: 1 }))
+  })
+
+  it('keeps the requested page when the matching response is empty', async () => {
+    // Zero results have no last page to go to; the empty state answers instead.
+    const calls = stubFetch(
+      withTaxonomy(anonymousMe(() => jsonResponse(listPage([], { total: 0, page: 3 })))),
+    )
+
+    const { router } = renderApp('/contracts?page=3')
+
+    expect(await screen.findByText('No contracts match these filters')).toBeInTheDocument()
+    expect(router.state.location.search).toMatchObject({ page: 3 })
+    expect(calls.filter(isListRequest)).toHaveLength(1)
+  })
+})
+
+describe('over-long search text', () => {
+  const TOO_LONG = 'a'.repeat(101)
+  const GUIDANCE = 'Search must be 100 characters or fewer. Shorten the search text to load contracts.'
+  const listCalls = (calls: string[]) =>
+    calls.filter((url) => new URL(url).pathname === '/api/v1/contracts/')
+  const searchField = () => screen.getByRole('searchbox', { name: 'Search' })
+
+  it('explains a shared over-long URL instead of loading, failing, or rewriting it', async () => {
+    const calls = stubFetch(withTaxonomy(anonymousMe(() => jsonResponse(listPage([ROW])))))
+
+    const { router, queryClient } = renderApp(`/contracts?search=${TOO_LONG}&min_price=5&page=9`)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(GUIDANCE)
+    // The list only ever waits for readiness, so once that is known a request
+    // that was going to be sent has been.
+    await waitFor(() =>
+      expect(queryClient.getQueryState(['contracts', 'taxonomy'])?.status).toBe('success'),
+    )
+    await act(async () => {})
+    expect(listCalls(calls)).toEqual([])
+    expect(screen.queryByRole('status', { name: 'Loading contracts' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+    expect(router.state.location.search).toMatchObject({ search: TOO_LONG, min_price: 5, page: 9 })
+    expect(searchField()).toHaveValue(TOO_LONG)
+  })
+
+  it('leads from the message to the field, opening the collapsed filters', async () => {
+    // Below lg the rail holding the field is hidden behind the Filters button,
+    // so the message has to be readable without it and has to lead back to it.
+    stubFetch(withTaxonomy(anonymousMe(() => jsonResponse(listPage([ROW])))))
+    renderApp(`/contracts?search=${TOO_LONG}`)
+    const message = await screen.findByRole('alert')
+    const disclosure = screen.getByRole('button', { name: /^Filters/ })
+    expect(disclosure).toHaveAttribute('aria-expanded', 'false')
+    expect(document.getElementById('filter-rail')).not.toContainElement(message)
+
+    await userEvent.click(within(message).getByRole('button', { name: 'Edit search' }))
+
+    expect(disclosure).toHaveAttribute('aria-expanded', 'true')
+    expect(searchField()).toHaveFocus()
+  })
+
+  it('takes stale results down on an over-long paste and loads the corrected text', async () => {
+    const calls = stubFetch(
+      withTaxonomy(
+        anonymousMe((url) => {
+          const search = new URL(url).searchParams.get('search')!
+          return jsonResponse(
+            listPage([{ ...ROW, primary_label: `Matches ${search}` }], { total: 200 }),
+          )
+        }),
+      ),
+    )
+    const { router } = renderApp('/contracts?search=rifter&min_price=5')
+    await screen.findByText('Matches rifter')
+    const beforePaste = listCalls(calls).length
+    const expectNoResults = () => {
+      expect(screen.queryByText('Matches rifter')).not.toBeInTheDocument()
+      expect(screen.queryByText('200 matching')).not.toBeInTheDocument()
+      expect(screen.queryByText(/Data as of/)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /^Auction/ })).not.toBeInTheDocument()
+      expect(screen.queryByRole('navigation', { name: 'Pagination' })).not.toBeInTheDocument()
+      expect(screen.queryByText(/match your filters/)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+      expect(listCalls(calls)).toHaveLength(beforePaste)
+    }
+
+    vi.useFakeTimers()
+    try {
+      const settle = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+      expect(screen.getByRole('button', { name: /^Auction/ })).toBeInTheDocument()
+
+      fireEvent.change(searchField(), { target: { value: TOO_LONG } })
+      await settle(0)
+      expect(screen.getByRole('alert')).toHaveTextContent(GUIDANCE)
+      expectNoResults()
+      await settle(400)
+      expect(screen.getByRole('alert')).toHaveTextContent(GUIDANCE)
+      expectNoResults()
+
+      // A filter changed meanwhile is kept for the corrected request, not sent.
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Ships only' }))
+      await settle(400)
+      expect(router.state.location.search).toMatchObject({ search: TOO_LONG, ships_only: false })
+      expectNoResults()
+
+      // Corrected, but the over-long text is still the one the query holds.
+      fireEvent.change(searchField(), { target: { value: 'a'.repeat(100) } })
+      await settle(100)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.getByRole('status', { name: 'Loading contracts' })).toBeInTheDocument()
+      expectNoResults()
+
+      // The debounce fires and sends the request; the second step delivers it.
+      await settle(300)
+      await settle(50)
+      expect(screen.getByText(`Matches ${'a'.repeat(100)}`)).toBeInTheDocument()
+      expect(screen.getByText('200 matching')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(listCalls(calls)).toHaveLength(beforePaste + 1)
+    const sent = new URL(listCalls(calls).at(-1)!).searchParams
+    expect(sent.get('search')).toBe('a'.repeat(100))
+    expect(sent.get('min_price')).toBe('5')
+    expect(sent.has('is_ship_contract')).toBe(false)
   })
 })
 
@@ -688,16 +977,18 @@ describe('courier contracts', () => {
     expect(row.queryByText('Exchange')).not.toBeInTheDocument()
   })
 
-  it('shows the courier badge and its collateral on the detail view', async () => {
+  it('shows the courier badge, collateral and volume on the detail view', async () => {
     stubFetch(anonymousMe(() => jsonResponse(COURIER)))
 
     renderApp('/contracts/505')
 
     expect(await screen.findByText('Courier')).toBeInTheDocument()
     expect(screen.queryByText('Exchange')).not.toBeInTheDocument()
-    // Collateral is filterable and sortable, so it has to be readable too.
+    // The courier list shows neither figure, so this page is where a hauler reads them.
     expect(screen.getByText('Collateral')).toBeInTheDocument()
     expect(screen.getByText(/8,000,000,000/)).toBeInTheDocument()
+    expect(screen.getByText('Volume')).toBeInTheDocument()
+    expect(screen.getByText('899,999 m³')).toBeInTheDocument()
   })
 
   it('renders a contract ESI sent without a start location without printing "null"', async () => {
@@ -1290,10 +1581,16 @@ const AUCTION_ROWS = [
 
 /**
  * Two couriers: one fully resolved, and one whose destination is a player
- * structure nothing could name, carrying no rate and no deadline either.
+ * structure nothing could name, carrying no rate, distance or deadline either.
  */
 const COURIER_ROWS = [
-  COURIER_ROW,
+  {
+    ...COURIER_ROW,
+    jumps: 34,
+    shortest_jumps: 11,
+    route_security_tier: 'high_sec',
+    reward_per_jump: 80_000_000 / 34,
+  },
   {
     ...COURIER_ROW,
     contract_id: 506,
@@ -1367,10 +1664,11 @@ describe('per-segment column sets', () => {
     })
   })
 
-  it('gives the courier segment route, reward, collateral, volume, rate and deadline', async () => {
-    // Criterion 5.3 in full, plus 5.4's rate. There is no Location column: the
-    // origin is half the route, and repeating it would cost a column the
-    // deadline needs. Criterion 5.6 — nothing here is or implies a distance.
+  it('gives the courier segment route, reward, distance, both rates and deadline', async () => {
+    // Criterion 5.3's list columns, plus 5.4's rate and the distance beside its tier
+    // (F008 spec §15.2). There is no Location column: the origin is half the
+    // route, and repeating it would cost a column the deadline needs. Collateral and
+    // volume are on the contract page, which has room for them.
     stubFetch(anonymousMe(typedPage))
 
     renderApp('/contracts?contract_type=courier')
@@ -1380,9 +1678,9 @@ describe('per-segment column sets', () => {
       'Contract',
       'Route',
       'Reward',
-      'Collateral',
-      'Volume',
       'Reward/m³',
+      'Jumps',
+      'Reward/jump',
       'Deadline',
       'Time left',
     ])
@@ -1392,16 +1690,17 @@ describe('per-segment column sets', () => {
       rush.getByText('Airaken V - Moon 6 - Impro Warehouse → Amarr VIII (Oris) - Emperor Family Academy'),
     ).toBeInTheDocument()
     expect(rush.getByText('80,000,000')).toBeInTheDocument()
-    expect(rush.getByText('8,000,000,000')).toBeInTheDocument()
-    expect(rush.getByText('899,999')).toBeInTheDocument()
     expect(rush.getByText('88.89')).toBeInTheDocument()
+    expect(rush.getByText('High-sec')).toBeInTheDocument()
+    expect(rush.getByText('2,352,941')).toBeInTheDocument()
     expect(rush.getByText('3d')).toBeInTheDocument()
   })
 
   it('names an unresolvable courier destination instead of blanking the route', async () => {
     // Spec §8: about 5% of Forge courier destinations are player structures no
-    // public token can resolve. The row says so; the rate and deadline it also
-    // lacks fall back to the dash, which is a different statement.
+    // public token can resolve. The row says so; the figures it also lacks (rate,
+    // deadline, and the distance and reward per jump that need a destination) fall
+    // back to the dash, which is a different statement.
     stubFetch(anonymousMe(typedPage))
 
     renderApp('/contracts?contract_type=courier')
@@ -1411,7 +1710,7 @@ describe('per-segment column sets', () => {
       bulk.getByText('Airaken V - Moon 6 - Impro Warehouse → Unknown structure'),
     ).toBeInTheDocument()
     expect(bulk.queryByText(/Location \d/)).not.toBeInTheDocument()
-    expect(bulk.getAllByText('—')).toHaveLength(2)
+    expect(bulk.getAllByText('—')).toHaveLength(4)
   })
 
   it('describes the rows still on screen with their own columns while the next segment loads', async () => {
@@ -1457,13 +1756,122 @@ describe('per-segment column sets', () => {
       'Contract',
       'Route',
       'Reward',
-      'Collateral',
-      'Volume',
       'Reward/m³',
+      'Jumps',
+      'Reward/jump',
       'Deadline',
       'Time left',
     ])
     expect(screen.queryByRole('row', { name: /Tristan/ })).not.toBeInTheDocument()
+  })
+
+  /** One courier row's Jumps and Reward/jump cells, found by their headers. */
+  async function distanceCells(fields: object) {
+    stubFetch(anonymousMe(() => jsonResponse(listPage([{ ...COURIER_ROW, ...fields }]))))
+    renderApp('/contracts?contract_type=courier')
+    const row = await screen.findByRole('row', { name: /Jita to Amarr rush/ })
+    const cells = within(row).getAllByRole('cell')
+    return {
+      jumps: cells[headerNames().indexOf('Jumps')],
+      rate: cells[headerNames().indexOf('Reward/jump')],
+    }
+  }
+
+  it('shows a high-sec distance with its tier and the rate the server derived', async () => {
+    // Deliberately not reward / jumps: the list is ordered by the served rate, so a
+    // cell that divided for itself could contradict the order it sits in.
+    const { jumps, rate } = await distanceCells({
+      jumps: 34,
+      shortest_jumps: 11,
+      route_security_tier: 'high_sec',
+      reward_per_jump: 1_234_567,
+    })
+
+    // In the text as well as the title: a title reaches neither a keyboard, a touch
+    // screen, nor most screen readers.
+    expect(jumps).toHaveTextContent(/^34High-sec\. Shortest route is 11 jumps, not all high-sec$/)
+    expect(within(jumps).getByTitle('Shortest route is 11 jumps, not all high-sec')).toBeVisible()
+    expect(rate).toHaveTextContent(/^1,234,567$/)
+  })
+
+  it('says when no route stays in high-sec', async () => {
+    const { jumps } = await distanceCells({
+      jumps: 42,
+      shortest_jumps: 42,
+      route_security_tier: 'crosses_low_sec',
+      reward_per_jump: 1_904_762,
+    })
+
+    expect(jumps).toHaveTextContent(/^42Not all high-sec$/)
+    // The count is already the shortest, so there is no other route to mention.
+    expect(within(jumps).getByText('Not all high-sec')).not.toHaveAttribute('title')
+  })
+
+  it('does not claim that a delivery within one low-sec system leaves high-sec', async () => {
+    const { jumps } = await distanceCells({
+      jumps: 0,
+      shortest_jumps: 0,
+      route_security_tier: 'crosses_low_sec',
+      reward_per_jump: null,
+    })
+
+    expect(jumps).toHaveTextContent(/^0Not all high-sec$/)
+  })
+
+  it('shows a delivery within one system as zero jumps with no rate', async () => {
+    const { jumps, rate } = await distanceCells({
+      jumps: 0,
+      shortest_jumps: 0,
+      route_security_tier: 'high_sec',
+      reward_per_jump: null,
+    })
+
+    expect(jumps).toHaveTextContent(/^0High-sec$/)
+    expect(rate).toHaveTextContent(/^—$/)
+  })
+
+  it.each([
+    ['null', { jumps: null, shortest_jumps: null, route_security_tier: null, reward_per_jump: null }],
+    // What an API older than the page sends during a deploy.
+    ['absent', {}],
+  ])('shows an unknown distance (%s) as unknown, with no tier', async (_label, fields) => {
+    const { jumps, rate } = await distanceCells(fields)
+
+    expect(jumps).toHaveTextContent(/^—Jump count unknown$/)
+    expect(within(jumps).getByTitle('Jump count unknown')).toBeInTheDocument()
+    expect(rate).toHaveTextContent(/^—$/)
+  })
+
+  it.each([
+    { header: 'Jumps', field: 'jumps', first: 'asc', aria: 'ascending' },
+    { header: 'Reward/jump', field: 'reward_per_jump', first: 'desc', aria: 'descending' },
+  ])('sorts the courier segment on $field from its $header header', async ({
+    header,
+    field,
+    first,
+    aria,
+  }) => {
+    const calls = stubFetch(anonymousMe(typedPage))
+
+    const { router } = renderApp('/contracts?contract_type=courier')
+    await screen.findByText('Jita to Amarr rush')
+
+    await userEvent.click(screen.getByRole('button', { name: header }))
+
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ sort_by: field, sort_direction: first }),
+    )
+    await waitFor(() => {
+      const listCall = calls.filter((u) => u.includes('/api/v1/contracts/')).at(-1)!
+      expect(listCall).toContain(`sort_by=${field}`)
+      expect(listCall).toContain(`sort_direction=${first}`)
+    })
+    await waitFor(() =>
+      expect(screen.getByRole('columnheader', { name: new RegExp(`^${header}`) })).toHaveAttribute(
+        'aria-sort',
+        aria,
+      ),
+    )
   })
 
   it('sorts the courier segment on reward per m³ from its own header', async () => {
@@ -1770,6 +2178,79 @@ describe('item-level surface gate', () => {
     await screen.findByText('Tristan')
     expect(await screen.findByText(INDEXING_LINE)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+  })
+
+  it('closes over a retained complete answer once its refresh fails, and reopens on recovery', async () => {
+    // A failed refresh leaves the last successful taxonomy in the cache, so the
+    // coverage field alone still reads complete (TEST-29). The rows on screen
+    // keep the readiness they were fetched under until others replace them.
+    let taxonomyAnswer: () => Response | Promise<Response> = () => jsonResponse(READY_TAXONOMY)
+    let holdLists = false
+    const heldLists: (() => void)[] = []
+    stubFetch(
+      anonymousMe((url) => {
+        if (/\/contracts\/taxonomy$/.test(url)) return taxonomyAnswer()
+        const respond = () => labelledPage(`ME ${new URL(url).searchParams.get('min_me')}`, 1, 1)
+        if (!holdLists) return respond()
+        return new Promise<Response>((resolve) => heldLists.push(() => resolve(respond())))
+      }),
+    )
+    const taxonomyKey = ['contracts', 'taxonomy']
+    const { queryClient, router } = renderApp('/contracts?min_me=5')
+    const capturedReadiness = (minMe: number) =>
+      queryClient
+        .getQueryCache()
+        .findAll({ queryKey: ['contracts', 'list'] })
+        .map((query) => query.state.data as { countsSearch: ContractSearch; itemSurfaceReady: boolean } | undefined)
+        .filter((data) => data?.countsSearch.min_me === minMe)
+        .map((data) => data!.itemSurfaceReady)
+    const releaseLists = async () => {
+      await waitFor(() => expect(heldLists.length).toBeGreaterThan(0))
+      act(() => heldLists.splice(0).forEach((release) => release()))
+    }
+
+    await screen.findByText('ME 5 page 1')
+    expect(screen.getByRole('group', { name: 'Category' })).toBeInTheDocument()
+    expect(screen.queryByText(INCOMPLETE_NOTICE)).not.toBeInTheDocument()
+
+    // An ordinary refresh in flight still stands on the last successful answer.
+    let settleTaxonomy: ((response: Response) => void) | undefined
+    taxonomyAnswer = () => new Promise<Response>((resolve) => (settleTaxonomy = resolve))
+    act(() => void queryClient.refetchQueries({ queryKey: taxonomyKey }))
+    await waitFor(() => expect(settleTaxonomy).toBeDefined())
+    expect(queryClient.getQueryState(taxonomyKey)).toMatchObject({ status: 'success', fetchStatus: 'fetching' })
+    expect(screen.getByRole('group', { name: 'Category' })).toBeInTheDocument()
+
+    // The refresh fails with the complete answer still cached.
+    holdLists = true
+    await act(async () => settleTaxonomy!(jsonResponse({ detail: 'boom' }, 500)))
+    await waitFor(() => expect(queryClient.getQueryState(taxonomyKey)?.status).toBe('error'))
+    expect(queryClient.getQueryData(taxonomyKey)).toMatchObject({ coverage: 'complete' })
+    expect(await screen.findByText(INDEXING_LINE)).toBeInTheDocument()
+    expect(screen.queryByRole('group', { name: 'Category' })).not.toBeInTheDocument()
+    expect(screen.getByText('ME 5 page 1')).toBeInTheDocument()
+    expect(screen.queryByText(INCOMPLETE_NOTICE)).not.toBeInTheDocument()
+
+    // Rows fetched from here on describe themselves as possibly short.
+    await act(async () => {
+      await router.navigate({ to: '/contracts', search: { min_me: 6 } })
+    })
+    await releaseLists()
+    await screen.findByText('ME 6 page 1')
+    expect(capturedReadiness(6)).toEqual([false])
+    expect(screen.getByText(INCOMPLETE_NOTICE)).toBeInTheDocument()
+
+    // Recovery reopens the controls at once, and the warning with the new rows.
+    taxonomyAnswer = () => jsonResponse(READY_TAXONOMY)
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: taxonomyKey })
+    })
+    expect(await screen.findByRole('group', { name: 'Category' })).toBeInTheDocument()
+    expect(screen.getByText(INCOMPLETE_NOTICE)).toBeInTheDocument()
+    await releaseLists()
+    await waitFor(() => expect(screen.queryByText(INCOMPLETE_NOTICE)).not.toBeInTheDocument())
+    expect(screen.getByText('ME 6 page 1')).toBeInTheDocument()
+    expect(capturedReadiness(6).sort()).toEqual([false, true])
   })
 
   it('warns that a deep-linked item filter may be answered from a half-enriched corpus', async () => {
@@ -2590,8 +3071,13 @@ describe('ContractDetailPage watch button gate', () => {
   // renders for a signed-out reader whatever the item is — which the positive arm
   // caught by failing.
   const AUTHED = { character_id: 42, character_name: 'Pilot', watchlist_alerts_enabled: true }
-  const signedIn = (handler: (url: string) => Response) => (url: string) =>
-    /\/api\/v1\/me$/.test(url) ? jsonResponse(AUTHED) : handler(url)
+  const signedIn = (handler: (url: string) => Response) => (url: string) => {
+    if (/\/api\/v1\/me$/.test(url)) return jsonResponse(AUTHED)
+    if (new URL(url).pathname === '/api/v1/me/notifications/') {
+      return jsonResponse({ total: 0, page: 1, size: 1, items: [] })
+    }
+    return handler(url)
+  }
 
   it('offers the watch button on an OFFERED ship', async () => {
     stubFetch(signedIn(() => jsonResponse({ ...CONTRACT, items: [OFFERED_SHIP] })))

@@ -60,3 +60,20 @@ export function withTaxonomy<R extends Response | Promise<Response>>(
   return (url) =>
     /\/api\/v1\/contracts\/taxonomy$/.test(url) ? jsonResponse(taxonomy) : handler(url)
 }
+
+/**
+ * The Discord webhook status envelope. The notifications page always asks for
+ * it; the default is what a deployment with the feature switched off answers.
+ */
+export function discordWebhookStatus(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    available: false,
+    state: 'not_configured',
+    id_hint: null,
+    disabled_reason: null,
+    failing: false,
+    last_delivered_at: null,
+    created_at: null,
+    ...overrides,
+  }
+}

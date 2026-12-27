@@ -26,12 +26,12 @@ This document serves three audiences. Start here, then go directly to the sectio
 
 | § | Section | You're working on... | Entries | Checklist |
 |---|---------|---------------------|---------|-----------|
-| 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, PROXY-1 | §1.C |
-| 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5 | §2.C |
+| 1 | [API & Request Binding](#section-1-api--request-binding) | FastAPI request/query binding, filter params, dev-proxy routing | FASTAPI-1, FASTAPI-2, FASTAPI-3, FASTAPI-4, PROXY-1 | §1.C |
+| 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5, SQLA-6 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
-| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-6, ESI-7, ESI-9, ESI-10 | §4.C |
+| 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift — or any outbound request whose URL holds a secret | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-6, ESI-7, ESI-8, ESI-9, ESI-10, HTTPX-1 | §4.C |
 | 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8, DEPLOY-9 | §5.C |
-| 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, and what the screen claims while they disagree | WEB-1, WEB-2 | §6.C |
+| 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, what the screen claims while they disagree, and where a submitted secret stays behind | WEB-1, WEB-2, WEB-3, WEB-4 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
 | A | [Historical Changelog](#appendix-a-historical-changelog) | Provenance, validation dates, review process meta-observations | — | — |
 | B | [Unified Summary Table](#appendix-b-unified-summary-table) | All pitfalls at a glance, with severity and status | — | — |
@@ -89,12 +89,25 @@ This document serves three audiences. Start here, then go directly to the sectio
 
 ---
 
+### FASTAPI-4: Our 422 responses echo the request body
+
+**The Flaw:** `validation_exception_handler` in `main.py` returns `exc.errors()`, as FastAPI does by default, and every Pydantic error entry carries the rejected `input`. For a missing or misnamed field, that input is the **whole body**.
+
+**Why It Matters:** An endpoint that accepts a credential sends it straight back when the client gets a field name wrong. From there it reaches browser consoles, error trackers and proxy logs. `SecretStr` does not help: validation failed before the value was wrapped.
+
+**The Fix:** A router that accepts a credential uses a `route_class` that re-raises `RequestValidationError` with only `type`, `loc` and `msg` of each error. `SecretBodyRoute` in `api/discord_webhook.py` does this. Test with a wrong field name, a wrong type and malformed JSON, and assert on the whole response text.
+
+**Where It Bit Us:** Found and confirmed locally while designing Discord alert delivery (2026-12-22), before any endpoint accepted a secret. Pinned by `tests/api/test_discord_webhook.py`.
+
+---
+
 ### §1.C — Review Checklist
 
 - [ ] **Query-param models use `Annotated[Model, Query()]`, not `Depends(Model)`** — confirm non-scalar fields (e.g. `List[int]`) bind to query params, not the GET body (FASTAPI-1)
 - [ ] **Every filter param the schema accepts is actually applied by the service layer** — known-inert params are explicitly marked in the schema description (FASTAPI-2)
 - [ ] **Clients call schema paths verbatim, including trailing slashes** — the openapi-fetch `baseUrl` owns the `/api/v1` prefix; no bare-path request 307-escapes the proxy (PROXY-1)
 - [ ] **Response-schema optionality is at least as permissive as the column, which is at least as permissive as the upstream `required` array** — a stricter response field 500s the entire page a NULL lands on, not just its row (FASTAPI-3)
+- [ ] **A router that accepts a credential strips `input` from its validation errors** — the app's 422 handler echoes the request body (FASTAPI-4)
 
 ---
 
@@ -196,6 +209,20 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 ---
 
+### SQLA-6: Two statements that each change several rows of one table can deadlock
+
+**The Flaw:** Writing `UPDATE ... WHERE user_id = :id` in one place and `UPDATE ... WHERE id IN (...)` in another, and assuming that single statements cannot deadlock. PostgreSQL locks rows in whatever order the query plan reads them. Two statements with different plans, or one transaction that updates the same rows in two groups, take the locks in different orders.
+
+**Why It Matters:** Each ends up holding a row the other needs, and after a second PostgreSQL kills one of them. The victim is arbitrary: here it was usually a user's request, which returned a 500, and sometimes a background job's record of work it had already done outside the database, which it would then have done again. Tests pass, because they run one statement at a time and small tables are read in insertion order, which looks like id order.
+
+**The Fix:** Lock first, in one order. For `notifications`, use `locked_notification_ids(...)` from `services/notification_locks.py` inside the statement: `Notification.id.in_(locked_notification_ids(<conditions>))` selects the rows `ORDER BY id FOR NO KEY UPDATE`. A transaction with several such statements must lock the union of their rows before the first. Across tables, keep one order too; for Discord delivery it is user, webhook, notifications.
+
+Test the order, not the absence of a deadlock: give rows ids that run against their order on disk, hold a lock on the middle one from a second connection, start the statement, and check with `SKIP LOCKED` that only the higher ids are still free (`tests/services/test_notification_locks.py`). That fails every time when the order is wrong, while a race fails now and then.
+
+**Where It Bit Us:** "Mark all read" against the recording of Discord deliveries (2026-12-22). Found by a security review before release, which got 22 deadlocks in 400 forced rounds.
+
+---
+
 ### §2.C — Review Checklist
 
 - [ ] **Pagination over a one-to-many join paginates distinct parent IDs, not duplicated joined rows** — grouped subquery with aggregate-based ordering; page entities re-loaded and restored to the ID order (SQLA-1)
@@ -203,6 +230,7 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **`ON CONFLICT` against a partial unique index restates the index predicate** — `index_where=` matches the index's `WHERE`, and every indexed column is non-NULL on insert (Postgres NULLs never conflict) (SQLA-2)
 - [ ] **No log site renders a SQLAlchemy exception with an unscrubbed `str()`** — the engine sets `hide_parameters=True`, and any redaction claim is tested against the whole record with a real `StatementError` carrying the value as a bind (SQLA-4)
 - [ ] **Every enrichment-derived column in an upsert row decides what NULL means on conflict** — maintained-elsewhere columns are absent from the row, re-derived-each-run columns are in `preserve_on_null` (COALESCE keeps the stored value), and only genuinely clearable columns keep plain copy semantics (SQLA-5)
+- [ ] **A statement that changes several rows other code also changes takes its locks in one order** — `locked_notification_ids` for `notifications`; a transaction with several such statements locks the union first (SQLA-6)
 
 ---
 
@@ -418,9 +446,22 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 **The Fix:**
 *   Keep `ESI_COMPATIBILITY_DATE` below `2026-11-19` until the lookups listed in `tools/esi_spec_monitor/manifest.py` read from the SDE instead.
 *   Build no new feature on a static `/universe/*` route. `/universe/ids` and `/universe/names` were kept and remain fine.
-*   Expect differences when migrating: the SDE carries no ready-made NPC station names, and its security status is unrounded.
+*   Expect differences when migrating: the SDE carries no ready-made NPC station names, and its security status has six decimals where ESI's has single-precision noise. `tools/route_graph/sde_source.py`, which builds the courier map, already reads the SDE and shows what to check: a cut-off download, two releases mixed, and stargates that do not pair up.
 
 **Where It Stands:** **Open, not urgent.** We send `2026-07-21`, where every route is still served. CCP has published no end date for older compatibility dates; its [versioning post](https://developers.eveonline.com/blog/changing-versions-v42-was-getting-out-of-hand) of 2025-07-10 says only that "we will aim to maintain at least one year's backwards compatibility", with exceptions announced separately. The monitor's snapshot records the six affected endpoints as absent in its newest view only, and `test_every_consumed_endpoint_exists_at_the_date_the_client_sends` fails if a date bump ever carries that absence into the view we depend on.
+
+### ESI-8: A stargate link is not always a route: haulers cannot cross Zarzakh
+
+**The Flaw:** Treating EVE's stargate map as a plain graph and searching it. Zarzakh (`30100000`) has four gates that join far corners of the map, but a pilot who enters by one can leave only by that one for six hours, and only sub-capital ships and the Orca may enter at all. [CCP's Zarzakh help article](https://support.eveonline.com/hc/en-us/articles/11158425410716-Zarzakh) states both rules.
+
+**Why It Matters:** The wrong answer is a smaller, believable number. Jita to G-0Q86 is 31 jumps for a hauler and 14 through Zarzakh, so its reward per jump looked more than twice as good as it is. Checking against ESI does not catch it, because ESI's `/route/` goes through Zarzakh too, although the game's autopilot does not.
+
+**The Fix:**
+*   Let a route begin or end in Zarzakh, and never continue a search from it. `NOT_THROUGH_ROUTES` in `services/route_graph.py` is the one place that says so.
+*   Do not use ESI's `/route/` as the expected value for a pair that Zarzakh would shorten.
+*   When CCP adds a special gate, ask who may use it and whether they can leave by another. The [reward-per-jump spec](../superpowers/specs/2026-08-10-reward-per-jump-spec.md#zarzakh-is-not-a-through-route) records which ones were checked.
+
+**Where It Stands:** **Resolved** 2026-12-22, found by an independent review before release. The hand-built maps in `test_route_graph.py` cover it now; the 31-jump pair in `test_solar_system_map_acceptance.py` covers it on the generated map, and skips in a checkout without one.
 
 ### ESI-7: A paged ESI list can change between two of its pages
 
@@ -491,6 +532,18 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 
 **Where It Stands:** **Resolved** in `app/frontend/web/src/features/contracts/filters.ts` (`toNumber`), 2026-08-10. Found while closing a coverage row that listed `'abc'`, `''` and `Infinity` — all three already passed; whitespace was the fourth shape and the only one that failed. Pinned by a parametrized case per shape, since each fails the coercion by a different route.
 
+### HTTPX-1: httpx logs the full URL of every request at INFO
+
+**The Flaw:** httpx logs `HTTP Request: POST <full URL> "HTTP/1.1 200 OK"` at INFO, which is our production level. Where the URL itself is the credential, as with a Discord webhook, every successful request writes the secret to the logs.
+
+**Why It Matters:** No code of ours logs the value, so review finds nothing. Wherever logs are shipped (Alloy sends ours to Grafana Cloud), the secret goes too. The same URL is in the text of `httpx.HTTPStatusError` and in the repr of `httpx.Request`, so a traceback leaks it as well.
+
+**The Fix:** Two layers, both in `core/logging.py`: `DiscordRequestFilter` drops httpx's lines for that host, and `RedactingFormatter` removes tokens from every rendered line, tracebacks included. uvicorn's own handlers must be wrapped too, because they bypass the root logger. The caller avoids `raise_for_status` and never attaches the exception to its result. For a new service with a secret in its URL, extend both layers. Do not raise httpx's log level: operators use the ESI request lines.
+
+**Where It Bit Us:** Confirmed locally while designing Discord alert delivery (2026-12-22), before anything was sent. Pinned by `tests/core/test_logging.py` and `tests/services/test_discord_sender.py`. Pairs with SQLA-4 (a SQLAlchemy error carries bind values into `str()`) and testing-pitfalls TEST-12 (mutation-verify each layer).
+
+---
+
 ### §4.C — Review Checklist
 
 - [ ] **Every ESI request names an explicit version prefix** (`/v1`, `/v3`, …), not `/latest` (ESI-1)
@@ -506,6 +559,8 @@ A durable-cache read-back (as `_select_known_station_systems` does for station�
 - [ ] **A conclusion about what ESI does or does not offer is drawn from a spec fetched with an explicit `X-Compatibility-Date`** — a header-less fetch answers for the oldest published date, currently 2020-01-01 (ESI-4)
 - [ ] **A snapshot update in `tools/esi_spec_monitor/snapshot.json` comes with a stated reason** — it is a lockfile-shaped artifact; re-generating it to silence a red run defeats the monitor (ESI-4)
 - [ ] **No new dependency on a static `/universe/*` route, and no compatibility-date bump to `2026-11-19` or later without the SDE migration** (ESI-5)
+- [ ] **A search over the stargate map does not continue through Zarzakh, and is not checked against ESI's `/route/` where it could** (ESI-8)
+- [ ] **A request whose URL contains a secret goes through both log-redaction layers** — httpx logs full URLs at INFO by itself (HTTPX-1)
 - [ ] **A multi-page ESI read returns one whole generation or raises** — pages matched by `Last-Modified` and `X-Pages`, no repeated id, and no empty, 404, 204 or 304 page read as the end — wherever absence from the list means something (ESI-7)
 - [ ] **Every new ESI call and wait goes through `ESIClient._send` and `_sleep`**, and a call stopped by its deadline leaves stored data as it was (ESI-9)
 - [ ] **ESI's error-limit headers are read only by `EsiGovernor`**, which keeps the lowest figure of each window (ESI-10)
@@ -695,14 +750,38 @@ Two habits that make the class visible before production does: when adding a for
 
 **Where It Bit Us:** F008 Task D4 (2026-08-08). The composition summary took the plan's "`formatIsk`-style m³ formatting" literally. Six of the ten composition-bearing contracts in the live dev corpus measured under 1 m³ — blueprint lots, which are exactly what that line most often describes — and every one rendered `0 m³`. Caught by the Task D5 full-stack verification against real ESI data; the whole unit suite was green, and stayed green under a mutation that reverted the fix, because no test carried a small volume until one was added. The courier Volume column had the identical exposure and moved to the same formatter. Pairs with testing-pitfalls TEST-3 (fixtures must carry the values the code will actually meet).
 
+### WEB-4: Visually hidden text escapes a scroll box and lengthens the page
+
+**The Flaw:** Putting `sr-only` text inside an `overflow: auto` container that has no positioned element in between. `sr-only` is `position: absolute`, and an absolutely positioned element is clipped and scrolled only by an ancestor that contains it. With no positioned ancestor it keeps the place it would have had in the full list, relative to the page.
+
+**Why It Matters:** The text is invisible, so what the reader sees is a page with thousands of empty pixels under it and a second scrollbar. A short fixture shows nothing, because the overflow appears only when the box has more rows than fit. jsdom has no layout, so no unit test can see it.
+
+**The Fix:** Put `relative` on the nearest cell or row around the hidden text. Test it in a browser with more rows than the box shows, and assert that the page is no longer than the app.
+
+**Where It Bit Us:** The courier table's Jumps cell, 2026-12-22. Each unknown distance carried hidden text, and 50 rows made the page about 4,600px too long. Pinned by "hidden explanations in a long list do not stretch the page" in `e2e/reward-per-jump.spec.ts`.
+
+---
+
+### WEB-3: React and TanStack Query keep a submitted secret after the form is done with it
+
+**The Flaw:** Two defaults keep a copy of whatever a form submits. TanStack Query stores a mutation's `variables` in the mutation cache, and `gcTime: 0` does not prevent it: collection starts only once no component observes the mutation, and the form that called `useMutation` is observing it. React mirrors a controlled input's value into the DOM's `value` attribute, `type="password"` included, so it is in `innerHTML`.
+
+**Why It Matters:** Clearing the input looks like it removes the secret, and the screen agrees. The copies are still there for anything that serialises the cache or the DOM: error trackers, session replay, a cache persister added later.
+
+**The Fix:** Pass the mutation a way to read the value, not the value (`mutate(() => field.current?.value ?? '')`), and use an uncontrolled input that unmounts on success. Leave off its `name`, so a native form submission cannot put it in the URL. `useSaveDiscordWebhook` and `DiscordWebhookCard` show both.
+
+**Where It Bit Us:** The Discord settings card (2026-12-22). The plan prescribed `gcTime: 0`; reading the library's behaviour showed it would not have worked. The tests check both caches during the request, after success and after failure, and fail when the URL is passed as the variable or the input is controlled.
+
 ---
 
 ### §6.C — Review Checklist
 
 - [ ] **Anything that describes the rows is derived from the response, not from live URL state** — column sets, units, labels, and empty-state copy come off the query result; only the user's own selection state reads the URL (WEB-1)
 - [ ] **Every formatter is checked against both ends of its value's real range, and a rounded-down zero is distinguishable from a measured one** — a formatter borrowed from another quantity renders a specific wrong number, not a blank (WEB-2)
+- [ ] **`sr-only` text inside a scrolling container has a `relative` ancestor within that container** (WEB-4)
 - [ ] **A newly-varying derived value was audited at its existing read sites** — a value that used to be constant has read sites nobody checked, because until now they could not be wrong (WEB-1)
 - [ ] **The in-flight window has a test** — one lane holds a response open across the transition rather than asserting only the settled states on either side (WEB-1)
+- [ ] **A submitted credential is never a mutation variable or a controlled input's value** — both keep a copy after the form clears (WEB-3)
 
 ---
 
@@ -737,6 +816,19 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 ## 2026-12-22 — DEPLOY-3 updated: a lock TTL may derive from an enforced hard limit
 
 - Contract discovery and item enrichment are cut off by `asyncio.timeout`, so their lock TTLs derive from that limit and no longer from the interval. The matcher's still derives from its interval. ENV-3 and DEPLOY-4 updated to match.
+
+## 2026-12-22 — ESI-8 and WEB-4 added: Zarzakh as a false shortcut, and hidden text that lengthens the page
+
+- Added ESI-8. An independent review of the courier jump counts found it. The checks in place could not have: the known distances they used are the same with or without Zarzakh, and the obvious outside reference, ESI's router, has the same fault.
+- Added WEB-4. Found by a browser test written for a second hidden text in the same cell; the first had already shipped to the branch with the fault.
+
+## 2026-12-22 — SQLA-6 added: multi-row updates deadlock without a lock order
+
+- Added SQLA-6. A security review of the Discord delivery branch forced "mark all read" to run against the recording of deliveries and got deadlocks. Every path that changes several notifications now locks them by ascending id, the matcher's prune included.
+
+## 2026-12-22 — FASTAPI-4, HTTPX-1 and WEB-3 added: places a pasted secret survives
+
+- All three come from Discord alert delivery, the first feature where a user pastes a credential. The first two were live behaviour with nothing secret to expose yet. WEB-3 was found while building the settings card.
 
 ## 2026-12-22 — ESI-10 added: ESI's responses disagree about how many errors are left
 
@@ -894,6 +986,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | FASTAPI-1 | `Depends(Model)` sends list fields to the GET body | HIGH | VALIDATED | API & Request Binding |
 | FASTAPI-2 | Declared-but-unimplemented filter params ship dead controls | MEDIUM | UNIMPLEMENTED | API & Request Binding |
 | FASTAPI-3 | Response schema stricter than its column 500s the whole page | HIGH | VALIDATED | API & Request Binding |
+| FASTAPI-4 | 422 responses echo the request body, credentials included | HIGH | VALIDATED | API & Request Binding |
 | PROXY-1 | Trailing-slash 307 escapes a prefix-rewriting proxy | MEDIUM | VALIDATED | API & Request Binding |
 | SQLA-1 | Paginating a joined query paginates joined rows | HIGH | VALIDATED | Data & Persistence |
 | SQLA-2 | ON CONFLICT vs a partial unique index needs index_where | HIGH | VALIDATED | Data & Persistence |
@@ -915,6 +1008,8 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | ESI-3 | ESI omits fields rather than sending falsy values; `== False` matches nothing | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-4 | No `X-Compatibility-Date` pins the client to the oldest published date | MEDIUM | VALIDATED | External Integrations (ESI) |
 | ESI-5 | ESI's static `/universe/*` lookups are gone from compatibility date 2026-11-19 | HIGH | UNIMPLEMENTED | External Integrations (ESI) |
+| ESI-8 | A stargate link is not always a route: haulers cannot cross Zarzakh | HIGH | VALIDATED | External Integrations (ESI) |
+| HTTPX-1 | httpx logs full request URLs at INFO, so a secret in a URL leaks by default | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-7 | A paged ESI list can change between two of its pages | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-9 | An httpx timeout limits each read, not the whole call | HIGH | VALIDATED | External Integrations (ESI) |
 | ESI-10 | ESI's responses disagree about how many errors are left | MEDIUM | VALIDATED | External Integrations (ESI) |
@@ -929,6 +1024,8 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-8 | APScheduler's shutdown does not wait for cancelled jobs, so a deploy leaves their locks held | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-9 | One cancellation does not end a query on a database that has stopped answering | HIGH | VALIDATED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
+| WEB-4 | Visually hidden text escapes a scroll box and lengthens the page | MEDIUM | VALIDATED | Frontend State & Rendering |
+| WEB-3 | React and TanStack Query keep a submitted secret after the form clears | MEDIUM | VALIDATED | Frontend State & Rendering |
 | WEB-2 | A formatter borrowed from another quantity rounds a measurement into a false claim | MEDIUM | VALIDATED | Frontend State & Rendering |
 | ORCH-1 | Analysis Dispatches Must Persist Findings | HIGH | VALIDATED | Orchestration |
 

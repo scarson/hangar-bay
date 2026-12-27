@@ -13,6 +13,7 @@ from fastapi import FastAPI
 import fastapi_app.main as main_mod
 from fastapi_app.core.config import settings
 from fastapi_app.core.scheduler import (
+    add_discord_delivery_job,
     add_discovery_job,
     add_enrichment_job,
     add_watchlist_matcher_job,
@@ -162,6 +163,12 @@ class _SlowToStopService:
     run_discovery = _run
     run_enrichment = _run
     run_matching = _run
+    run_delivery = _run
+
+
+def _add_delivery_job_now(scheduler, service, app_settings):
+    add_discord_delivery_job(scheduler, service, app_settings)
+    scheduler.modify_job("deliver_discord_alerts", next_run_time=datetime.now())
 
 
 class _StopsOnTheSecondCancellation(_SlowToStopService):
@@ -214,7 +221,8 @@ def _add_enrichment_job_now(scheduler, service, app_settings):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "add_job", [add_discovery_job, _add_enrichment_job_now, _add_matcher_job_now]
+    "add_job",
+    [add_discovery_job, _add_enrichment_job_now, _add_matcher_job_now, _add_delivery_job_now],
 )
 async def test_stopping_waits_for_a_running_job_to_clean_up(add_job):
     scheduler = create_scheduler(FastAPI(), settings)
@@ -290,8 +298,10 @@ async def test_the_application_waits_for_its_running_job_before_it_exits(monkeyp
         monkeypatch.setattr(main_mod, name, MagicMock())
     monkeypatch.setattr(main_mod, "ContractAggregationService", lambda **kwargs: service)
 
+    app = FastAPI()
+    app.state.discord_pause = main_mod.DiscordPause()
     async with asyncio.timeout(5):
-        async with main_mod.lifespan(FastAPI()):
+        async with main_mod.lifespan(app):
             await service.started.wait()
     assert service.cleaned_up
 
@@ -316,6 +326,7 @@ async def test_jobs_do_not_share_an_esi_client(monkeypatch):
     monkeypatch.setattr(scheduled_jobs, "publish_enrichment_backlog", AsyncMock())
 
     app = FastAPI()
+    app.state.discord_pause = main_mod.DiscordPause()
     async with main_mod.lifespan(app):
         job_ids = {job.id for job in app.state.scheduler.get_jobs()}
 
@@ -324,4 +335,6 @@ async def test_jobs_do_not_share_an_esi_client(monkeypatch):
     assert discovery["esi_client"].governor is enrichment["esi_client"].governor
     assert discovery["esi_client"].governor is app.state.esi_governor
     assert discovery["write_lock"] is enrichment["write_lock"]
-    assert job_ids == {"discover_contracts", "enrich_contracts", "match_watchlists"}
+    assert job_ids == {
+        "discover_contracts", "enrich_contracts", "match_watchlists", "deliver_discord_alerts"
+    }
