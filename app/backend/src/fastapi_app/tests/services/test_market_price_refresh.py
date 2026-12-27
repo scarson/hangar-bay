@@ -43,6 +43,7 @@ class _Market:
         self.averages: list[dict] = [{"type_id": 1, "average_price": 100.0}]
         self.answers: dict[str, httpx.Response] = {}
         self.never_answers: str | None = None
+        self.dropped_connections: dict[str, int] = {}
         self.on_request = lambda request: None
         self.requests: list[str] = []
 
@@ -57,6 +58,9 @@ class _Market:
         self.on_request(request)
         if name == self.never_answers:
             await asyncio.Event().wait()
+        if self.dropped_connections.get(name, 0) > 0:
+            self.dropped_connections[name] -= 1
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
         if name in self.answers:
             return self.answers[name]
         if name == "averages":
@@ -256,6 +260,29 @@ async def _assert_discarded(world: _World, reason: str) -> None:
     assert reason in event["error_message"]
     after = {type_id: row.priced_at for type_id, row in (await world.stored()).items()}
     assert after == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["averages", "page 1"])
+async def test_a_dropped_connection_does_not_cost_the_pull(world, monkeypatch, name):
+    """A pull is some 300 requests in a row, and ESI may close a connection between two."""
+    monkeypatch.setattr(refresh_mod, "RECONNECT_WAIT_SECONDS", 0)
+    world.market.sell({587: 10})
+    world.market.dropped_connections[name] = 2
+    assert (await world.refresh())["success"] is True
+    assert await world.prices() == {587: 10}
+    assert world.market.requests.count(name) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_keeps_dropping_discards_the_pull(world, monkeypatch):
+    monkeypatch.setattr(refresh_mod, "RECONNECT_WAIT_SECONDS", 0)
+    world.market.sell({587: 10})
+    await world.refresh()
+    world.market.requests.clear()
+    world.market.dropped_connections["page 1"] = 99
+    await _assert_discarded(world, "RemoteProtocolError")
+    assert world.market.requests.count("page 1") == 3
 
 
 @pytest.mark.asyncio

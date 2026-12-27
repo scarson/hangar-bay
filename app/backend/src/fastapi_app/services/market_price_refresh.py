@@ -3,12 +3,13 @@
 import asyncio
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import batched
 from typing import Optional
 
+import httpx
 from sqlalchemy import delete, func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -37,6 +38,10 @@ COMMIT_TIMEOUT_SECONDS = 60
 
 # The most the measurement after a pull may take. The next pull waits for it.
 COVERAGE_TIMEOUT_SECONDS = 300
+
+# A pull is some 300 requests in a row, so one dropped connection must not cost all of them.
+CONNECTION_ATTEMPTS = 3
+RECONNECT_WAIT_SECONDS = 2.0
 
 # Rows per insert. Other work in the process gets a turn between two of them.
 INSERT_BATCH_SIZE = 1000
@@ -140,7 +145,8 @@ class MarketPriceRefreshService:
         """Read the market and store it, returning the figures to log."""
         async with self.esi_client as client:
             averages = {
-                row["type_id"]: row.get("average_price") for row in await client.get_market_prices()
+                row["type_id"]: row.get("average_price")
+                for row in await _with_reconnects(client.get_market_prices)
             }
             if not any(average is not None and average > 0 for average in averages.values()):
                 raise PullRejectedError("ESI sent no average prices")
@@ -171,12 +177,31 @@ async def _read_supply(client: ESIClient) -> tuple[dict[int, TypeSupply], dict[s
     page, total_pages = 0, 1
     while page < total_pages:
         page += 1
-        orders, total_pages = await client.get_region_sell_orders_page(FORGE_REGION_ID, page)
+        orders, total_pages = await _with_reconnects(
+            client.get_region_sell_orders_page, FORGE_REGION_ID, page
+        )
         if not orders:
             raise PullRejectedError(f"Page {page} is empty, of {total_pages}")
         book.add_page(orders)
     supply = book.supply()
     return supply, {"pages": page, "orders": book.order_count, "types": len(supply)}
+
+
+async def _with_reconnects[**P, T](
+    request: Callable[P, Awaitable[T]], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Repeat a request whose connection broke, CONNECTION_ATTEMPTS times in all.
+
+    The client repeats timeouts and server errors by itself, but not a connection that ESI
+    closed.
+    """
+    for _ in range(CONNECTION_ATTEMPTS - 1):
+        try:
+            return await request(*args, **kwargs)
+        except httpx.TransportError as error:
+            slog.warning("market_price_connection_dropped", error_type=type(error).__name__)
+            await asyncio.sleep(RECONNECT_WAIT_SECONDS)
+    return await request(*args, **kwargs)
 
 
 async def _stored_unit_prices(session: AsyncSession) -> dict[int, Decimal]:
