@@ -1190,6 +1190,8 @@ async def get_contracts(
             # text. That plan holds every matching item in memory, and a broad pattern
             # matches most of the table. SET LOCAL lasts until the transaction ends.
             await db.execute(text("SET LOCAL plan_cache_mode = force_custom_plan"))
+            # Matching items held in memory don't spill to disk, so allow half the usual.
+            await db.execute(text("SET LOCAL hash_mem_multiplier = 1"))
 
         # --- Count Query ---
         # One grouped aggregate serves both the segment labels and the page total,

@@ -131,14 +131,18 @@ async def test_a_search_never_looks_for_its_page_by_walking_the_sort_order(
     assert not any("using ix_contracts_price" in line for line in plan), "\n".join(plan)
 
 
-@pytest.mark.parametrize(("search", "plans"), [("Tristan", "force_custom_plan"), (None, "auto")])
-async def test_a_search_is_planned_for_its_own_text(
-    db_session: AsyncSession, setup_contracts, search, plans
+@pytest.mark.parametrize(
+    ("search", "plans", "hash_memory"),
+    [("Tristan", "force_custom_plan", "1"), (None, "auto", "2")],
+)
+async def test_a_search_is_planned_for_its_own_text_and_within_a_memory_limit(
+    db_session: AsyncSession, setup_contracts, search, plans, hash_memory
 ):
     """A plan reused for any text holds every matching item in memory, however many match."""
     await get_contracts(db=db_session, filters=ContractFilters(search=search))
 
     assert await db_session.scalar(text("SHOW plan_cache_mode")) == plans
+    assert await db_session.scalar(text("SHOW hash_mem_multiplier")) == hash_memory
 
 
 async def test_a_type_filter_and_a_search_may_be_met_by_different_items(
