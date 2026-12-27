@@ -61,6 +61,19 @@ export function useTaxonomy() {
 }
 
 /**
+ * Whether a taxonomy query result confirms an enriched corpus. Both halves are
+ * needed: a failed refresh keeps the last successful answer in `data`, so the
+ * coverage field goes on reading `complete` after the probe has stopped
+ * confirming it. A refresh merely in flight leaves the status at success, so
+ * the last answer stands until the next one lands.
+ */
+export function isItemSurfaceReady(
+  taxonomy: Pick<ReturnType<typeof useTaxonomy>, 'isSuccess' | 'data'>,
+): boolean {
+  return taxonomy.isSuccess && taxonomy.data?.coverage === 'complete'
+}
+
+/**
  * Whether the item-level surface may open. The server reports `complete` only
  * once the live corpus is enriched at the current enrichment version AND every
  * category on its items has a cached name (decision log D1), so this is
@@ -77,5 +90,5 @@ export function useTaxonomy() {
  * `useContracts` captured with them instead (decision log D13).
  */
 export function useItemSurfaceReady(): boolean {
-  return useTaxonomy().data?.coverage === 'complete'
+  return isItemSurfaceReady(useTaxonomy())
 }

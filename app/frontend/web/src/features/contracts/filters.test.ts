@@ -15,6 +15,7 @@ import {
   isItemLessSelection,
   parseContractSearch,
   requiresOfferedItem,
+  searchText,
   toApiQuery,
 } from './filters'
 
@@ -640,5 +641,45 @@ describe('toApiQuery passes is_bpc through unchanged', () => {
     // Omission from the wire happens one layer down, in openapi-fetch's serialization,
     // and is covered there — claiming omission here would describe the wrong layer.
     expect(toApiQuery(parseContractSearch({})).is_bpc).toBeUndefined()
+  })
+})
+
+describe('search text bounds', () => {
+  const ROCKET = '\u{1F680}' // one code point, two UTF-16 units
+  const COMBINED = 'e\u0301' // two code points, one grapheme
+  const TOO_LONG = 'Search must be 100 characters or fewer.'
+
+  it.each([
+    { label: 'absent text', value: undefined, text: undefined, error: undefined },
+    { label: 'an empty string', value: '', text: undefined, error: undefined },
+    { label: 'only whitespace', value: '   ', text: undefined, error: undefined },
+    { label: 'two characters', value: 'ab', text: undefined, error: undefined },
+    { label: 'three characters', value: 'abc', text: 'abc', error: undefined },
+    { label: 'two astral characters (four UTF-16 units)', value: ROCKET.repeat(2), text: undefined, error: undefined },
+    { label: 'three astral characters', value: ROCKET.repeat(3), text: ROCKET.repeat(3), error: undefined },
+    { label: 'one combining pair', value: COMBINED, text: undefined, error: undefined },
+    { label: 'two combining pairs, not normalized', value: COMBINED.repeat(2), text: COMBINED.repeat(2), error: undefined },
+    { label: '100 characters', value: 'a'.repeat(100), text: 'a'.repeat(100), error: undefined },
+    { label: '100 characters inside padding', value: `  ${'a'.repeat(100)}  `, text: 'a'.repeat(100), error: undefined },
+    { label: '101 characters', value: 'a'.repeat(101), text: 'a'.repeat(101), error: TOO_LONG },
+    { label: '100 astral characters', value: ROCKET.repeat(100), text: ROCKET.repeat(100), error: undefined },
+    { label: '101 astral characters', value: ROCKET.repeat(101), text: ROCKET.repeat(101), error: TOO_LONG },
+    { label: '51 combining pairs (102 code points)', value: COMBINED.repeat(51), text: COMBINED.repeat(51), error: TOO_LONG },
+  ])('reads $label', ({ value, text, error }) => {
+    expect(searchText(value)).toEqual({ text, error })
+  })
+
+  it('counts the minimum in code points, as the server does', () => {
+    // Four UTF-16 units pass a `.length` gate and then 422.
+    expect(toApiQuery(parseContractSearch({ search: ROCKET.repeat(2) })).search).toBeUndefined()
+    expect(toApiQuery(parseContractSearch({ search: ROCKET.repeat(3) })).search).toBe(ROCKET.repeat(3))
+  })
+
+  it('keeps over-long text whole in the URL state and in the serialized query', () => {
+    // Dropping it here would ask for every contract the other filters allow.
+    const raw = ` ${'a'.repeat(101)} `
+    const parsed = parseContractSearch({ search: raw })
+    expect(parsed.search).toBe(raw)
+    expect(toApiQuery(parsed).search).toBe('a'.repeat(101))
   })
 })

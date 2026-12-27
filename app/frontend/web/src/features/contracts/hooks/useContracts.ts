@@ -6,11 +6,12 @@ import {
   hasEnrichmentDependentFilters,
   isItemLessSelection,
   requiresOfferedItem,
+  searchText,
   toApiQuery,
   type ContractSearch,
 } from '../filters'
 import { useDebouncedValue } from '../../../lib/useDebouncedValue'
-import { useTaxonomy } from './useTaxonomy'
+import { isItemSurfaceReady, useTaxonomy } from './useTaxonomy'
 
 // Long enough to bridge keystrokes, short enough that the pause before results
 // reads as responsiveness rather than loss. Only the search text is debounced:
@@ -70,6 +71,14 @@ export function useContracts(search: ContractSearch) {
   const [lastSettled, setLastSettled] = useState(search)
   if (searchTextSettled && !sameSearch(lastSettled, search)) setLastSettled(search)
   const effectiveSearch = searchTextSettled ? search : lastSettled
+  // Text the server would reject makes no request. Both the live and the
+  // effective text have to pass: the live one closes the gate the moment it
+  // goes over the limit, while the query still holds the last valid text, and
+  // the effective one keeps it closed after a correction until the corrected
+  // text settles into the query.
+  const searchError = searchText(search.search).error
+  const blockedReason = searchError ?? searchText(effectiveSearch.search).error
+  const isSearchBlocked = blockedReason !== undefined
   const query = toApiQuery(effectiveSearch)
   const segment = activeSegment(effectiveSearch)
   const enrichmentFiltered = hasEnrichmentDependentFilters(effectiveSearch)
@@ -97,11 +106,13 @@ export function useContracts(search: ContractSearch) {
   // With `enabled` in front of it that cost is gone: nothing is fetched until
   // readiness is known, so the key never moves from unknown to known.
   const taxonomy = useTaxonomy()
-  const itemSurfaceReady = taxonomy.data?.coverage === 'complete'
+  const itemSurfaceReady = isItemSurfaceReady(taxonomy)
   const readinessKnown = !taxonomy.isPending
-  return useQuery({
+  const contracts = useQuery({
     queryKey: ['contracts', 'list', query, itemSurfaceReady],
     queryFn: async () => {
+      // A manual refetch() runs this function without consulting `enabled`.
+      if (blockedReason !== undefined) throw new Error(blockedReason)
       const { data, response } = await api.GET('/contracts/', { params: { query } })
       if (data === undefined) throw new ApiError(response.status)
       // Everything describing these rows is captured HERE, at fetch time, so it
@@ -124,7 +135,14 @@ export function useContracts(search: ContractSearch) {
     },
     // Nothing is fetched until the corpus's readiness is known, so the value
     // captured above is always a real answer rather than a not-yet.
-    enabled: readinessKnown,
+    enabled: readinessKnown && !isSearchBlocked,
     placeholderData: keepPreviousData,
   })
+  return {
+    ...contracts,
+    /** Why the text in the search field cannot be searched, when it cannot be. */
+    searchError,
+    /** No list request may be made, so nothing fetched earlier answers the current search. */
+    isSearchBlocked,
+  }
 }

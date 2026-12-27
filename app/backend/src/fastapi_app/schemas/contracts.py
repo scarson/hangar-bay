@@ -1,10 +1,36 @@
 from datetime import datetime
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Annotated, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from .common import PaginatedResponse
+
+# The widths of PostgreSQL's INTEGER and BIGINT. A request value beyond the column it
+# is compared with fails in the driver, as a server error, unless the schema rejects it.
+INTEGER_MAX = 2**31 - 1
+BIGINT_MAX = 2**63 - 1
+
+IntegerColumnValue = Annotated[int, Field(ge=-INTEGER_MAX - 1, le=INTEGER_MAX)]
+BigIntegerColumnValue = Annotated[int, Field(ge=-BIGINT_MAX - 1, le=BIGINT_MAX)]
+
+MAX_PAGE_SIZE = 100
+# The last page whose row offset is still a BIGINT at the largest page size.
+MAX_PAGE = BIGINT_MAX // MAX_PAGE_SIZE + 1
+
+
+def require_storable(value: str) -> str:
+    """PostgreSQL text cannot hold U+0000, not even as a bound search term, nor half of a
+    surrogate pair, which JSON can escape but UTF-8 cannot encode. Pydantic refuses the second
+    by itself only for a string with no validator like this one attached."""
+    if "\x00" in value:
+        raise ValueError("must not contain NUL characters")
+    if any("\ud800" <= character <= "\udfff" for character in value):
+        raise ValueError("must be valid Unicode text")
+    return value
+
+
+StorableText = Annotated[str, AfterValidator(require_storable)]
 
 
 class ContractItemSchema(BaseModel):
@@ -143,6 +169,10 @@ class ContractListItemSchema(BaseModel):
     composition: Optional[CompositionSummary] = None
     # NULL unless the contract offers at least one blueprint copy.
     blueprint_summary: Optional[BlueprintSummary] = None
+    # Item rows the issuer asks for on top of the price, kept apart from composition,
+    # which counts the offered side only (Criterion 6.3). NULL when no item rows are
+    # held for the contract: 0 claims nothing is requested, and that needs evidence.
+    requested_item_row_count: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -348,7 +378,7 @@ class ContractFilters(BaseModel):
     """
 
     # Text search
-    search: Optional[str] = Field(
+    search: Optional[StorableText] = Field(
         default=None,
         min_length=3,
         # Bounded: the box carries ship and contract names, and without a
@@ -374,6 +404,7 @@ class ContractFilters(BaseModel):
     min_runs: Optional[int] = Field(
         default=None,
         ge=-1,
+        le=INTEGER_MAX,
         description=(
             "Minimum runs for BPCs. Matches contracts with at least one offered "
             "item satisfying every bound in this family."
@@ -382,6 +413,7 @@ class ContractFilters(BaseModel):
     max_runs: Optional[int] = Field(
         default=None,
         ge=-1,
+        le=INTEGER_MAX,
         description=(
             "Maximum runs for BPCs. Matches contracts with at least one offered "
             "item satisfying every bound in this family."
@@ -390,6 +422,7 @@ class ContractFilters(BaseModel):
     min_me: Optional[int] = Field(
         default=None,
         ge=0,
+        le=INTEGER_MAX,
         description=(
             "Minimum Material Efficiency for BPCs. Matches contracts with at least "
             "one offered item satisfying every bound in this family."
@@ -398,6 +431,7 @@ class ContractFilters(BaseModel):
     max_me: Optional[int] = Field(
         default=None,
         ge=0,
+        le=INTEGER_MAX,
         description=(
             "Maximum Material Efficiency for BPCs. Matches contracts with at least "
             "one offered item satisfying every bound in this family."
@@ -406,6 +440,7 @@ class ContractFilters(BaseModel):
     min_te: Optional[int] = Field(
         default=None,
         ge=0,
+        le=INTEGER_MAX,
         description=(
             "Minimum Time Efficiency for BPCs. Matches contracts with at least one "
             "offered item satisfying every bound in this family."
@@ -414,6 +449,7 @@ class ContractFilters(BaseModel):
     max_te: Optional[int] = Field(
         default=None,
         ge=0,
+        le=INTEGER_MAX,
         description=(
             "Maximum Time Efficiency for BPCs. Matches contracts with at least one "
             "offered item satisfying every bound in this family."
@@ -421,7 +457,7 @@ class ContractFilters(BaseModel):
     )
     # ID lists — bound as repeated query params via Annotated[ContractFilters, Query()]
     # in the endpoint (see pitfall FASTAPI-1: bare Depends() sends lists to the GET body).
-    region_ids: Optional[List[int]] = Field(
+    region_ids: Optional[List[IntegerColumnValue]] = Field(
         default=None, description="List of region IDs to filter by."
     )
     # NOTE: system_ids has PARTIAL coverage. Ingestion resolves start locations through
@@ -431,7 +467,7 @@ class ContractFilters(BaseModel):
     # Forge's contracts, but that ratio is a property of THIS region — structure-based
     # trade dominates null/lowsec, so the unresolvable share rises sharply with coverage.
     # The list response's unknown_system_excluded field publishes the residual per query.
-    system_ids: Optional[List[int]] = Field(
+    system_ids: Optional[List[IntegerColumnValue]] = Field(
         default=None,
         description=(
             "List of solar system IDs to filter by. Partial coverage: contracts in NPC "
@@ -440,10 +476,10 @@ class ContractFilters(BaseModel):
             "how many results were dropped for that reason."
         ),
     )
-    station_ids: Optional[List[int]] = Field(
+    station_ids: Optional[List[BigIntegerColumnValue]] = Field(
         default=None, description="List of station IDs to filter by."
     )
-    type_ids: Optional[List[int]] = Field(
+    type_ids: Optional[List[IntegerColumnValue]] = Field(
         default=None, description="List of ship type IDs to filter by."
     )
     contract_type: Optional[List[ContractType]] = Field(
@@ -452,14 +488,14 @@ class ContractFilters(BaseModel):
     # Taxonomy. One family, not two: a group belongs to a category, so both
     # predicates land on the SAME offered item (§3.1), which is also the only
     # pairing the cascading category -> group filter rail can produce.
-    category_id: Optional[List[int]] = Field(
+    category_id: Optional[List[IntegerColumnValue]] = Field(
         default=None,
         description=(
             "Dogma category ids; matches contracts with at least one offered "
             "item in any of them."
         ),
     )
-    group_id: Optional[List[int]] = Field(
+    group_id: Optional[List[IntegerColumnValue]] = Field(
         default=None,
         description=(
             "Dogma group ids, scoped within category_id when both are set (same "
@@ -475,8 +511,15 @@ class ContractFilters(BaseModel):
         description="Filter for contracts flagged as ship contracts (contract-level flag).",
     )
     # Pagination
-    page: int = Field(default=1, ge=1, description="Page number.")
-    size: int = Field(default=50, ge=1, le=100, description="Number of items per page.")
+    page: int = Field(
+        default=1,
+        ge=1,
+        le=MAX_PAGE,
+        description="Page number.",
+    )
+    size: int = Field(
+        default=50, ge=1, le=MAX_PAGE_SIZE, description="Number of items per page."
+    )
     # Sorting
     sort_by: SortableContractFields = Field(
         default=SortableContractFields.date_issued, description="Field to sort by."

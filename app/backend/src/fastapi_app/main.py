@@ -19,11 +19,13 @@ from .core.scheduler import (
     add_discord_delivery_job,
     add_watchlist_matcher_job,
     create_scheduler,
+    stop_scheduler,
 )
 from .core.logging import setup_logging, RequestIDMiddleware
 from .core.token_cipher import is_token_cipher_configured
 from .db import async_engine, Base
 from .core.esi_client_class import ESIClient  # For manual ESI client creation
+from .core.esi_governor import EsiGovernor
 from .services.background_aggregation import ContractAggregationService  # For manual service creation
 from .services.watchlist_matcher import WatchlistMatcherService
 from .services.discord_delivery import DiscordDeliveryService
@@ -59,7 +61,10 @@ async def lifespan(app: FastAPI):
 
     # Initialize and start the scheduler
     scheduler = create_scheduler(app, settings)
-    esi_client = ESIClient(settings=settings)
+    # One for the whole process: ESI counts the errors of ingestion and of user requests
+    # together, so both kinds of client must share what is known about them.
+    app.state.esi_governor = EsiGovernor()
+    esi_client = ESIClient(settings=settings, governor=app.state.esi_governor)
     aggregation_service = ContractAggregationService(
         esi_client=esi_client,
         settings=settings,
@@ -76,7 +81,7 @@ async def lifespan(app: FastAPI):
 
     # Shutdown logic
     if hasattr(app.state, "scheduler") and app.state.scheduler.running:
-        app.state.scheduler.shutdown()
+        await stop_scheduler(app.state.scheduler)
         logging.info("Scheduler has been shut down.")
     await close_http_client(app)
     await close_cache(app)
@@ -118,12 +123,15 @@ async def generic_exception_handler(request: Request, exc: Exception):
 
 
 def _json_safe(value):
-    """Coerce non-finite floats (inf/-inf/nan) to their string form, recursing through dict/list
-    containers, so a payload is renderable by Starlette's allow_nan=False JSON encoder."""
+    """Coerce what Starlette's JSON encoder cannot render, recursing through dict/list containers:
+    non-finite floats (inf/-inf/nan) to their string form, and lone surrogates, which UTF-8 cannot
+    encode, to their escape sequence."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, dict):
-        return {k: _json_safe(v) for k, v in value.items()}
+        return {_json_safe(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_json_safe(v) for v in value]
     return value
@@ -133,13 +141,14 @@ def _json_safe(value):
 async def validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    """Return the standard 422 body even when a rejected value is a non-finite float.
+    """Return the standard 422 body even when a rejected value cannot be rendered as JSON.
 
     Pydantic echoes the offending input in every error entry. A client sending the JSON number
     1e309 (which parses to inf) or a NaN token would otherwise crash Starlette's allow_nan=False
-    encoder while it renders the 422, surfacing a 500. Stringifying non-finite inputs keeps the
+    encoder while it renders the 422, surfacing a 500. So would text holding half of a surrogate
+    pair, which JSON can escape but UTF-8 cannot encode. Stringifying those inputs keeps the
     {"detail": [...]} shape valid JSON; behaviour is identical to FastAPI's default handler for
-    every finite input.
+    every other input.
     """
     return JSONResponse(
         status_code=422, content={"detail": _json_safe(jsonable_encoder(exc.errors()))}

@@ -6,12 +6,16 @@ import {
   MIN_SEARCH_LENGTH,
   hasOfferedItemFilters,
   isItemLessSelection,
+  searchText,
   type ContractSearch,
 } from '../filters'
 import { useItemSurfaceReady } from '../hooks/useTaxonomy'
 import { REGIONS } from '../regions'
 import { BlueprintFilter } from './BlueprintFilter'
 import { TaxonomyFilter } from './TaxonomyFilter'
+
+/** Lets the results area send the reader to the field it is asking them to correct. */
+export const SEARCH_FIELD_ID = 'contract-search'
 
 export function FilterRail({
   search,
@@ -24,6 +28,7 @@ export function FilterRail({
   onReset: () => void
 }) {
   const [regionQuery, setRegionQuery] = useState('')
+  const searchError = searchText(search.search).error
   const itemSurfaceReady = useItemSurfaceReady()
   // A courier, loan or unknown contract carries no offered items. That does not
   // make the item-level controls dead — their parameters still travel and still
@@ -61,15 +66,25 @@ export function FilterRail({
         <label className="flex flex-col gap-1.5">
           <span className="text-label">Search</span>
           <Input
+            id={SEARCH_FIELD_ID}
             type="search"
             placeholder="Ship or contract name…"
+            aria-invalid={searchError !== undefined ? true : undefined}
+            aria-describedby="contract-search-help"
             value={search.search ?? ''}
             onChange={(event) =>
               onUpdate({ search: event.target.value || undefined }, { replace: true })
             }
           />
         </label>
-        <p className="mt-1 text-xs text-ink-faint">Searches from {MIN_SEARCH_LENGTH} characters</p>
+        {/* Plain description, not an alert: the results area announces the same
+            problem, and it is the part still visible when this rail is collapsed. */}
+        <p
+          id="contract-search-help"
+          className={`mt-1 text-xs ${searchError !== undefined ? 'text-danger' : 'text-ink-faint'}`}
+        >
+          {searchError ?? `Searches from ${MIN_SEARCH_LENGTH} characters`}
+        </p>
       </div>
 
       <fieldset className="flex flex-col gap-1" aria-describedby={itemLess ? 'show-scope' : undefined}>

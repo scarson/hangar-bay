@@ -1,7 +1,7 @@
 # ABOUTME: Pydantic schemas for M3 saved searches — the extra="forbid" search_parameters model + CRUD request/response shapes.
 # ABOUTME: search_parameters mirrors the frontend ContractSearch minus page; unknown keys are rejected at the boundary.
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
 from pydantic import (
     BaseModel,
@@ -13,20 +13,34 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import ContractType, SortableContractFields, SortDirection
+from .contracts import (
+    INTEGER_MAX,
+    MAX_PAGE,
+    MAX_PAGE_SIZE,
+    ContractType,
+    SortableContractFields,
+    SortDirection,
+    StorableText,
+    require_storable,
+)
 
 # Upper bound for ISK price fields: 1e15, far above any real EVE price and well inside the
 # NUMERIC(20,2) storage width, so a schema-valid price can never fail numeric persistence.
 # Paired with allow_inf_nan=False so inf/NaN can't slip past the ge/le comparisons.
 PRICE_CEILING = 1_000_000_000_000_000
 
+# An id that fits the INTEGER columns it is compared with or stored in.
+IntegerId = Annotated[PositiveInt, Field(le=INTEGER_MAX)]
+
 
 class SavedSearchParameters(BaseModel):
     """Server-side validation model for a saved search's stored filter blob. Mirrors the
     frontend ContractSearch shape minus `page`; extra="forbid" rejects the wire-only
     `is_ship_contract`, `page`, and arbitrary junk (design §4.5). The type, taxonomy, and
-    blueprint-attribute filters are held here because the contracts query honours them; their
-    bounds match ContractFilters so a saved blob can never replay into a 422."""
+    blueprint-attribute filters are held here because the contracts query honours them, and their
+    lower bounds match ContractFilters. Its upper bounds, and its ban on NUL in `search`, are
+    absent here because this model also reads stored rows; SavedSearchCreateParameters applies
+    them to what may be written."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -51,16 +65,34 @@ class SavedSearchParameters(BaseModel):
     sort_direction: SortDirection = Field(default=SortDirection.desc)
 
 
+class SavedSearchCreateParameters(SavedSearchParameters):
+    """What a creation request may hold: the stored shape plus ContractFilters' limits on text and
+    integers, so a search the contract list would reject is never saved. The limits live here
+    rather than on the stored model because that model validates every read: one row beyond them
+    would fail serialization and take its owner's whole list down with it (FASTAPI-3)."""
+
+    search: Optional[StorableText] = Field(default=None, min_length=3, max_length=100)
+    region_ids: Optional[List[IntegerId]] = Field(default=None)
+    category_id: Optional[List[IntegerId]] = Field(default=None)
+    group_id: Optional[List[IntegerId]] = Field(default=None)
+    min_runs: Optional[int] = Field(default=None, ge=-1, le=INTEGER_MAX)
+    max_runs: Optional[int] = Field(default=None, ge=-1, le=INTEGER_MAX)
+    min_me: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
+    max_me: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
+    min_te: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
+    max_te: Optional[int] = Field(default=None, ge=0, le=INTEGER_MAX)
+
+
 def _trimmed_nonempty_name(value: str) -> str:
     value = value.strip()
     if not value:
         raise ValueError("name must not be empty")
-    return value
+    return require_storable(value)
 
 
 class SavedSearchCreate(BaseModel):
     name: str = Field(..., max_length=100)
-    search_parameters: SavedSearchParameters
+    search_parameters: SavedSearchCreateParameters
 
     _trim_name = field_validator("name")(_trimmed_nonempty_name)
 
@@ -84,13 +116,13 @@ class SavedSearchSchema(BaseModel):
 class WatchlistItemCreate(BaseModel):
     """Add-watchlist body: exactly one of type_id / type_name, plus optional max_price / notes."""
 
-    type_id: Optional[int] = Field(default=None, gt=0)
-    type_name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    type_id: Optional[IntegerId] = Field(default=None)
+    type_name: Optional[StorableText] = Field(default=None, min_length=1, max_length=255)
     max_price: Optional[float] = Field(
         default=None, ge=0.01, le=PRICE_CEILING, allow_inf_nan=False,
         description="ISK; >= 0.01 when present.",
     )
-    notes: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[StorableText] = Field(default=None, max_length=500)
 
     @field_validator("type_name", "notes")
     @classmethod
@@ -111,7 +143,7 @@ class WatchlistItemUpdate(BaseModel):
     """Partial update: omitted field preserves, explicit JSON null clears (via model_fields_set)."""
 
     max_price: Optional[float] = Field(default=None, ge=0.01, le=PRICE_CEILING, allow_inf_nan=False)
-    notes: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[StorableText] = Field(default=None, max_length=500)
 
 
 class WatchlistItemSchema(BaseModel):
@@ -169,5 +201,5 @@ class NotificationFilters(BaseModel):
     """Query-param model for GET /me/notifications/ — bind with Annotated[..., Query()] (FASTAPI-1)."""
 
     is_read: Optional[bool] = Field(default=None)
-    page: int = Field(default=1, ge=1)
-    size: int = Field(default=50, ge=1, le=100)
+    page: int = Field(default=1, ge=1, le=MAX_PAGE)
+    size: int = Field(default=50, ge=1, le=MAX_PAGE_SIZE)

@@ -26,6 +26,7 @@ import pytest_asyncio
 from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from datetime import datetime, timedelta, timezone
 from fastapi_app.models.contracts import Contract, ContractItem
@@ -36,7 +37,13 @@ from fastapi_app.schemas.contracts import (
     SortDirection,
 )
 import fastapi_app.services.contract_service as contract_service
-from fastapi_app.services.contract_service import get_contracts
+from fastapi_app.services.contract_service import (
+    _TITLE_WHITESPACE,
+    _offered_items,
+    _primary_label,
+    _primary_label_sort_key,
+    get_contracts,
+)
 
 # Mark all tests in this file as asyncio
 pytestmark = pytest.mark.asyncio
@@ -546,7 +553,7 @@ async def test_joined_pagination_tiebreaks_equal_sort_keys_by_contract_id(
     """Equal sort keys under the item join split deterministically on contract_id ASC.
 
     SQLA-1 net: 930001 carries TWO matching items, so the joined row count (3) exceeds the
-    contract count (2). Every item shares one type_name, so the aggregate sort key ties and
+    contract count (2). Every item shares one type_name, so the headline sort key ties and
     930001's second row lands at offset 1 — paginating the joined rows directly repeats
     930001 on page 2 and drops 930002 entirely. This is the assertion that bites: merging
     the joined fetch path into the simple one turns page 2 into [930001]. The pages are
@@ -558,8 +565,8 @@ async def test_joined_pagination_tiebreaks_equal_sort_keys_by_contract_id(
     GroupAggregate that is already sorted by contract_id, so tied keys emerge ascending
     whether or not the tiebreaker is present and its removal is unobservable here. The
     tiebreaker matters at scale, where a HashAggregate emits groups in arbitrary order; it
-    is covered behaviorally by test_pagination_sorted_by_ship_name_no_duplicates in
-    tests/api/test_contract_filters.py, whose larger row set does reach that plan.
+    is covered behaviorally by test_a_new_sort_survives_the_grouped_joined_pagination_path
+    in tests/api/test_contract_filters.py, whose tied rows come out of order without it.
     """
     ship_name = "Tiebreakship"
 
@@ -1376,3 +1383,144 @@ async def test_a_region_whose_rows_are_all_unstamped_still_counts_as_covered(
         OBSERVED_REGION_UNSTAMPED,
     ]
     assert result.coverage.as_of == stamped
+
+
+# --- The Name sort's SQL headline against the displayed one -----------------
+#
+# _primary_label_sort_key restates _primary_label in SQL. Each case is held to a literal
+# as well as to the Python function, so the two cannot drift together unnoticed.
+
+
+def _label_contract(contract_id: int, **overrides) -> Contract:
+    now = datetime.now(timezone.utc)
+    fields = dict(
+        contract_id=contract_id, title="", price=1, collateral=0, status="outstanding",
+        type="item_exchange", issuer_id=1, issuer_corporation_id=1, for_corporation=False,
+        date_issued=now, date_expired=now + timedelta(days=7),
+    )
+    fields.update(overrides)
+    return Contract(**fields)
+
+
+def _label_item(record_id: int, type_name: str | None, category: str | None = "module", **overrides):
+    fields = dict(
+        record_id=record_id, type_id=1, type_name=type_name, category=category, quantity=1,
+        is_included=True, is_singleton=False,
+    )
+    fields.update(overrides)
+    return ContractItem(**fields)
+
+
+async def _sort_keys(db_session: AsyncSession) -> dict[int, str]:
+    rows = await db_session.execute(select(Contract.contract_id, _primary_label_sort_key()))
+    return dict(rows.tuples().all())
+
+
+async def test_primary_label_sort_key_matches_displayed_headline(db_session: AsyncSession):
+    """One corpus, one contract per branch of the headline rule."""
+    huge_id = 2**63 - 1
+    cases = [
+        ("requested ship is no headline", "Offered Module", {}, [
+            _label_item(1, "Requested Ship", "ship", is_included=False),
+            _label_item(2, "Offered Module"),
+        ]),
+        ("ship outranks an earlier module", "Rokh", {}, [
+            _label_item(11, "Adaptive Module"), _label_item(12, "Rokh", "ship"),
+        ]),
+        ("first-recorded ship, not first by name", "Zealot", {}, [
+            _label_item(22, "Atron", "ship"), _label_item(21, "Zealot", "ship"),
+        ]),
+        ("first-recorded module, not first by name", "Zulu Module", {}, [
+            _label_item(32, "Alpha Module"), _label_item(31, "Zulu Module"),
+        ]),
+        ("unnamed ships yield to a named module", "Named Module", {}, [
+            _label_item(41, None, "ship"), _label_item(42, "", "ship"),
+            _label_item(43, "Named Module"),
+        ]),
+        ("no item has a name", "Titled Lot", {"title": "Titled Lot"}, [
+            _label_item(51, None, "ship"), _label_item(52, ""),
+        ]),
+        ("only requested items", "Wanted Lot", {"title": "Wanted Lot"}, [
+            _label_item(61, "Requested Ship", "ship", is_included=False),
+        ]),
+        ("the category word decides, exactly", "First Module", {}, [
+            _label_item(71, "First Module", None, category_id=6),
+            _label_item(72, "Capitalized Category", "Ship", category_id=6),
+        ]),
+        ("the category word outranks its id", "Worded Ship", {}, [
+            _label_item(81, "Numbered Ship", "module", category_id=6),
+            _label_item(82, "Worded Ship", "ship", category_id=7),
+        ]),
+        ("item names are not trimmed", "  Padded Name  ", {"title": "Unused"}, [
+            _label_item(91, "  Padded Name  "),
+        ]),
+        ("a whitespace item name is a name", "   ", {"title": "Unused"}, [
+            _label_item(101, "   "),
+        ]),
+        ("case and accents survive", "\u00c9lan mIxEd \u8239", {}, [
+            _label_item(111, "\u00c9lan mIxEd \u8239", "ship"),
+        ]),
+        ("title is trimmed outside only", "Two  words", {"title": " \t Two  words \n"}, []),
+        ("titled courier", "Haul this", {
+            "type": "courier", "title": "Haul this", "end_location_name": "Jita"}, []),
+        ("courier with a destination", "Courier to Jita", {
+            "type": "courier", "end_location_name": "Jita"}, []),
+        ("courier with a whitespace destination", "Courier to   ", {
+            "type": "courier", "title": "   ", "end_location_name": "  "}, []),
+        ("courier with an empty destination", "Courier", {
+            "type": "courier", "title": None, "end_location_name": ""}, []),
+        ("courier with no destination", "Courier", {
+            "type": "courier", "end_location_name": None}, []),
+        ("null title", "Contract 119", {"title": None}, []),
+        ("empty title", "Contract 120", {"title": ""}, []),
+        ("whitespace title", "Contract 121", {"title": " \u3000\t"}, []),
+        ("loan with a destination", "Contract 122", {
+            "type": "loan", "end_location_name": "Jita"}, []),
+        ("type outside the enum", "Contract 123", {"type": "barter"}, []),
+        ("largest id", f"Contract {huge_id}", {"contract_id": huge_id}, []),
+    ]
+    literal = {}
+    for contract_id, (label, headline, fields, items) in enumerate(cases, start=101):
+        fields = {"contract_id": contract_id, "items": items, **fields}
+        db_session.add(_label_contract(**fields))
+        literal[fields["contract_id"]] = (label, headline)
+    await db_session.flush()
+
+    keys = await _sort_keys(db_session)
+    stored = await db_session.execute(
+        select(Contract).options(selectinload(Contract.items))
+        .execution_options(populate_existing=True)
+    )
+    displayed = {
+        contract.contract_id: _primary_label(contract, _offered_items(contract))
+        for contract in stored.scalars()
+    }
+
+    assert {cid: (literal[cid][0], key) for cid, key in keys.items()} == literal
+    assert {cid: (literal[cid][0], text) for cid, text in displayed.items()} == literal
+
+
+async def test_primary_label_sort_key_matches_python_title_whitespace(db_session: AsyncSession):
+    """The trimmed set is exactly what str.strip() strips, and PostgreSQL trims all of it.
+
+    U+200B and U+FEFF look blank and are not whitespace to Python, so a title of nothing
+    else still headlines its contract.
+    """
+    stripped = [chr(point) for point in range(0x110000) if chr(point).isspace()]
+    assert len(stripped) == 29
+    assert sorted(_TITLE_WHITESPACE) == stripped
+
+    expected = {}
+    for index, character in enumerate(stripped + ["\u200b", "\ufeff"]):
+        kept = "" if character in stripped else character
+        for contract_id, title, headline in (
+            (1000 + index, f"{character}Alpha{character}", f"{kept}Alpha{kept}"),
+            (2000 + index, character, kept or f"Contract {2000 + index}"),
+            (3000 + index, f"Al{character}pha", f"Al{character}pha"),
+        ):
+            db_session.add(_label_contract(contract_id, title=title))
+            expected[contract_id] = headline
+            assert (title.strip() or f"Contract {contract_id}") == headline
+    await db_session.flush()
+
+    assert await _sort_keys(db_session) == expected
