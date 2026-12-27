@@ -96,3 +96,12 @@ class SellOrderBook:
 
     def prices(self) -> dict[int, SellPrices]:
         return {type_id: orders.prices() for type_id, orders in self._orders_by_type.items()}
+
+
+def levels_for_storage(levels: Iterable[PriceLevel]) -> list[list[Any]]:
+    """Levels as JSON holds them. Prices become strings, since a JSON number is read as a float."""
+    return [[str(price), units] for price, units in levels]
+
+
+def levels_from_storage(stored: Iterable[Sequence[Any]]) -> list[PriceLevel]:
+    return [(Decimal(price), units) for price, units in stored]
