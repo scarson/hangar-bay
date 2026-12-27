@@ -72,7 +72,7 @@ The webhook URL is both a **credential** (anyone holding it can post to the chan
 | **Token in logs** | **Live today:** httpx logs every request URL at INFO, our production level; confirmed locally. Two layers: a filter that drops httpx's Discord lines, and a formatter that redacts the token after `/webhooks/{id}/`, and in the bare stored form `{id}/{token}`, from every rendered line, tracebacks included. Both forms are also recognised with percent-encoded slashes, however many times they were encoded: a webhook URL pasted into the contract search box is logged as a query string. It must also wrap uvicorn's own handlers: they bypass the root logger, and our catch-all exception handler logs through them |
 | **Token in exceptions** | `HTTPStatusError` puts the URL in its message; `Request` does in its repr. The sender never calls `raise_for_status`, catches everything, and returns an outcome with no exception attached |
 | **Token in API responses** | No response model has the URL. **Also live:** our 422 handler echoes the request body, so a mistyped field name returns the pasted URL; confirmed locally. The webhook routes keep only `type`, `loc` and `msg` of each validation error |
-| **Token in the browser** | Input is cleared on success and never prefilled; the URL is not put in a query key, storage or route |
+| **Token in the browser** | Input is cleared on success and never prefilled; the URL is not put in a query key, the mutation cache, React state, storage or route |
 | **Our contact email reaching Discord** | `ESI_USER_AGENT` contains one and the shared HTTP client sends it. Discord gets its own client and user agent |
 | **Mention, link and markdown injection** | `allowed_mentions: {"parse": []}` on every message, no contract title (Decision 2), and hull and location names are escaped (§8) |
 | **Test endpoint used to check stolen tokens or burn our IP reputation** | 5 test posts per user per 10 minutes and 60 across all users, saves and tests combined, counted before the request. A user over their own limit does not use up the shared one. About a dozen accounts could use up the shared allowance; that blocks new saves for a while, never deliveries |
@@ -248,8 +248,8 @@ There is no account page. Alert settings live on the Notifications page, so a "D
 | Disabled | The reason in plain words, **Re-enable**, **Replace**, **Remove** |
 | Alerts checkbox off | A note that nothing is sent while watchlist alerts are off |
 
-- The field is `type="password"` with `autocomplete="off"`, because EVE players stream their screens.
-- Errors use `aria-invalid` and `aria-describedby`, and focus returns to the field. Success goes to the page's polite live region. Remove uses the existing two-step confirm button.
+- The field is masked, because EVE players stream their screens. It is a text field masked with `-webkit-text-security: disc`, because browsers offer to save what a password field holds; where `CSS.supports` says the browser cannot do that, it is `type="password"`. `autocomplete="off"` also keeps a text field's value out of the session a browser saves to disk. Accepted cost: assistive technology gets the real characters, not bullets, so a screen reader may read them aloud.
+- Errors use `aria-describedby`, and focus returns to the field. `aria-invalid` is set only when the save was refused with a 400: an outage or our own limit does not make the URL wrong. Success goes to the page's polite live region. Remove uses the existing two-step confirm button.
 - Buttons are disabled while a request is running; a save can take 5 s.
 
 ## 10. Operating it

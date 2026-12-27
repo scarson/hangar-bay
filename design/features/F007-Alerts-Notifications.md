@@ -2,7 +2,7 @@
 
 **Feature ID:** F007
 **Creation Date:** 2025-06-05
-**Last Updated:** 2025-06-06
+**Last Updated:** 2026-12-22
 **Status:** Draft
 
 ## 0. Authoritative ESI & EVE SSO References (Required Reading for ESI/SSO Integration)
@@ -24,6 +24,7 @@
 *   Story 2: (Future Enhancement) As a logged-in user with saved searches (F005), I want to be optionally notified when new contracts matching a saved search appear, so I can stay updated on specific market segments.
 *   Story 3: As a logged-in user, I want to be able to configure how I receive notifications (in-app notifications are the primary method for MVP; email notifications are a future enhancement), so I can choose my preferred method.
 *   Story 4: As a logged-in user, I want to view a list of my recent notifications within the application, so I can catch up on alerts I might have missed.
+*   Story 5: As a logged-in user, I want new watchlist matches posted to a Discord channel I choose, so I hear about them without having the site open. Behaviour, API, failure handling and threat model are in the [Discord alert delivery design](../../docs/superpowers/specs/2026-12-22-discord-alert-delivery-design.md), which is authoritative; the criteria below are a summary.
 
 ## 3. Acceptance Criteria (Required)
 *   **Story 1 Criteria:**
@@ -43,6 +44,13 @@
     *   Criterion 4.1: An in-app notification center lists recent alerts for the user.
     *   Criterion 4.2: Users can mark notifications as read or dismiss them.
     *   Criterion 4.3: Notifications link to the relevant contract (F003) or search results (F002).
+*   **Story 5 Criteria:**
+    *   Criterion 5.1: On the Notifications page, a user can save one Discord webhook URL, test it, replace it and remove it. Saving succeeds only if Discord accepts a test message.
+    *   Criterion 5.2: Matches found after the webhook was saved are posted to it. Earlier notifications are not.
+    *   Criterion 5.3: The in-app list stays the complete record, whether or not Discord delivery works.
+    *   Criterion 5.4: A webhook that Discord reports as gone is disabled, and the page says why and how to turn it back on. An outage never disables one.
+    *   Criterion 5.5: The saved URL is never shown again, in the page or in any API response.
+    *   Criterion 5.6: Nothing is offered or sent while `DISCORD_DELIVERY_ENABLED` is false, which is the default. A saved webhook can still be removed.
 
 ## 4. Scope (Required)
 ### 4.1. In Scope
@@ -52,9 +60,11 @@
 *   In-app notification display system (e.g., a bell icon with a dropdown list).
 *   User settings to manage notification preferences (at least on/off for types of alerts).
 *   Storing and retrieving user notifications.
+*   Posting watchlist matches to a Discord channel through a webhook the user supplies.
 ### 4.2. Out of Scope
 *   Email notifications (Deferred post-MVP. Adds complexity of email service integration, templates, unsubscribe management).
 *   Push notifications to mobile/desktop (V_Future).
+*   Discord bots, direct messages, forum channels and threads, and more than one webhook per user.
 *   Highly customizable notification conditions beyond watchlist price and new saved search results.
 *   Real-time, instant notifications (notifications are generated based on periodic checks).
 
