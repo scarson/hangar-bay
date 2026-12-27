@@ -87,7 +87,13 @@ afterEach(() => vi.unstubAllGlobals())
 
 describe('accessibility (axe)', () => {
   it('contract list view has no violations', async () => {
-    stubFetch(anonymousMe(() => jsonResponse(listPage([ROW]))))
+    const requestsItems = {
+      ...ROW,
+      contract_id: 102,
+      primary_label: 'Orca',
+      requested_item_row_count: 1,
+    }
+    stubFetch(anonymousMe(() => jsonResponse(listPage([ROW, requestsItems]))))
     const { container } = renderApp('/contracts')
     await screen.findByText('Tristan')
 
