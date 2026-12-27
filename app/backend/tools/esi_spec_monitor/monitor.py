@@ -48,11 +48,9 @@ COMPATIBILITY_DATES_URL = "https://esi.evetech.net/meta/compatibility-dates"
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "snapshot.json"
 
 # ESI's best practices ask for an agent that identifies the application and a way to
-# reach a human; CCP has publicly named generic agents as an offence.
-USER_AGENT = (
-    "hangar-bay-esi-spec-monitor/1.0 "
-    "(+https://github.com/scarson/hangar-bay; samuel.carson@gmail.com)"
-)
+# reach a human; CCP has publicly named generic agents as an offence. This file is public,
+# so the contact is the repository, where anyone can open an issue.
+USER_AGENT = "hangar-bay-esi-spec-monitor/1.0 (+https://github.com/scarson/hangar-bay)"
 
 PINNED_VIEW = "pinned"
 NEWEST_VIEW = "newest_compatibility_date"

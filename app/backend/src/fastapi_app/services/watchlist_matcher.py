@@ -57,7 +57,31 @@ class ConcurrencyLockError(Exception):
     """Raised when the watchlist-match lock cannot be acquired (another run holds it)."""
 
 
-def _render_message(type_name: str, contract_type: str, price, location: Optional[str]) -> str:
+def _requests_items():
+    """Correlated EXISTS: does this contract ask for items as well as its price?
+
+    An EXISTS rather than a second join to the items table, which would multiply the
+    match by the number of requested rows.
+    """
+    return (
+        select(ContractItem.record_id)
+        .where(
+            ContractItem.contract_id == Contract.contract_id,
+            ContractItem.is_included.is_(False),
+        )
+        .correlate(Contract)
+        .exists()
+    )
+
+
+def _render_message(
+    type_name: str,
+    contract_type: str,
+    price,
+    location: Optional[str],
+    *,
+    requests_items: bool,
+) -> str:
     # Price-honest: name the CONTRACT as the priced thing (bundle price), not the ship (design §4.4).
     # The fallback is defense in depth, not a live branch: the query gates on
     # ITEM_BEARING_CONTRACT_TYPES and the label table is asserted equal to it, so a type
@@ -70,6 +94,10 @@ def _render_message(type_name: str, contract_type: str, price, location: Optiona
     # unknown-price rendering the list surface uses, with no ISK suffix — a
     # dash is not an amount of ISK.
     priced = f"{price:,.0f} ISK" if price is not None else "—"
+    # The price is not the whole cost of a contract that also requests items: an Orca at
+    # 1 ISK plus 494 PLEX, reported as "priced 1 ISK", is a trap relayed as a bargain.
+    if requests_items:
+        priced += " plus requested items"
     return f"{type_name} available in {label} priced {priced} in {where}"
 
 
@@ -160,6 +188,7 @@ class WatchlistMatcherService:
                 Contract.price,
                 Contract.type,
                 Contract.start_location_name,
+                _requests_items().label("requests_items"),
             )
             .join(User, User.id == WatchlistItem.user_id)
             .join(ContractItem, ContractItem.type_id == WatchlistItem.type_id)
@@ -195,7 +224,13 @@ class WatchlistMatcherService:
             {
                 "user_id": r.user_id,
                 "type": "watchlist_match",
-                "message": _render_message(r.type_name, r.type, r.price, r.start_location_name),
+                "message": _render_message(
+                    r.type_name,
+                    r.type,
+                    r.price,
+                    r.start_location_name,
+                    requests_items=r.requests_items,
+                ),
                 "contract_id": r.contract_id,
                 "watch_type_id": r.type_id,
                 "price": r.price,
