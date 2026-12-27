@@ -1723,6 +1723,7 @@
             "anyOf": [
               {
                 "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
@@ -2721,6 +2722,7 @@
             "required": false,
             "schema": {
               "default": 1,
+              "maximum": 92233720368547759,
               "minimum": 1,
               "title": "Page",
               "type": "integer"
@@ -2810,6 +2812,8 @@
             "name": "notification_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Notification Id",
               "type": "integer"
             }
@@ -2969,6 +2973,8 @@
             "name": "search_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Search Id",
               "type": "integer"
             }
@@ -3022,6 +3028,8 @@
             "name": "search_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Search Id",
               "type": "integer"
             }
@@ -3218,6 +3226,8 @@
             "name": "item_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Item Id",
               "type": "integer"
             }
@@ -3271,6 +3281,8 @@
             "name": "item_id",
             "required": true,
             "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Item Id",
               "type": "integer"
             }

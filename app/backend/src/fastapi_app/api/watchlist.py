@@ -15,6 +15,7 @@ from ..schemas.account import (
 )
 from ..schemas.auth import ErrorDetail
 from ..services import watchlist_service
+from .path_ids import RowId
 
 router = APIRouter(prefix="/me/watchlist-items", tags=["Watchlist"])
 
@@ -58,7 +59,7 @@ async def list_watchlist_items(
     responses={**_AUTH, **_NOT_FOUND},
 )
 async def update_watchlist_item(
-    item_id: int,
+    item_id: RowId,
     payload: WatchlistItemUpdate,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -69,7 +70,7 @@ async def update_watchlist_item(
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT, responses={**_AUTH, **_NOT_FOUND})
 async def delete_watchlist_item(
-    item_id: int,
+    item_id: RowId,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
