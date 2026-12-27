@@ -70,6 +70,7 @@ async def run_watchlist_matcher_job(matcher_service):
         logger.info("Finished scheduled job: run_watchlist_matcher_job")
 
 
+@_awaited_on_shutdown
 async def run_discord_delivery_job(delivery_service):
     """Scheduler job entrypoint for Discord delivery; never propagates exceptions.
 
