@@ -72,7 +72,8 @@ class SellOrderBook:
     """Collects a region's orders page by page and keeps those selling at Jita 4-4.
 
     ESI rebuilds the list every few minutes, so an order can move to a later page while it
-    is being read and arrive twice. Order IDs already seen are ignored.
+    is being read and arrive twice. Order IDs already seen are ignored, and so are orders
+    with no units left, which would add a price that nothing can be bought at.
     """
 
     def __init__(self) -> None:
@@ -86,6 +87,8 @@ class SellOrderBook:
     def add_page(self, orders: Iterable[Mapping[str, Any]]) -> None:
         for order in orders:
             if order["is_buy_order"] or order["location_id"] != JITA_STATION_ID:
+                continue
+            if order["volume_remain"] < 1:
                 continue
             if order["order_id"] in self._seen_order_ids:
                 continue

@@ -84,6 +84,14 @@ def test_the_retained_depth_rounds_up_to_a_whole_unit():
     assert book_of(order(1, "100", 5))[RIFTER].levels == ((Decimal("100"), 2),)
 
 
+def test_an_order_with_nothing_left_to_buy_is_ignored():
+    """It would give its type a price that no unit can be bought at, or no price level at all."""
+    prices = book_of(order(1, "1", 0), order(2, "100", 4), order(3, "5", 0, type_id=TRITANIUM))
+    assert set(prices) == {RIFTER}
+    assert prices[RIFTER].levels == ((Decimal("100"), 1),)
+    assert prices[RIFTER].order_count == 1
+
+
 def test_types_are_kept_apart():
     prices = book_of(order(1, "100", 4), order(2, "5", 8, type_id=TRITANIUM))
     assert prices[RIFTER].levels == ((Decimal("100"), 1),)

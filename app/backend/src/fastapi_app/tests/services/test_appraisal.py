@@ -154,6 +154,21 @@ def test_rigs_on_a_ship_are_left_out_and_shown_separately():
     assert appraisal.reasons == ()
 
 
+@pytest.mark.parametrize(
+    "group_id",
+    [773, 774, 775, 776, 777, 778, 779, 781, 782, 786, 896, 904, 1232, 1233, 1234, 1308, 5140],
+)
+def test_every_group_esi_names_rig_is_left_out(group_id):
+    """All 17 groups named "Rig ..." in ESI's Module category on 2026-12-27."""
+    rig = item(RIG)
+    rig.group_id = group_id
+    appraisal = result(
+        contract(90), [item(HULL), rig], [price(HULL, (100, 50)), price(RIG, (25, 50))]
+    )
+    assert appraisal.item_value == Decimal(100)
+    assert appraisal.excluded_rig_rows == 1
+
+
 def test_rigs_without_a_ship_are_priced_like_anything_else():
     appraisal = result(contract(40), [item(RIG, 2)], [price(RIG, (25, 50))])
     assert appraisal.status == "complete"
@@ -192,6 +207,7 @@ def test_one_unpriced_rig_leaves_no_figure_with_rigs():
     assert appraisal.ask_to_value_with_rigs is None
     assert appraisal.items[unpriced.record_id].unit_price is None
     assert appraisal.items[unpriced.record_id].unpriced_reason == "rig_not_counted"
+    assert appraisal.items[unpriced.record_id].rejected_by == "no_jita_sell_orders"
 
 
 def test_a_partial_ship_has_no_figure_with_rigs_either():
@@ -374,6 +390,11 @@ def test_prices_never_loaded_differ_from_nobody_selling():
     assert missing.reasons == ("prices_missing",)
     assert missing.prices_as_of is None
     assert missing.items[unloaded.record_id].unpriced_reason == "prices_missing"
+    assert missing.items[unloaded.record_id].rejected_by is None
+    abyssal = item(MODULE, on_market=False)
+    assert result(contract(90), [abyssal], as_of=None).items[
+        abyssal.record_id
+    ].unpriced_reason == "not_on_market"
     unsold = result(contract(90), [item(HULL)], [price(MODULE, (5, 50))])
     assert unsold.reasons == ("no_jita_sell_orders",)
 
@@ -410,6 +431,7 @@ def test_items_that_may_be_incomplete_have_no_value(unfinished):
     assert appraisal.status == "none"
     assert appraisal.reasons == ("items_incomplete",)
     assert appraisal.item_value is None
+    assert (appraisal.priced_rows, appraisal.unpriced_rows) == (0, 1)
     assert appraisal.items[offered.record_id].unit_price is None
     assert appraisal.items[offered.record_id].unpriced_reason == "items_incomplete"
     assert_no_comparison(appraisal)

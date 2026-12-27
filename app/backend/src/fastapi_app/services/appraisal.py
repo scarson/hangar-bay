@@ -2,7 +2,7 @@
 # ABOUTME: The only place these rules exist. Pure: no database, no clock.
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -80,6 +80,9 @@ class ItemPrice:
 
     unit_price: Decimal | None
     unpriced_reason: Reason | None
+    # The rule of the design's §4.2 that refused the type a price, if one did. It differs
+    # from the reason shown for a rig that is left out and has no price either.
+    rejected_by: Reason | None = None
 
 
 @dataclass(frozen=True)
@@ -158,10 +161,11 @@ def appraise(
         (rigs if left_out else counted).append(item)
 
     item_prices = {
-        item.record_id: ItemPrice(costs[item.type_id].unit, costs[item.type_id].reason)
-        for item in counted
+        item.record_id: _item_price(costs[item.type_id]) for item in counted
     } | {
-        item.record_id: ItemPrice(costs[item.type_id].unit, Reason.RIG_NOT_COUNTED)
+        item.record_id: replace(
+            _item_price(costs[item.type_id]), unpriced_reason=Reason.RIG_NOT_COUNTED
+        )
         for item in rigs
     }
     item_reasons = [costs[item.type_id].reason for item in counted]
@@ -283,6 +287,11 @@ def _cost_of_type(
     ):
         return _TypeCost(reason=Reason.PRICE_DISPUTED)
     return _TypeCost(total=total, unit=total / quantity)
+
+
+def _item_price(cost: _TypeCost) -> ItemPrice:
+    rejected_by = None if cost.reason is Reason.PRICES_MISSING else cost.reason
+    return ItemPrice(cost.unit, cost.reason, rejected_by)
 
 
 def _total_cost(

@@ -201,7 +201,8 @@ async def test_a_later_refresh_replaces_every_row_and_drops_types_no_longer_sold
 
 @pytest.mark.asyncio
 async def test_a_refresh_of_more_types_than_one_statement_can_carry(world):
-    """asyncpg allows 32,767 parameters in a statement; six columns of 6,000 types exceed it."""
+    """asyncpg allows 32,767 parameters in a statement; six columns of 6,000 types exceed it
+    if they are ever sent as one VALUES list (TEST-11)."""
     types = range(1, 6001)
     world.pages = [[world.order(type_id, 10) for type_id in types]]
     world.averages = [{"type_id": 1, "average_price": 10}]
@@ -325,6 +326,43 @@ async def test_a_rate_limit_ends_the_read_at_once(world, status, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["averages", "page 2"])
+@pytest.mark.parametrize(
+    "error", [httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectTimeout]
+)
+async def test_a_dropped_connection_does_not_cost_the_whole_read(world, monkeypatch, name, error):
+    monkeypatch.setattr(refresh.asyncio, "sleep", AsyncMock())
+    world.sell({HULL: 100, MODULE: 7})
+    failures = iter([error("dropped"), error("dropped")])
+
+    def drop(requested):
+        if requested == name and (failure := next(failures, None)):
+            raise failure
+
+    world.before_answer = drop
+    assert (await world.run())["success"] is True
+    assert set(await world.stored()) == {HULL, MODULE}
+    assert world.requested.count(name) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_connection_dropped_three_times_discards_the_read(world, monkeypatch):
+    monkeypatch.setattr(refresh.asyncio, "sleep", AsyncMock())
+    world.sell({HULL: 100, MODULE: 7})
+
+    def drop(requested):
+        if requested == "page 2":
+            raise httpx.RemoteProtocolError("dropped")
+
+    world.before_answer = drop
+    event = await world.run()
+    assert event["success"] is False
+    assert event["error_message"] == "RemoteProtocolError: dropped"
+    assert world.requested == ["averages", "page 1", "page 2", "page 2", "page 2"]
+    assert await world.stored() == {}
+
+
+@pytest.mark.asyncio
 async def test_a_read_stops_in_time_for_the_next_one(world, monkeypatch):
     clock = Clock(monkeypatch)
     world.sell({HULL: 100, MODULE: 7, RIG: 50})
@@ -399,7 +437,8 @@ async def test_appraisal_coverage_of_live_ship_contracts_is_logged(world):
     assert coverage["live_ship_contracts"] == 5
     assert coverage["complete"] == 3
     assert coverage["comparable"] == 2
-    assert coverage["rejected_rows"] == {"blueprint": 1, "no_jita_sell_orders": 2}
+    # The rig is counted too, though it is left out of its ship's value.
+    assert coverage["rejected_rows"] == {"blueprint": 1, "no_jita_sell_orders": 3}
 
 
 @pytest.mark.asyncio

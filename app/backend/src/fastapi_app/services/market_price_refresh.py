@@ -3,10 +3,11 @@
 import asyncio
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Any
 
 import httpx
@@ -22,7 +23,7 @@ from ..core.exceptions import ESIRequestFailedError
 from ..core.logging import get_logger, log_key_event
 from ..db import AsyncSessionLocal
 from ..models import Contract, ContractItem, MarketTypePrice
-from .appraisal import Appraisal, AppraisalStatus, Reason, appraise
+from .appraisal import Appraisal, AppraisalStatus, appraise
 from .contract_service import live_item_bearing_contracts
 from .market_pricing import SellOrderBook, SellPrices, levels_for_storage
 from .stored_prices import newest_priced_at, prices_by_type
@@ -34,6 +35,10 @@ THE_FORGE_REGION_ID = 10000002
 
 # A read may use this much of the interval, so that it is over before the next is due.
 MAX_READ_SHARE_OF_INTERVAL = 0.75
+
+# A read is some 300 requests in a row, and one dropped connection must not cost it all.
+CONNECTION_ATTEMPTS = 3
+RECONNECT_WAIT_SECONDS = 2.0
 
 # A price that moved by more than this between two reads counts as moved in the log.
 MOVEMENT_THRESHOLD = Decimal("0.02")
@@ -144,7 +149,7 @@ class MarketPriceRefreshService:
         """Read ESI's averages, then every page of sell orders. Raises if any part fails."""
         self._start_deadline()
         async with self.esi_client:
-            averages = await self.esi_client.get_market_prices()
+            averages = await _with_reconnects(self.esi_client.get_market_prices)
             if not averages:
                 raise IncompleteReadError("ESI returned no average prices")
             book, pages = await self._read_order_book()
@@ -162,8 +167,10 @@ class MarketPriceRefreshService:
         page = total_pages = 1
         while page <= total_pages:
             try:
-                orders, total_pages = await self.esi_client.get_region_orders_page(
-                    THE_FORGE_REGION_ID, page
+                orders, total_pages = await _with_reconnects(
+                    partial(
+                        self.esi_client.get_region_orders_page, THE_FORGE_REGION_ID, page
+                    )
                 )
             except ESIRequestFailedError as error:
                 if error.status_code == 404 and 1 < page == total_pages:
@@ -214,6 +221,24 @@ class MarketPriceRefreshService:
             comparable=counts["comparable"],
             rejected_rows=dict(rejected_rows),
         )
+
+
+async def _with_reconnects[T](request: Callable[[], Awaitable[T]]) -> T:
+    """Make a request again if the connection broke, up to CONNECTION_ATTEMPTS in all.
+
+    The client retries timeouts and server errors itself, but not a connection that was
+    dropped or never opened in time.
+    """
+    for _ in range(CONNECTION_ATTEMPTS - 1):
+        try:
+            return await request()
+        except httpx.TransportError as error:
+            logger.warning(
+                "Connection to ESI failed while reading the market; trying again.",
+                error=type(error).__name__,
+            )
+            await asyncio.sleep(RECONNECT_WAIT_SECONDS)
+    return await request()
 
 
 async def _unit_prices(db: AsyncSession) -> dict[int, Decimal]:
@@ -279,9 +304,9 @@ async def _appraisal_coverage(db: AsyncSession) -> tuple[Counter[str], Counter[s
             counts["complete"] += appraisal.status == AppraisalStatus.COMPLETE
             counts["comparable"] += _is_comparable(appraisal)
             rejected_rows.update(
-                outcome.unpriced_reason.value
+                outcome.rejected_by.value
                 for outcome in appraisal.items.values()
-                if outcome.unpriced_reason not in (None, Reason.RIG_NOT_COUNTED)
+                if outcome.rejected_by is not None
             )
         # Only one batch of contracts and their items is ever held in memory.
         db.expunge_all()
