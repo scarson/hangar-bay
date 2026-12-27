@@ -105,6 +105,6 @@ services:
 
 databases:
   - name: hangar-bay-db
-    plan: basic-256mb
+    plan: 0.5c-1g
     region: ohio
     postgresMajorVersion: "18"
