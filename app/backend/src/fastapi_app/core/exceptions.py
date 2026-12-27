@@ -14,3 +14,7 @@ class ESIRequestFailedError(ESIException):
 
     def __str__(self):
         return f"ESI request failed with status {self.status_code}: {self.message}"
+
+
+class ESISweepInconsistentError(ESIRequestFailedError):
+    """Raised when the pages of one paginated list came from different generations of it."""

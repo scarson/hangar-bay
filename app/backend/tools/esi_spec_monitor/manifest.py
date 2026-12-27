@@ -93,6 +93,14 @@ MANIFEST: tuple[Endpoint, ...] = (
             "buyout": "background_aggregation._build_contract_rows -> Contract.buyout; the auction-segment column and the buyout sort (F008)",
             "days_to_complete": "background_aggregation._build_contract_rows -> Contract.days_to_complete; the courier-segment column and the days_to_complete sort (F008)",
         },
+        # Together these prove a sweep read one whole list; without them live contracts
+        # could be taken as delisted. The freshness headers the sweep also reads
+        # (Cache-Control, Age, Expires, Date) are left out: they only time it, a sweep
+        # still completes without them, and the spec does not document the last three.
+        consumed_response_headers={
+            "Last-Modified": "core/esi_client_class.py ESIClient._sweep_region",
+            "X-Pages": "core/esi_client_class.py ESIClient.get_public_contracts / _read_page",
+        },
         known_absent_fields=(
             KnownAbsentField(
                 name="status",
@@ -123,7 +131,7 @@ MANIFEST: tuple[Endpoint, ...] = (
             "item_id": "background_aggregation._fetch_item_rows -> ContractItem.item_id; the dynamic-item join key, absent on requested items (F008)",
         },
         consumed_response_headers={
-            "X-Pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_contract_item_page",
+            "X-Pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_page",
         },
         known_absent_fields=(
             KnownAbsentField(

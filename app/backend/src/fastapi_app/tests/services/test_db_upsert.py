@@ -317,9 +317,9 @@ async def test_an_empty_batch_is_a_no_op_rather_than_an_error(
 ):
     """The aggregation calls this with nothing to write on ordinary paths.
 
-    A region that returned no contracts, a run where every item fetch was skipped, an
-    all-304 sweep — each reaches the upsert with an empty list, and the early return is
-    the only thing standing between those and a crash. The guard reads as defensive
+    A region that returned no contracts, a run where every item fetch was skipped — each
+    reaches the upsert with an empty list, and the early return is the only thing
+    standing between those and a crash. The guard reads as defensive
     politeness, but it is load-bearing: `supplied_cols` derives the column list from
     `values[0]`, so reordering the return below it — the natural tidy-up, since the
     dialect branch looks like the "real" start of the function — turns every quiet

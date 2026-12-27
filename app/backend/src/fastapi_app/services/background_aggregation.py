@@ -347,9 +347,8 @@ def _build_contract_rows(
     A contract whose REQUIRED dates cannot be parsed is dropped from the batch rather
     than taking the batch with it. `_fetch_regions` concatenates every page of every
     configured region before a single call here, so an exception escaping this function
-    discards the whole run's ingest — and because the ETag validator is stored at fetch
-    time and a 304 serves the cached body back, the same contract would re-fail every
-    run for as long as it stayed listed, which for a public contract is up to two weeks.
+    discards the whole run's ingest — and the same contract would re-fail every run for
+    as long as it stayed listed, which for a public contract is up to two weeks.
     Skips are counted and named (see MalformedContractDate) so the loss is visible.
     """
     seen_at = seen_at or datetime.now(timezone.utc)
@@ -521,19 +520,36 @@ class ContractAggregationService:
     async def _fetch_regions(self, region_ids: List[int]) -> tuple[List[dict], int, int]:
         """Fetch public contracts for each region, returning (contracts, ok, failed).
 
-        The counters feed the freshness record: a region ESI answers with a 304 counts
-        as CHECKED OK and contributes its cached contracts, which are processed like a
-        fresh download, while a fetch error isolates that one region without aborting
-        the others.
+        The counters feed the freshness record. A region is ok only when its whole list
+        was read, which may be an empty one. Anything less is a fetch error, which
+        isolates that one region without aborting the others: it contributes no
+        contracts, so none of its stored ones is restamped and all of them stay listed.
+
+        A region configured twice is read once. A contract that two regions list is kept
+        under the one read first, because one upsert cannot write the same row twice.
         """
         all_contracts_data: List[dict] = []
+        read_contract_ids: set[int] = set()
         regions_ok = 0
         regions_failed = 0
 
-        for region_id in region_ids:
+        for region_id in dict.fromkeys(region_ids):
             try:
                 contracts_page = await self.esi_client.get_public_contracts(region_id)
                 logger.info(f"Fetched {len(contracts_page)} contracts for region {region_id}.")
+                listed = len(contracts_page)
+                contracts_page = [
+                    contract
+                    for contract in contracts_page
+                    if contract["contract_id"] not in read_contract_ids
+                ]
+                if len(contracts_page) != listed:
+                    logger.warning(
+                        "Region %s lists %s contracts already read from another region; "
+                        "each is kept under the region read first.",
+                        region_id, listed - len(contracts_page),
+                    )
+                read_contract_ids.update(c["contract_id"] for c in contracts_page)
                 # ESI contract payloads carry no region; stamp the
                 # fetch region so it survives into the DB (the
                 # region_ids filter reads start_location_region_id).
