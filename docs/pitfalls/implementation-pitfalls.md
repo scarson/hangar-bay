@@ -30,7 +30,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5, SQLA-6 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
 | 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift — or any outbound request whose URL holds a secret | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-6, ESI-7, ESI-8, ESI-9, ESI-10, HTTPX-1 | §4.C |
-| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8, DEPLOY-9, DEPLOY-10 | §5.C |
+| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8, DEPLOY-9, DEPLOY-10, DEPLOY-11 | §5.C |
 | 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, what the screen claims while they disagree, and where a submitted secret stays behind | WEB-1, WEB-2, WEB-3, WEB-4 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
 | A | [Historical Changelog](#appendix-a-historical-changelog) | Provenance, validation dates, review process meta-observations | — | — |
@@ -619,7 +619,7 @@ Test the order, not the absence of a deadlock: give rows ids that run against th
 
 **Why It Matters:** The failure looks alarming (a failed production deploy with `nonZeroExit: 1`) but is the *designed* outcome; the wrong responses are re-merging, reverting, or debugging the migration. The right response is pure timing. Conversely, a deploy that must not wait for a human needs a redeploy path that doesn't mint a new commit.
 
-**The Fix:** Time deploys into the post-run idle window: poll `/ready` and treat a fresh `last_ingest_age_seconds` (< ~10 min) as the window opening. To redeploy the SAME commit (retry or rollback), use the CD workflow's dispatch input — `gh workflow run deploy.yml --ref main -f sha=<full-sha>` — production deploys are triggered by `.github/workflows/deploy.yml` calling the Render API, not by Render autoDeploy. The ~38s failure signature distinguishes lock collision from a real migration bug (which fails in seconds or with a stack trace in the pre-deploy logs). Note the ingestion run can also lose: a deadlock may pick the run as victim, which is acceptable — it retries next tick.
+**The Fix:** Time deploys into the post-run idle window: poll `/ready` and treat a fresh `last_ingest_age_seconds` (< ~10 min) as the window opening. The self-hosted server needs none of this: its update timer tries again five minutes later. On Render, to redeploy the SAME commit (retry or rollback), use the CD workflow's dispatch input — `gh workflow run deploy.yml --ref main -f sha=<full-sha>` — production deploys are triggered by `.github/workflows/deploy.yml` calling the Render API, not by Render autoDeploy. The ~38s failure signature distinguishes lock collision from a real migration bug (which fails in seconds or with a stack trace in the pre-deploy logs). Note the ingestion run can also lose: a deadlock may pick the run as victim, which is acceptable — it retries next tick.
 
 **Where It Bit Us:** Release PR #95 (2026-07-27): merged mid-run, `pre_deploy_failed` at 08:05:39Z (38s signature); the identical migrations applied cleanly on the idle-window redeploy at 08:26Z — confirming the mechanism empirically.
 
@@ -695,6 +695,18 @@ A shutdown does the same: `stop_scheduler` cancels the jobs that are still runni
 
 ---
 
+### DEPLOY-11: `docker compose up` replaces the running containers before it runs a migration they depend on
+
+**The Flaw:** A service with `depends_on: {migrate: {condition: service_completed_successfully}}` looks as if a failed migration leaves the running version alone. It does not. When an image changes, Compose first recreates the containers of every service, and only then starts them in dependency order. If `migrate` fails, the old `api` container is already gone and the new one is never started.
+
+**Why It Matters:** The site goes down on exactly the release that should have been refused, and it stays down until somebody notices.
+
+**The Fix:** `deploy/home/update.sh` runs `docker compose run --rm migrate` on its own and calls `up` only if that succeeds. Do NOT merge the two into one `up`. The `depends_on` stays, for a start by hand.
+
+**Where It Bit Us:** Not in production. Found while testing the self-hosted stack with an image whose migration raises an error (2026-12-28, Compose v5.8.1).
+
+---
+
 ### §5.C — Review Checklist
 
 - [ ] **`DATABASE_URL` reaches the engine driver-qualified** — the Settings validator normalizes `postgresql://`; no code assumes the platform sends `+asyncpg` (DEPLOY-1)
@@ -707,6 +719,7 @@ A shutdown does the same: `stop_scheduler` cancels the jobs that are still runni
 - [ ] **Every scheduled job is one that shutdown waits for** — a job without `@_awaited_on_shutdown` is killed mid-cleanup by a deploy and leaves its lock held (DEPLOY-8)
 - [ ] **Time limits around database work use `time_limit`, not a bare `asyncio.timeout`** — one cancellation hangs for ever when the database does not answer (DEPLOY-9)
 - [ ] **No migration raises the memory limits `alembic/env.py` sets**, and before a release that rewrites a table, the production database's memory was compared with its limit (DEPLOY-10)
+- [ ] **Migrations run and succeed before any running container is replaced** (DEPLOY-11)
 
 ---
 
@@ -821,6 +834,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 ---
 
 # Appendix A: Historical Changelog
+
+## 2026-12-28 — DEPLOY-11 added: Compose replaces containers before a migration they depend on
+
+- Added DEPLOY-11, found while building the self-hosted stack in `deploy/home/`. DEPLOY-4 now says that its redeploy command is for Render only.
 
 ## 2026-12-27 — DEPLOY-10 added: a migration ran the production database out of memory
 
@@ -1041,6 +1058,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-8 | APScheduler's shutdown does not wait for cancelled jobs, so a deploy leaves their locks held | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-9 | One cancellation does not end a query on a database that has stopped answering | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-10 | PostgreSQL's default memory settings let one migration kill the 256 MB production database | HIGH | VALIDATED | Deployment & Platform |
+| DEPLOY-11 | `docker compose up` replaces the running containers before it runs a migration they depend on | HIGH | VALIDATED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
 | WEB-4 | Visually hidden text escapes a scroll box and lengthens the page | MEDIUM | VALIDATED | Frontend State & Rendering |
 | WEB-3 | React and TanStack Query keep a submitted secret after the form clears | MEDIUM | VALIDATED | Frontend State & Rendering |

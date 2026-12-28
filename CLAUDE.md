@@ -373,7 +373,7 @@ After a backend schema change, regenerate the client end-to-end: `pdm run export
 | Testing | pytest | vitest + Playwright |
 | Packaging | PDM | npm |
 
-CI/CD: GitHub Actions, in `.github/workflows/`. CI runs on every PR and on pushes to `dev` and `main`; once CI passes on `main`, the deploy workflow releases that commit to Render.
+CI/CD: GitHub Actions, in `.github/workflows/`. CI runs on every PR and on pushes to `dev` and `main`; once CI passes on `main`, the Images workflow publishes that commit as the release, and the self-hosted server installs it ([`deploy/home/README.md`](deploy/home/README.md)). The Deploy workflow, for Render, runs only by hand.
 
 ## Architecture (Key Points)
 
