@@ -1,0 +1,131 @@
+# ABOUTME: Builds the backend and web images, starts the self-hosted stack with them, and publishes them.
+# ABOUTME: A commit on main that passed CI becomes the `release` that deploy/home/update.sh installs.
+name: Images
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA to publish. One on main becomes the release (an older one is a rollback).
+        required: true
+  pull_request:
+    paths:
+      - deploy/home/**
+      - app/backend/Dockerfile
+      - app/backend/.dockerignore
+      - app/backend/pdm.lock
+      - app/frontend/web/Dockerfile
+      - app/frontend/web/.dockerignore
+      - app/frontend/web/Caddyfile
+      - .github/workflows/images.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  # Releases queue, so two of them never move the `release` tag at the same time.
+  group: images-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  images:
+    # The branch filter above compares only the NAME of the branch, so a pull request from a fork's
+    # own `main` matches it. Only a push to this repository's main may publish.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      API_IMAGE: ghcr.io/${{ github.repository_owner }}/hangar-bay-api
+      WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/hangar-bay-web
+      SHA: ${{ github.event.inputs.sha || github.event.workflow_run.head_sha || github.sha }}
+    outputs:
+      released: ${{ steps.release.outputs.released }}
+    steps:
+      - name: Require a full commit SHA
+        run: printf '%s' "$SHA" | grep -qE '^[0-9a-f]{40}$'
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build
+        run: |
+          set -euo pipefail
+          docker build --build-arg GIT_COMMIT="$SHA" -t "$API_IMAGE:$SHA" app/backend
+          docker build --build-arg GIT_COMMIT="$SHA" -t "$WEB_IMAGE:$SHA" app/frontend/web
+      - name: Start the stack
+        working-directory: deploy/home
+        run: ./check-stack.sh "$SHA"
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$API_IMAGE:$SHA"
+          docker push "$WEB_IMAGE:$SHA"
+      - name: Make it the release
+        id: release
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "$SHA is not on main: published under its SHA only"
+            exit 0
+          fi
+          for image in "$API_IMAGE" "$WEB_IMAGE"; do
+            docker tag "$image:$SHA" "$image:release"
+            docker push "$image:release"
+          done
+          echo "released=true" >> "$GITHUB_OUTPUT"
+
+  # The server fetches releases by itself, so without this nobody would hear that one never arrived.
+  verify:
+    needs: images
+    if: needs.images.outputs.released == 'true' && vars.SELF_HOSTED_ORIGIN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ORIGIN: ${{ vars.SELF_HOSTED_ORIGIN }}
+      SHA: ${{ github.event.inputs.sha || github.event.workflow_run.head_sha }}
+    steps:
+      - name: Wait for the server to run this release
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 80); do
+            body=$(curl -sf --max-time 10 "$ORIGIN/api/v1/ready" || true)
+            commit=$(jq -r '.commit // empty' <<<"$body" 2>/dev/null || true)
+            if [ "$commit" = "$SHA" ]; then echo "running $commit"; exit 0; fi
+            echo "[$i] ready=$body"
+            sleep 15
+          done
+          echo "::error::the server is not running $SHA after 20 minutes; on it, see: journalctl -u hangar-bay-update"
+          exit 1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/frontend/web/package-lock.json
+      - name: Smoke test
+        working-directory: app/frontend/web
+        run: |
+          set -euo pipefail
+          npm ci
+          npx playwright install --with-deps chromium
+          E2E_LIVE=1 E2E_PROD_BASE_URL="$ORIGIN" npx playwright test --project=live-smoke-prod
