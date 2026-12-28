@@ -1,12 +1,8 @@
-# ABOUTME: Production CD — deploys main to Render only after the CI workflow succeeds on main.
+# ABOUTME: Deploys one commit to Render, by hand only. Production is the self-hosted stack (images.yml).
 # ABOUTME: SHA-pinned + awaited + ordered (api before static) + release-verified before smoke (spec §7).
 name: Deploy
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       sha:
@@ -22,7 +18,6 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     # Worst-case poll budget: backend 30 min + static 10 min + release verification 10 min.
     timeout-minutes: 60
@@ -34,10 +29,9 @@ jobs:
         id: sha
         env:
           INPUT_SHA: ${{ github.event.inputs.sha }}
-          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          sha="${INPUT_SHA:-$RUN_SHA}"
+          sha="$INPUT_SHA"
           # Untrusted workflow_dispatch input: accept ONLY a full lowercase hex SHA —
           # anything else could corrupt GITHUB_OUTPUT or splice into later commands.
           if ! printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'; then
@@ -154,7 +148,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.inputs.sha || github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.inputs.sha }}
       - uses: actions/setup-node@v6
         with:
           node-version: '22'

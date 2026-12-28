@@ -53,7 +53,7 @@ jobs:
           }
 
           # Only pull_request narrows the lanes. Pushes to dev/main run everything:
-          # CI's success on main is what fires deploy.yml's workflow_run chain, so a
+          # CI's success on main is what fires images.yml's workflow_run chain, so a
           # narrowed push would strand production's reported commit behind main.
           if [ "$EVENT_NAME" != 'pull_request' ]; then
             echo "event=$EVENT_NAME — running every lane"

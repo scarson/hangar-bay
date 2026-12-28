@@ -30,7 +30,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | 2 | [Data & Persistence](#section-2-data--persistence) | SQLAlchemy queries, pagination over joins | SQLA-1, SQLA-2, SQLA-3, SQLA-4, SQLA-5, SQLA-6 | §2.C |
 | 3 | [Environment & Dev Loop](#section-3-environment--dev-loop) | Settings/env loading, startup ingestion, dev-server hygiene | ENV-1, ENV-2, ENV-3, ENV-4, ENV-5, ENV-6, ENV-7, ENV-8, ENV-9, ENV-10 | §3.C |
 | 4 | [External Integrations (ESI)](#section-4-external-integrations-esi) | Calling EVE's ESI API — route versions, deprecations, caching headers, upstream status, spec drift — or any outbound request whose URL holds a secret | ESI-1, ESI-2, ESI-3, ESI-4, ESI-5, ESI-6, ESI-7, ESI-8, ESI-9, ESI-10, HTTPX-1 | §4.C |
-| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8, DEPLOY-10 | §5.C |
+| 5 | [Deployment & Platform](#section-5-deployment--platform) | Production config, managed-platform URLs, process topology | DEPLOY-1, DEPLOY-2, DEPLOY-3, DEPLOY-4, DEPLOY-5, DEPLOY-6, DEPLOY-7, DEPLOY-8, DEPLOY-9, DEPLOY-10, DEPLOY-11 | §5.C |
 | 6 | [Frontend State & Rendering](#section-6-frontend-state--rendering) | React SPA — URL state vs cached server data, what the screen claims while they disagree, and where a submitted secret stays behind | WEB-1, WEB-2, WEB-3, WEB-4 | §6.C |
 | — | [Orchestration](#orchestration) | Parallel subagent dispatch and output persistence | ORCH-1 | §Orchestration.C |
 | A | [Historical Changelog](#appendix-a-historical-changelog) | Provenance, validation dates, review process meta-observations | — | — |
@@ -262,7 +262,7 @@ Test the order, not the absence of a deadlock: give rows ids that run against th
 
 **The Flaw:** Every backend source edit triggers a reload, which drops/recreates all tables (ENV-2) and starts a fresh aggregation run; killing a run mid-flight (reload, pkill, app restart) can strand the Valkey lock so the NEXT startup run logs "already running" and silently skips — leaving an empty database that looks like a data bug.
 
-**The Fix:** Finish all backend edits first, then run one clean cycle: `docker exec hangar_bay_valkey valkey-cli DEL "hangar-bay:aggregation:lock"`, `touch app/backend/src/fastapi_app/main.py`, then hand off the backend until ingestion completes (first run ~2-7 min; ESI ETag/TTL caches in Valkey make repeats much faster). The lock is TTL-bounded (30 min) and fencing-tokened since `d16d145`, so production self-heals; this is purely a dev-loop trap.
+**The Fix:** Finish all backend edits first, then run one clean cycle: `docker exec hangar_bay_valkey valkey-cli DEL "hangar-bay:discovery:lock" "hangar-bay:enrichment:lock"`, `touch app/backend/src/fastapi_app/main.py`, then hand off the backend until ingestion completes (first run ~2-7 min; ESI ETag/TTL caches in Valkey make repeats much faster). The locks are TTL-bounded (16 and 10 min) and fencing-tokened, so production self-heals; this is purely a dev-loop trap.
 
 **Also:** run dev servers as tracked background tasks with visible logs — a detached server logging to `/dev/null` cost a debugging session when stale logs from a dead process were mistaken for live state.
 
@@ -604,7 +604,10 @@ Test the order, not the absence of a deadlock: give rows ids that run against th
 
 **Why It Matters:** Eviction of jobstore keys is a *silent, total* scheduler outage: missing keys mean "no due jobs", so nothing fires and nothing errors. On 2026-07-23 an uncapped aggregation run ETag-cached 155k+ contract items, drove the instance into LRU eviction, and the jobstore keys were evicted with the rest — last scheduler tick `01:34:45Z Jul 23`, zero jobs fired for 3.6 days, zero error lines, stale data served while `/ready` correctly reported `data_stale`. Restarts revive it only because the lifespan re-registers jobs at boot.
 
-**The Fix:** The scheduler uses an in-memory jobstore (`core/scheduler.py`; pinned by `tests/core/test_scheduler.py`): every job is re-registered on boot with `replace_existing=True`, so cache-backed persistence bought nothing while exposing scheduler state to eviction. The general rule: state whose loss is silent and must outlive cache pressure (job stores, durable queues, registries) never goes into an `allkeys-lru` instance — keep it in-process or in the database. Cross-run locks are the tolerable exception: they self-expire by design, and eviction merely widens a concurrency window the TTL already bounds — provided the TTL actually covers a real run. Every scheduled job's lock TTL therefore derives from that job's own interval plus a fixed margin, never a standalone constant: `services/background_aggregation.py` and `services/watchlist_matcher.py` each expose a `_lock_ttl_seconds()` doing exactly this. A TTL *equal* to the interval is the same defect in slow motion — it expires precisely as the next tick fires, so any run slower than one interval hands the lock to a concurrent runner. Pin it with a test that reconfigures the interval and asserts the TTL follows (a constant merely raised above today's interval passes a naive "TTL > interval" check and silently re-opens the gap when the interval grows).
+**The Fix:** The scheduler uses an in-memory jobstore (`core/scheduler.py`; pinned by `tests/core/test_scheduler.py`): every job is re-registered on boot with `replace_existing=True`, so cache-backed persistence bought nothing while exposing scheduler state to eviction. The general rule: state whose loss is silent and must outlive cache pressure (job stores, durable queues, registries) never goes into an `allkeys-lru` instance — keep it in-process or in the database. Cross-run locks are the tolerable exception: they self-expire by design, and eviction merely widens a concurrency window the TTL already bounds — provided the TTL actually covers a real run. Every scheduled job's lock TTL therefore derives from something that bounds the run, never a standalone constant. There are two ways:
+
+- **From a hard limit that ends the run**, which is what contract discovery and item enrichment do. `services/job_limits.py` works out both the limit and the TTL from the job's ESI budget, and `asyncio.timeout` cancels a run that reaches the limit. The TTL is 60 s longer, so that the cancelled run can roll back, record its outcome and release the lock. Such a TTL may be shorter than the interval, and a killed process then blocks the job for that long only. It is safe only while the limit is really enforced around everything the run does. `test_each_job_is_cut_off_before_its_lock_expires` checks both halves.
+- **From the job's own interval plus a margin**, where nothing ends the run: `_lock_ttl_seconds()` in `services/watchlist_matcher.py`. A TTL *equal* to the interval is the same defect in slow motion — it expires precisely as the next tick fires, so any run slower than one interval hands the lock to a concurrent runner. Pin it with a test that reconfigures the interval and asserts the TTL follows (a constant merely raised above today's interval passes a naive "TTL > interval" check and silently re-opens the gap when the interval grows).
 
 **Where It Bit Us:** Production Render deployment, diagnosed 2026-07-26 from live logs: last tick logged `01:34:45Z` Jul 23, then 3.6 days of silence with the app serving stale data. The same logs surfaced the companion lock finding — a ~70-minute run overran the then-fixed 1800s lock TTL ("Aggregation lock token mismatch on release: the 1800s lock TTL likely expired mid-run…"), meaning the mutual-exclusion window was shorter than real run durations.
 
@@ -612,11 +615,11 @@ Test the order, not the absence of a deadlock: give rows ids that run against th
 
 ### DEPLOY-4: Pre-deploy migrations collide with in-flight ingestion; redeploy via the CD workflow, not a new commit
 
-**The Flaw:** Migrations run as Render's pre-deploy command while the outgoing instance may hold a long ingestion transaction on `contracts`. A deploy triggered mid-run fails `pre_deploy_failed` ~38s after `pre_deploy_started` — the migration's `SET lock_timeout = '30s'` firing plus overhead — and the deploy aborts with the old code still serving.
+**The Flaw:** Migrations run as Render's pre-deploy command while the outgoing instance may hold a long ingestion transaction on `contracts`. An ingestion transaction covers database writes only, never a wait for ESI, so the window is contract discovery's write, which updates every listed contract at once. A deploy triggered mid-run fails `pre_deploy_failed` ~38s after `pre_deploy_started` — the migration's `SET lock_timeout = '30s'` firing plus overhead — and the deploy aborts with the old code still serving.
 
 **Why It Matters:** The failure looks alarming (a failed production deploy with `nonZeroExit: 1`) but is the *designed* outcome; the wrong responses are re-merging, reverting, or debugging the migration. The right response is pure timing. Conversely, a deploy that must not wait for a human needs a redeploy path that doesn't mint a new commit.
 
-**The Fix:** Time deploys into the post-run idle window: poll `/ready` and treat a fresh `last_ingest_age_seconds` (< ~10 min) as the window opening. To redeploy the SAME commit (retry or rollback), use the CD workflow's dispatch input — `gh workflow run deploy.yml --ref main -f sha=<full-sha>` — production deploys are triggered by `.github/workflows/deploy.yml` calling the Render API, not by Render autoDeploy. The ~38s failure signature distinguishes lock collision from a real migration bug (which fails in seconds or with a stack trace in the pre-deploy logs). Note the ingestion run can also lose: a deadlock may pick the run as victim, which is acceptable — it retries next tick.
+**The Fix:** Time deploys into the post-run idle window: poll `/ready` and treat a fresh `last_ingest_age_seconds` (< ~10 min) as the window opening. The self-hosted server needs none of this: its update timer tries again five minutes later. On Render, to redeploy the SAME commit (retry or rollback), use the CD workflow's dispatch input — `gh workflow run deploy.yml --ref main -f sha=<full-sha>` — production deploys are triggered by `.github/workflows/deploy.yml` calling the Render API, not by Render autoDeploy. The ~38s failure signature distinguishes lock collision from a real migration bug (which fails in seconds or with a stack trace in the pre-deploy logs). Note the ingestion run can also lose: a deadlock may pick the run as victim, which is acceptable — it retries next tick.
 
 **Where It Bit Us:** Release PR #95 (2026-07-27): merged mid-run, `pre_deploy_failed` at 08:05:39Z (38s signature); the identical migrations applied cleanly on the idle-window redeploy at 08:26Z — confirming the mechanism empirically.
 
@@ -626,11 +629,11 @@ Test the order, not the absence of a deadlock: give rows ids that run against th
 
 **The Flaw:** `alembic/versions/` is a **linear chain** — every revision names the `down_revision` it was generated against. Two branches that each add a migration against the same parent both claim that parent, so once both are merged the chain has two heads and `alembic upgrade head` aborts with `Multiple head revisions are present for given argument 'head'`.
 
-**Why It Matters:** This is a production failure, not a test failure, and it appears only *after* both branches are merged and green. `alembic upgrade head` is `render.yaml`'s `preDeployCommand`, so the next deploy aborts before the new code starts, leaving the old code serving. Neither branch's CI can catch it: each has exactly one head in isolation. The parallel decomposition that makes a feature fast to build is precisely what produces it.
+**Why It Matters:** This is a production failure, not a test failure, and it appears only *after* both branches are merged and green. `alembic upgrade head` is `render.yaml`'s `preDeployCommand`, so the next deploy aborts before the new code starts, leaving the old code serving. CI catches it only if one branch is already merged when the other's checks run, since a pull request's checks test it merged into `dev`. Two that go green side by side each have exactly one head, and git reports no conflict, because the migrations are separate files. The parallel decomposition that makes a feature fast to build is precisely what produces it.
 
 **The Fix:** **All schema changes for one body of work are ONE migration, authored once, up front** — before the tasks that depend on it are dispatched. Treat `alembic/versions/` as a single-writer resource in any plan that fans work out to parallel agents. If a second head does land, do not hand-edit `down_revision` on a revision that has already been applied anywhere; generate a merge revision (`alembic merge -m "<why>" <head1> <head2>`). Confirm `alembic heads` prints exactly one line before merging anything that touches the directory.
 
-**Where It Bit Us:** Not yet — recorded pre-emptively, which is the point: the first occurrence would be a failed production deploy. Identified while decomposing F008 Type-Aware Contract Browsing, whose natural four-way task split has each task writing its own migration; `design/features/F008-Type-Aware-Contract-Browsing.md` §7.1 ("Single-writer resources — constraints on how the plan may decompose") lists `alembic/versions/` first for this reason. The hazard is general to any multi-task schema work, which is why it belongs here and not only in that spec.
+**Where It Bit Us:** [PR #243, hourly Jita prices](https://github.com/scarson/hangar-bay/pull/243), where the contract search index had reached `dev` first with the same parent. Git merged the two cleanly and the backend check failed; the price migration had not been applied anywhere, so it was given the other as its parent. First identified while decomposing F008 Type-Aware Contract Browsing, whose natural four-way task split has each task writing its own migration; `design/features/F008-Type-Aware-Contract-Browsing.md` §7.1 ("Single-writer resources — constraints on how the plan may decompose") lists `alembic/versions/` first for this reason. The hazard is general to any multi-task schema work, which is why it belongs here and not only in that spec.
 
 ---
 
@@ -656,11 +659,27 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 
 **The flaw:** APScheduler's `AsyncIOScheduler.shutdown()` only arranges for running jobs to be cancelled, and returns at once, even with `wait=True`. uvicorn ends the process as soon as the application's shutdown code returns. A job's `except CancelledError` and `finally` blocks therefore never finish: its Valkey lock stays held, its outcome is not recorded, and the next process skips its first run.
 
-**Why it matters:** the leaked lock lasts until its TTL, 65 minutes for ingestion. Every deploy that interrupted a run cost the following run too, with one "already running" warning as the only sign.
+**Why it matters:** the leaked lock lasts until its TTL, which was 65 minutes for ingestion when this was found. Every deploy that interrupted a run cost the following run too, with one "already running" warning as the only sign.
 
 **The fix:** stop the scheduler through `stop_scheduler` (`core/scheduler.py`), which waits up to 10 s for the running jobs. Every job entry point in `services/scheduled_jobs.py` needs the `@_awaited_on_shutdown` decorator, or shutdown does not know about it.
 
 **How to test it:** a test that cancels a task and then awaits it proves only that the cleanup code is right. Go through the application's lifespan, as `test_the_application_waits_for_its_running_job_before_it_exits` does, or send SIGTERM to a real server.
+
+---
+
+### DEPLOY-9: One cancellation does not end a query on a database that has stopped answering
+
+**The flaw:** `asyncio.timeout` and `task.cancel()` cancel a task once. When that interrupts a query, SQLAlchemy closes the connection with `close(timeout=2)`, but asyncpg 0.31 first waits for the server to confirm that the query is cancelled, and that wait has no limit. A server that is frozen, or gone at that moment, never confirms. The `finally` blocks around the query do not run.
+
+**Why it matters:** a scheduled job with a time limit then outlives it. It keeps its slot (`max_instances=1`), so the scheduler starts no other run, and it keeps any `asyncio.Lock` it holds, which stops the jobs that share it. Ingestion stays stopped until the process is restarted, even after the database is back.
+
+**The fix:** cancel a second time. SQLAlchemy then drops the connection without asking the server. For work with a time limit use `time_limit` (`services/job_limits.py`), which does this, and never a bare `asyncio.timeout`, around anything that uses the database.
+
+**How to test it:** a mock that raises, or a killed connection on its own, does not show it. Put a TCP proxy in front of the database and stop forwarding while a query runs: `FreezingDatabase` (`tests/freezing_database.py`) is that proxy, and `tests/services/test_job_limits.py` shows its use.
+
+A shutdown does the same: `stop_scheduler` cancels the jobs that are still running half way through its 10 s wait a second time. When connections died during a shutdown, about a fifth of the cancelled runs ended only then.
+
+**Not covered:** the watchlist matcher's periodic pass has no time limit.
 
 ---
 
@@ -676,17 +695,31 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 
 ---
 
+### DEPLOY-11: `docker compose up` replaces the running containers before it runs a migration they depend on
+
+**The Flaw:** A service with `depends_on: {migrate: {condition: service_completed_successfully}}` looks as if a failed migration leaves the running version alone. It does not. When an image changes, Compose first recreates the containers of every service, and only then starts them in dependency order. If `migrate` fails, the old `api` container is already gone and the new one is never started.
+
+**Why It Matters:** The site goes down on exactly the release that should have been refused, and it stays down until somebody notices.
+
+**The Fix:** `deploy/home/update.sh` runs `docker compose run --rm migrate` on its own and calls `up` only if that succeeds. Do NOT merge the two into one `up`. The containers use the local tag `installed`, which moves only after the migrations succeeded: if they used the downloaded tag, an `up` by hand after a refused release would do the same damage.
+
+**Where It Bit Us:** Not in production. Found while testing the self-hosted stack with an image whose migration raises an error (2026-12-28, Compose v5.8.1).
+
+---
+
 ### §5.C — Review Checklist
 
 - [ ] **`DATABASE_URL` reaches the engine driver-qualified** — the Settings validator normalizes `postgresql://`; no code assumes the platform sends `+asyncpg` (DEPLOY-1)
 - [ ] **Every production launch command pins `--workers 1`** — scaling proposals split the scheduler out instead of raising the worker count (DEPLOY-2)
-- [ ] **Nothing the app must retain lives in the evicting Valkey** — job stores and other silent-loss durable state stay out of `allkeys-lru` instances; every cross-run lock TTL derives from that job's own interval plus a margin (never equal to the interval, never a standalone constant) and is pinned by a test that reconfigures the interval and asserts the TTL follows (DEPLOY-3)
+- [ ] **Nothing the app must retain lives in the evicting Valkey** — job stores and other silent-loss durable state stay out of `allkeys-lru` instances; every cross-run lock TTL derives either from a hard limit that really ends the run, pinned by a test that overruns it, or from the job's own interval plus a margin (never equal to the interval), pinned by a test that reconfigures the interval; never from a standalone constant (DEPLOY-3)
 - [ ] **Deploys are timed into the post-ingestion idle window, and same-commit redeploys go through the CD workflow's `workflow_dispatch` `sha` input** — a `pre_deploy_failed` ~38s in is the lock_timeout collision signature, not a migration bug (DEPLOY-4)
 - [ ] **`alembic heads` prints exactly one revision** — work split across parallel tasks authored its schema changes as a single migration up front, rather than one per task (DEPLOY-5)
 - [ ] **The backend lock was audited directly (OSV or pip-audit over a `pdm export`), not inferred clean from Dependabot** — Dependabot does not index `pdm.lock`, so its silence covers only the npm tree (DEPLOY-6)
 - [ ] **The rollback target contains every migration already applied to production** — a rollback runs `alembic upgrade head` first and aborts on a revision it cannot find (DEPLOY-7)
 - [ ] **Every scheduled job is one that shutdown waits for** — a job without `@_awaited_on_shutdown` is killed mid-cleanup by a deploy and leaves its lock held (DEPLOY-8)
+- [ ] **Time limits around database work use `time_limit`, not a bare `asyncio.timeout`** — one cancellation hangs for ever when the database does not answer (DEPLOY-9)
 - [ ] **No migration raises the memory limits `alembic/env.py` sets**, and before a release that rewrites a table, the production database's memory was compared with its limit (DEPLOY-10)
+- [ ] **Migrations run and succeed before any running container is replaced** (DEPLOY-11)
 
 ---
 
@@ -802,9 +835,21 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 
 # Appendix A: Historical Changelog
 
+## 2026-12-28 — DEPLOY-11 added: Compose replaces containers before a migration they depend on
+
+- Added DEPLOY-11, found while building the self-hosted stack in `deploy/home/`. DEPLOY-4 now says that its redeploy command is for Render only.
+
 ## 2026-12-27 — DEPLOY-10 added: a migration ran the production database out of memory
 
 - Added DEPLOY-10. Release #236 failed in its pre-deploy step, and the database restarted. Render's metrics and the database's log settled the cause: 201 of 256 MB were in use before the migrations began, and disk use never passed 2.5 of 15 GB.
+
+## 2026-12-22 — DEPLOY-9 added: one cancellation does not end a query on a dead connection
+
+- Added DEPLOY-9. A randomised check of the two ingestion jobs killed database connections while runs were being cut off. One discovery run never ended and stopped both jobs. The hard limit had fired; the cancelled query was waiting for a server that was gone.
+
+## 2026-12-22 — DEPLOY-3 updated: a lock TTL may derive from an enforced hard limit
+
+- Contract discovery and item enrichment are cut off by `asyncio.timeout`, so their lock TTLs derive from that limit and no longer from the interval. The matcher's still derives from its interval. ENV-3 and DEPLOY-4 updated to match.
 
 ## 2026-12-22 — ESI-8 and WEB-4 added: Zarzakh as a false shortcut, and hidden text that lengthens the page
 
@@ -1011,7 +1056,9 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | DEPLOY-6 | Dependabot does not index pdm.lock; backend deps need a direct OSV/pip-audit pass | MEDIUM | VALIDATED | Deployment & Platform |
 | DEPLOY-7 | Rolling back to a SHA that lacks an applied migration aborts the deploy with the faulty code live | HIGH | UNIMPLEMENTED | Deployment & Platform |
 | DEPLOY-8 | APScheduler's shutdown does not wait for cancelled jobs, so a deploy leaves their locks held | HIGH | VALIDATED | Deployment & Platform |
+| DEPLOY-9 | One cancellation does not end a query on a database that has stopped answering | HIGH | VALIDATED | Deployment & Platform |
 | DEPLOY-10 | PostgreSQL's default memory settings let one migration kill the 256 MB production database | HIGH | VALIDATED | Deployment & Platform |
+| DEPLOY-11 | `docker compose up` replaces the running containers before it runs a migration they depend on | HIGH | VALIDATED | Deployment & Platform |
 | WEB-1 | A view shape read from live URL state describes rows fetched under the previous one | HIGH | VALIDATED | Frontend State & Rendering |
 | WEB-4 | Visually hidden text escapes a scroll box and lengthens the page | MEDIUM | VALIDATED | Frontend State & Rendering |
 | WEB-3 | React and TanStack Query keep a submitted secret after the form clears | MEDIUM | VALIDATED | Frontend State & Rendering |

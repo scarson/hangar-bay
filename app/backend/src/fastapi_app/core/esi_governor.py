@@ -17,6 +17,7 @@ class Lane(StrEnum):
     INTERACTIVE = "interactive"
     DISCOVERY = "discovery"
     ENRICHMENT = "enrichment"
+    PRICES = "prices"
 
 
 # Each lane's series exists from startup because increase() cannot see the first jump of
@@ -34,7 +35,11 @@ for _lane in Lane:
 # discovery needs more than 10. A floor of 18 would do; 2 are spare for user requests that
 # fail meanwhile. The first 8 lookups of a window are not covered, because none has failed
 # yet when they are sent.
-ERROR_BUDGET_FLOOR = {Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20}
+# Prices stop as early as enrichment does. They have a lane of their own so that an error of
+# theirs never holds contracts back, nor an error of enrichment's a price refresh.
+ERROR_BUDGET_FLOOR = {
+    Lane.INTERACTIVE: 5, Lane.DISCOVERY: 10, Lane.ENRICHMENT: 20, Lane.PRICES: 20,
+}
 
 # Enrichment also stops once its own requests have caused this many errors in a window. With
 # its lookups in flight it can reach 19 + 8 = 27. The other 73 are for user requests,
@@ -45,6 +50,7 @@ ENRICHMENT_ERROR_ALLOWANCE = 20
 ERROR_WINDOW_SECONDS = 60.0
 
 _ENRICHMENT_ROUTES = frozenset({"contract_items", "universe_static"})
+_PRICE_ROUTES = frozenset({"market_orders", "market_prices"})
 
 
 def lane_for(route: str, caller: str) -> Lane:
@@ -53,6 +59,8 @@ def lane_for(route: str, caller: str) -> Lane:
         return Lane.INTERACTIVE
     if route in _ENRICHMENT_ROUTES:
         return Lane.ENRICHMENT
+    if route in _PRICE_ROUTES:
+        return Lane.PRICES
     return Lane.DISCOVERY
 
 
@@ -85,7 +93,7 @@ class EsiGovernor:
         self._remaining = 0
         self._window_ends = clock()
         self._own_errors: Counter[Lane] = Counter()
-        self._own_errors_expire = clock()
+        self._own_errors_expire = dict.fromkeys(Lane, clock())
         self._all_blocked_until = clock()
         self._route_blocked_until: dict[str, float] = {}
         self._token_bucket_routes: set[str] = set()
@@ -93,12 +101,12 @@ class EsiGovernor:
     def wait_needed(self, lane: Lane, route: str) -> float:
         """Seconds until this lane may send a request to this route; 0.0 means now."""
         now = self._clock()
-        own_errors = self._own_errors[lane] if now < self._own_errors_expire else 0
+        own_errors = self._own_errors[lane] if now < self._own_errors_expire[lane] else 0
         blocks = [self._all_blocked_until, self._route_blocked_until.get(route, 0.0)]
         if own_errors and self._remaining <= ERROR_BUDGET_FLOOR[lane]:
             blocks.append(self._window_ends)
         if lane is Lane.ENRICHMENT and own_errors >= ENRICHMENT_ERROR_ALLOWANCE:
-            blocks.append(self._own_errors_expire)
+            blocks.append(self._own_errors_expire[lane])
         return max(0.0, max(blocks) - now)
 
     def observe(
@@ -115,9 +123,9 @@ class EsiGovernor:
             self._note_error_budget(remaining, now + until_reset)
         # ESI counts every response that is neither 2xx nor 3xx.
         if status not in range(200, 400):
-            if now >= self._own_errors_expire:
-                self._own_errors.clear()
-                self._own_errors_expire = now + until_reset
+            if now >= self._own_errors_expire[lane]:
+                self._own_errors[lane] = 0
+                self._own_errors_expire[lane] = now + until_reset
             self._own_errors[lane] += 1
         if status == 420:
             self._all_blocked_until = now + until_reset

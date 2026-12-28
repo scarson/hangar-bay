@@ -158,6 +158,30 @@ async def test_preserved_null_on_a_fresh_insert_stays_null(db_session: AsyncSess
     assert row.issuer_name is None
 
 
+@pytest.mark.parametrize(
+    "stored, written, expected",
+    [(2, 1, 2), (1, 2, 2), (None, 1, 1), (1, None, 1)],
+    ids=["lower", "higher", "none-stored", "none-written"],
+)
+async def test_a_never_lowered_column_keeps_the_higher_value(
+    db_session, stored, written, expected
+):
+    def seen(day):
+        return day and datetime(2026, 12, day, tzinfo=timezone.utc)
+
+    for day in (stored, written):
+        await bulk_upsert(
+            db_session,
+            Contract,
+            [_contract_row(910050, last_seen_at=seen(day))],
+            never_lowered={"last_seen_at"},
+        )
+    row = await db_session.execute(
+        select(Contract.last_seen_at).where(Contract.contract_id == 910050)
+    )
+    assert row.scalar_one() == seen(expected)
+
+
 async def test_the_sqlite_branch_upserts_and_honors_preserve_on_null():
     """bulk_upsert's SQLite branch executes for the first time here.
 

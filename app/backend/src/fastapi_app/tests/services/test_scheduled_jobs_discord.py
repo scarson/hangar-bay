@@ -74,8 +74,8 @@ async def test_the_lifespan_schedules_delivery_with_the_pause_the_api_uses(monke
     for name in ("init_cache", "close_cache", "close_http_client", "create_db_tables"):
         monkeypatch.setattr(main, name, AsyncMock())
     for name in (
-        "setup_logging", "init_http_client", "create_scheduler", "add_aggregation_job",
-        "add_watchlist_matcher_job",
+        "setup_logging", "init_http_client", "create_scheduler", "add_discovery_job",
+        "add_enrichment_job", "add_watchlist_matcher_job",
     ):
         monkeypatch.setattr(main, name, MagicMock())
     monkeypatch.setattr(

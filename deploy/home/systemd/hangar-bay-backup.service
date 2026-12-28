@@ -1,0 +1,11 @@
+# ABOUTME: Back up the Hangar Bay database.
+# ABOUTME: Started by hangar-bay-backup.timer; output goes to the journal.
+[Unit]
+Description=Back up the Hangar Bay database
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/hangar-bay/deploy/home/backup.sh

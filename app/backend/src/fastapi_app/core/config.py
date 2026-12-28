@@ -68,10 +68,6 @@ class Settings(BaseSettings):
 
     # Aggregation
     AGGREGATION_SCHEDULER_INTERVAL_SECONDS: int = 3600
-    # The most of a run's time that ESI may take, waits included. A run never uses more
-    # than three quarters of the scheduler interval whatever this says, so that the rest is
-    # left for the database before the next run is due. Zero or less means no limit of its own.
-    AGGREGATION_RUN_BUDGET_SECONDS: int = 2700
     AGGREGATION_REGION_IDS: List[int] = Field(default_factory=lambda: [10000002])
     AGGREGATION_DEV_CONTRACT_LIMIT: int | None = Field(  # DO NOT REMOVE UNLESS INSTRUCTED BY USER
         default=100,
@@ -90,6 +86,12 @@ class Settings(BaseSettings):
     # webhook, and the delivery job sends nothing.
     DISCORD_DELIVERY_ENABLED: bool = False
     DISCORD_DELIVERY_INTERVAL_SECONDS: int = 60
+
+    # --- Jita market prices ---
+    # Off by default: a development backend drops its tables and restarts on every saved file
+    # (ENV-3), so it would start a pull of several hundred ESI pages each time.
+    MARKET_PRICE_REFRESH_ENABLED: bool = False
+    MARKET_PRICE_REFRESH_INTERVAL_SECONDS: int = 3600
 
     # Database + cache
     DATABASE_URL: str = Field(..., description="SQLAlchemy database connection string.")

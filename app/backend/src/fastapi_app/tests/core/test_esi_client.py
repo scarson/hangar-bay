@@ -28,6 +28,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from email.utils import format_datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1241,7 +1242,8 @@ async def test_an_item_page_recovers_within_the_retry_budget():
 
 ESI_REQUESTS = "hangar_bay_esi_requests_total"
 ESI_ROUTES = {
-    "contract_items", "region_contracts", "universe_static", "universe_resolve", "other",
+    "contract_items", "region_contracts", "universe_static", "universe_stations",
+    "universe_resolve", "market_orders", "market_prices", "other",
 }
 ESI_OUTCOMES = {
     "ok", "not_modified", "client_error", "rate_limited", "server_error", "network_error",
@@ -1394,9 +1396,11 @@ ID_IN_PATH = 60003760
         (lambda c: c.get_universe_type(ID_IN_PATH), "universe_static"),
         (lambda c: c.get_universe_group(ID_IN_PATH), "universe_static"),
         (lambda c: c.get_universe_category(ID_IN_PATH), "universe_static"),
-        (lambda c: c.get_universe_station(ID_IN_PATH), "universe_static"),
+        (lambda c: c.get_universe_station(ID_IN_PATH), "universe_stations"),
         (lambda c: c.resolve_ids_to_names([ID_IN_PATH]), "universe_resolve"),
         (lambda c: c.resolve_names(["Rifter"]), "universe_resolve"),
+        (lambda c: c.get_region_sell_orders_page(ID_IN_PATH, 1), "market_orders"),
+        (lambda c: c.get_market_prices(), "market_prices"),
         (lambda c: c.get_esi_data_with_etag_caching(f"/v1/killmails/{ID_IN_PATH}/"), "other"),
     ],
 )
@@ -1406,7 +1410,7 @@ async def test_route_label_never_contains_an_id(call, route):
 
     def respond(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path.startswith("/v1/contracts/") or path.startswith("/v1/killmails/"):
+        if path.startswith(("/v1/contracts/", "/v1/killmails/", "/v1/markets/")):
             row = {**ITEM_ROWS[0], "contract_id": ITEM_CONTRACT_ID}
             return httpx.Response(200, json=[row], headers={"X-Pages": "1"})
         return httpx.Response(200, json=[] if path == "/v3/universe/names/" else {"name": "x"})
@@ -2130,7 +2134,7 @@ def governed(monkeypatch):
 
 async def test_every_lane_has_a_wait_series_from_startup():
     """increase() cannot see the first jump of a series that appears holding a value."""
-    assert set(_governor_waited()) == {"interactive", "discovery", "enrichment"}
+    assert set(_governor_waited()) == {"interactive", "discovery", "enrichment", "prices"}
 
 
 async def test_a_client_waits_for_the_window_to_end_before_its_next_request(governed, caplog):
@@ -2380,4 +2384,98 @@ async def test_a_cached_object_needs_no_budget(governed):
         client.redis_client.get = AsyncMock(return_value=json.dumps(TYPE_PAYLOAD).encode())
         assert await client.get_universe_type(587) == TYPE_PAYLOAD
 
+    assert governed.slept == []
+
+
+# --- market prices ----------------------------------------------------------
+# A region's order book is about 100 MB of JSON, four times the size of the Valkey instance
+# that also holds user sessions. So these fetches must not store anything there.
+
+FORGE = 10000002
+
+
+def _json_body(text: str, **headers: str) -> httpx.Response:
+    """A 200 with exactly this body, so that a number keeps the digits ESI sent."""
+    return httpx.Response(200, content=text.encode(), headers=headers)
+
+
+async def test_an_order_page_comes_with_exact_prices_and_the_page_count():
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return _json_body(
+            '[{"order_id": 1, "price": 123456789012345678.91}]', **{"X-Pages": "293"}
+        )
+
+    async with _client_over(respond) as client:
+        page = await client.get_region_sell_orders_page(FORGE, 7)
+        assert client.redis_client.ops == []
+
+    assert page == ([{"order_id": 1, "price": Decimal("123456789012345678.91")}], 293)
+    assert requests == [
+        "https://esi.evetech.net/v1/markets/10000002/orders/?order_type=sell&page=7"
+    ]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(404, json={"error": "Requested page does not exist!"}),
+        httpx.Response(204),
+        _json_body("[]"),
+        _json_body("not json", **{"X-Pages": "1"}),
+        _json_body('{"error": "x"}', **{"X-Pages": "1"}),
+    ],
+    ids=["missing page", "no content", "no page count", "not JSON", "not a list"],
+)
+async def test_an_unusable_order_page_is_a_failure(response):
+    async with _client_over(lambda request: response) as client:
+        with pytest.raises(ESIRequestFailedError, match="/v1/markets/10000002/orders/"):
+            await client.get_region_sell_orders_page(FORGE, 2)
+
+
+async def test_market_averages_are_exact_and_need_no_page_count():
+    """ESI serves the averages as one list, without an X-Pages header."""
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return _json_body('[{"type_id": 18, "average_price": 123456789012345678.91}]')
+
+    async with _client_over(respond) as client:
+        averages = await client.get_market_prices()
+        assert client.redis_client.ops == []
+
+    assert averages == [{"type_id": 18, "average_price": Decimal("123456789012345678.91")}]
+    assert requests == ["https://esi.evetech.net/v1/markets/prices/"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [httpx.Response(404), _json_body("not json"), _json_body('{"error": "x"}')],
+    ids=["missing", "not JSON", "not a list"],
+)
+async def test_unusable_market_averages_are_a_failure(response):
+    async with _client_over(lambda request: response) as client:
+        with pytest.raises(ESIRequestFailedError, match="/v1/markets/prices/"):
+            await client.get_market_prices()
+
+
+@pytest.mark.parametrize("status", [420, 429])
+async def test_a_client_without_patience_stops_at_the_first_rate_limit(governed, status):
+    requests = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, headers={"Retry-After": "5"})
+
+    async with _client_over(
+        refuse, governor=governed.governor, rate_limit_wait_budget=0
+    ) as client:
+        with pytest.raises(ESIRequestFailedError) as failure:
+            await client.get_region_sell_orders_page(FORGE, 1)
+
+    assert failure.value.status_code == status
+    assert len(requests) == 1
     assert governed.slept == []

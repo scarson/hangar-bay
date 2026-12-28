@@ -1,0 +1,11 @@
+# ABOUTME: Schedule for hangar-bay-update.service.
+# ABOUTME: Enable with: systemctl enable --now hangar-bay-update.timer
+[Unit]
+Description=Install a new Hangar Bay release if there is one (schedule)
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

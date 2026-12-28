@@ -3,9 +3,11 @@ import json
 import logging
 import math
 import re
+from contextlib import contextmanager
 from functools import partial
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Mapping, Optional
 from datetime import datetime, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -36,6 +38,11 @@ RATE_LIMIT_SLEEP_CEILING = 60.0
 # own limits apply to each read, so a response arriving in a trickle never meets them.
 ESI_ATTEMPT_TIMEOUT_SECONDS = 60.0
 
+# Once ESI has kept one fetch waiting this long, over all its pages and attempts, a deadline
+# that cuts it off has shown it to be too slow. More than any healthy answer takes, and less
+# than an enrichment run keeps back for type lookups (ITEM_FETCH_RESERVE_SECONDS).
+SLOW_FETCH_SECONDS = 45.0
+
 # How many times one request may be held back by the governor. The budget it waits for can be
 # spent again by others while it sleeps, so without a limit it might never be sent.
 MAX_GOVERNOR_WAITS = 3
@@ -55,8 +62,11 @@ SWEEP_EXPIRY_SETTLE_SECONDS = 2.0
 _ESI_ROUTES = (
     ("contract_items", re.compile(r"^(?:/v\d+)?/contracts/public/items/")),
     ("region_contracts", re.compile(r"^(?:/v\d+)?/contracts/public/")),
-    ("universe_static", re.compile(r"^(?:/v\d+)?/universe/(?:types|groups|categories|stations)/")),
+    ("universe_static", re.compile(r"^(?:/v\d+)?/universe/(?:types|groups|categories)/")),
+    ("universe_stations", re.compile(r"^(?:/v\d+)?/universe/stations/")),
     ("universe_resolve", re.compile(r"^(?:/v\d+)?/universe/(?:names|ids)/")),
+    ("market_orders", re.compile(r"^(?:/v\d+)?/markets/\d+/orders/")),
+    ("market_prices", re.compile(r"^(?:/v\d+)?/markets/prices/")),
 )
 
 
@@ -197,6 +207,24 @@ def _rate_limit_wait(retry_after: Optional[str], attempt: int, backoff_factor: f
     if not math.isfinite(wait) or wait <= 0:
         wait = backoff_factor * (2 ** attempt)
     return min(wait, RATE_LIMIT_SLEEP_CEILING)
+
+
+class _AnswerTime:
+    """How long ESI has kept one fetch waiting. Pauses of the client's own do not count."""
+
+    def __init__(self, deadline: Optional[Deadline]):
+        self.seconds = 0.0
+        self._deadline = deadline
+
+    async def of(self, send: Callable[[], Awaitable[httpx.Response]]) -> httpx.Response:
+        """Issue one attempt and count the time it takes, also if it is cut off."""
+        if self._deadline is None:
+            return await send()
+        time_left = self._deadline.remaining()
+        try:
+            return await send()
+        finally:
+            self.seconds += time_left - self._deadline.remaining()
 
 
 class ESIClient:
@@ -535,12 +563,21 @@ class ESIClient:
         After page 1 it means the contract went away mid-walk, which is a failure.
         """
         path = f"/v1/contracts/public/items/{contract_id}/"
+        with self._one_fetch(path) as answer_time:
+            return await self._walk_item_pages(path, answer_time)
+
+    async def _walk_item_pages(
+        self, path: str, answer_time: _AnswerTime
+    ) -> list[dict[str, Any]]:
+        """Read every page of an item list, or raise."""
         items: list[dict[str, Any]] = []
         total_pages = None
         page = 1
         while True:
             page_path = f"{path}?page={page}"
-            response = await self._get_with_transient_retry(page_path)
+            response = await self._get_with_transient_retry(
+                page_path, answer_time=answer_time
+            )
             if response.status_code == 204 and page == 1:
                 return []
             page_items, response_pages = self._read_page(response, "item")
@@ -559,25 +596,40 @@ class ESIClient:
             raise ESIRequestFailedError(200, f"Repeated item records for {path}")
         return items
 
+    async def get_region_sell_orders_page(
+        self, region_id: int, page: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        """One page of a region's sell orders and the page total it advertises, or raises.
+
+        Prices are Decimals. Nothing is cached: a region's whole book is larger than the
+        Valkey instance, and storing it would evict user sessions (pitfall DEPLOY-3).
+
+        ESI replaces the book every five minutes, sooner than a caller can read all of it,
+        so pages can come from different versions. The total can change with them.
+        """
+        response = await self._get_with_transient_retry(
+            f"/v1/markets/{region_id}/orders/?order_type=sell&page={page}"
+        )
+        return self._read_page(response, "market order", parse_float=Decimal)
+
+    async def get_market_prices(self) -> list[dict[str, Any]]:
+        """ESI's average and adjusted price of every type, as Decimals, or raises.
+
+        Uncached for the same reason as the order pages. Either price can be absent.
+        """
+        response = await self._get_with_transient_retry("/v1/markets/prices/")
+        return self._read_rows(response, "market price", parse_float=Decimal)
+
     def _read_page(
-        self, response: httpx.Response, kind: str
+        self, response: httpx.Response, kind: str, **json_options: Any
     ) -> tuple[list[dict[str, Any]], int]:
         """One page's rows and the page total it advertises. `kind` names it in errors.
 
         ESI does not document X-Pages as required, so failing without it is this
         client's own policy: completeness cannot be established any other way.
         """
+        payload = self._read_rows(response, kind, **json_options)
         path = response.request.url.raw_path.decode("ascii")
-        if response.status_code != 200:
-            raise ESIRequestFailedError(
-                response.status_code, f"Unexpected {kind} response for {path}"
-            )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ESIRequestFailedError(200, f"Invalid {kind} JSON for {path}") from exc
-        if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
-            raise ESIRequestFailedError(200, f"Invalid {kind} array for {path}")
         try:
             total_pages = int(response.headers.get("X-Pages"))
         except (TypeError, ValueError) as exc:
@@ -585,6 +637,40 @@ class ESIClient:
         if total_pages < 1:
             raise ESIRequestFailedError(200, f"Invalid X-Pages for {path}")
         return payload, total_pages
+
+    def _read_rows(
+        self, response: httpx.Response, kind: str, **json_options: Any
+    ) -> list[dict[str, Any]]:
+        """The rows of a response that must be a 200 holding a list of objects."""
+        path = response.request.url.raw_path.decode("ascii")
+        if response.status_code != 200:
+            raise ESIRequestFailedError(
+                response.status_code, f"Unexpected {kind} response for {path}"
+            )
+        try:
+            payload = response.json(**json_options)
+        except ValueError as exc:
+            raise ESIRequestFailedError(200, f"Invalid {kind} JSON for {path}") from exc
+        if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
+            raise ESIRequestFailedError(200, f"Invalid {kind} array for {path}")
+        return payload
+
+    @contextmanager
+    def _one_fetch(self, path: str) -> Iterator[_AnswerTime]:
+        """Time one fetch, and let a deadline that cuts it off mean failure if ESI was slow.
+
+        Being stopped says nothing about what was asked for, so a caller asks for it again,
+        and first. Something ESI is always too slow with would then use up every run.
+        """
+        answer_time = _AnswerTime(self.deadline)
+        try:
+            yield answer_time
+        except ESIDeadlineExceededError as error:
+            if answer_time.seconds < SLOW_FETCH_SECONDS:
+                raise
+            raise ESIRequestFailedError(
+                message=f"ESI took over {answer_time.seconds:.0f}s to answer {path}"
+            ) from error
 
     async def _wait_out_rate_limit_or_give_up(
         self, path: str, response: httpx.Response, attempt: int, max_retries: int, backoff_factor: float
@@ -685,7 +771,10 @@ class ESIClient:
         return response
 
     async def _get_with_transient_retry(
-        self, path: str, headers: Optional[Dict[str, str]] = None
+        self,
+        path: str,
+        headers: Optional[Dict[str, str]] = None,
+        answer_time: Optional[_AnswerTime] = None,
     ) -> httpx.Response:
         """GET with bounded retry on transient failures (5xx + network errors).
 
@@ -695,13 +784,13 @@ class ESIClient:
         """
         max_retries = 3
         backoff_factor = 0.5  # seconds
+        answer_time = answer_time or _AnswerTime(self.deadline)
+        send = partial(answer_time.of, partial(self.http_client.get, path, headers=headers))
         response = None
         last_exception = None
         for attempt in range(max_retries):
             try:
-                response = await self._send(
-                    path, partial(self.http_client.get, path, headers=headers)
-                )
+                response = await self._send(path, send)
                 # 420 (ESI error limit) and 429 (token bucket) mean "come back later", not
                 # "this request failed". Treating them as ordinary 4xx burns error budget and
                 # records the run as successful over missing data.
@@ -758,7 +847,8 @@ class ESIClient:
         # Transient failures (5xx + network) are retried so a blip on
         # /universe/types|groups doesn't silently un-enrich a run's ship contracts.
         # 4xx (e.g. 404) still falls straight through to raise_for_status below.
-        response = await self._get_with_transient_retry(path)
+        with self._one_fetch(path) as answer_time:
+            response = await self._get_with_transient_retry(path, answer_time=answer_time)
 
         response.raise_for_status()
         # A malformed 2xx body (e.g. an upstream HTML error page) must not escape as a raw
