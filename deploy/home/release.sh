@@ -37,7 +37,7 @@ fetch_release() {
 # On its own and before install_release: `docker compose up` replaces the containers before it runs a
 # migration they depend on, so one that failed there would leave the site down (DEPLOY-11).
 migrate_with_release() {
-  API_IMAGE=$registry-api:$version docker compose run --rm migrate
+  HANGAR_BAY_MIGRATION_IMAGE=$registry-api:$version docker compose run --rm migrate
 }
 
 install_release() {

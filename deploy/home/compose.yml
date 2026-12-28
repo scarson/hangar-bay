@@ -13,8 +13,8 @@ x-hardened: &hardened
 
 x-api: &api
   # A local tag that update.sh moves once a release's migrations have succeeded, so that `up` by hand
-  # never starts a version that was refused. API_IMAGE is how update.sh runs those migrations.
-  image: ${API_IMAGE:-${COMPOSE_PROJECT_NAME}-api:installed}
+  # never starts a version that was refused. HANGAR_BAY_MIGRATION_IMAGE is how update.sh runs those migrations.
+  image: ${HANGAR_BAY_MIGRATION_IMAGE:-${COMPOSE_PROJECT_NAME}-api:installed}
   pull_policy: never
   user: "1000:1000"
   tmpfs: [/tmp]
