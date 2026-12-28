@@ -1,0 +1,11 @@
+# ABOUTME: Schedule for hangar-bay-backup.service.
+# ABOUTME: Enable with: systemctl enable --now hangar-bay-backup.timer
+[Unit]
+Description=Back up the Hangar Bay database (schedule)
+
+[Timer]
+OnCalendar=*-*-* 09:40:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

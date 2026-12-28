@@ -1,0 +1,11 @@
+# ABOUTME: Install a new Hangar Bay release if there is one.
+# ABOUTME: Started by hangar-bay-update.timer; output goes to the journal.
+[Unit]
+Description=Install a new Hangar Bay release if there is one
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/hangar-bay/deploy/home/update.sh

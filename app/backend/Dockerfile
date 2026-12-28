@@ -20,6 +20,10 @@ COPY --from=build /install /usr/local
 COPY src/ ./src/
 ENV PYTHONPATH=/app/src \
     PYTHONUNBUFFERED=1
+# Set when GitHub Actions builds the image, so /ready can say which commit is running.
+ARG GIT_COMMIT=""
+ENV GIT_COMMIT=$GIT_COMMIT
+LABEL org.opencontainers.image.revision=$GIT_COMMIT
 EXPOSE 8000
 # --workers 1 is a design constraint, not a tuning choice (spec §2). Do not raise it.
 CMD ["sh", "-c", "uvicorn fastapi_app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
