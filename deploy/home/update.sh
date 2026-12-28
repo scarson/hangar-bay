@@ -1,59 +1,29 @@
 #!/usr/bin/env bash
-# ABOUTME: Installs the published release if it differs from what is running, and checks that it works.
+# ABOUTME: Installs the published release if it differs from the installed one, and checks that it works.
 # ABOUTME: Run by hand for the first start, then every five minutes by hangar-bay-update.timer.
 set -euo pipefail
 cd "$(dirname "$0")"
+. ./release.sh
 
-exec 9>.update.lock
-flock -n 9 || { echo "another update or restore is running"; exit 0; }
+lock_or_exit 0
+fetch_release || exit 0
 
-docker compose pull --quiet api web
-
-images=$(docker compose config --images)
-api_image=$(grep -m1 '/hangar-bay-api:' <<<"$images")
-web_image=$(grep -m1 '/hangar-bay-web:' <<<"$images")
-revision() { docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$1"; }
-commit=$(revision "$api_image")
-if [ "$commit" != "$(revision "$web_image")" ]; then
-  echo "the two images are from different commits, so a release is still being published; trying again later"
+installed=$(label "$project-api:installed" org.opencontainers.image.revision)
+if [ "$installed" = "$commit" ] && [ "$(label "$project-web:installed" org.opencontainers.image.revision)" = "$commit" ]; then
+  site_works || start_site
   exit 0
 fi
 
-running_commit() {
-  local id
-  id=$(docker compose ps --quiet "$1")
-  [ -z "$id" ] || docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$id"
-}
-running=$(running_commit api)
-
-is_ready() {
-  curl -fsS --max-time 5 http://127.0.0.1:8080/api/v1/ready 2>/dev/null | grep -q "\"commit\":\"$commit\""
-}
-
-if [ "$running" = "$commit" ] && [ "$(running_commit web)" = "$commit" ]; then
-  is_ready && exit 0
-  echo "$commit is installed but not ready; see: docker compose logs api" >&2
-  exit 1
-fi
-
-echo "installing $commit (running: ${running:-nothing})"
-# Named after the commit, so a release that keeps failing makes one backup and not one per attempt.
-if [ -n "$(docker compose ps --quiet postgres)" ]; then
+echo "installing $commit (installed: ${installed:-nothing})"
+# The marker says that the backup for this release exists and that its migration may have run. After
+# an interruption in between, a second backup would replace the good one with migrated data.
+if [ -n "$installed" ] && [ "$(cat .installing 2>/dev/null)" != "$commit" ]; then
+  docker compose up --detach --wait postgres
   ./backup.sh "before-$commit"
+  echo "$commit" > .installing
 fi
-
-# On its own, before anything is replaced: `up` recreates the site's containers first and only then
-# runs migrations, so a migration that failed there would leave the site down.
-docker compose run --rm migrate
-docker compose up --detach --remove-orphans
-
-for _ in $(seq 1 60); do
-  if is_ready; then
-    echo "running $commit"
-    docker image prune --force >/dev/null
-    exit 0
-  fi
-  sleep 2
-done
-echo "installed $commit, but it did not report ready within two minutes; see: docker compose logs api" >&2
-exit 1
+# A failed migration is undone as a whole, so the next attempt may take a fresh backup.
+migrate_with_release || { rm -f .installing; exit 1; }
+install_release
+rm -f .installing
+docker image prune --force >/dev/null

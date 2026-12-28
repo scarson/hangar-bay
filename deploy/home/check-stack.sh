@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ABOUTME: Starts the stack with throwaway settings and checks the pages, the API and a backup and restore.
-# ABOUTME: Usage: check-stack.sh <image tag>. For CI: it refuses to run where a .env exists.
+# ABOUTME: Usage: check-stack.sh <image tag>. For CI; it uses its own project, never a real installation's.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -8,6 +8,10 @@ if [ -e .env ]; then
   echo "there is a .env here, so this is a real installation; not touching it" >&2
   exit 2
 fi
+# Containers, volumes and image tags all carry this name. Without it, a run from a second copy of the
+# repository would act on the real installation, and clean up by deleting its database.
+export COMPOSE_PROJECT_NAME=hangar-bay-check
+export SKIP_PULL=yes
 umask 077
 cat > .env <<SETTINGS
 PUBLIC_ORIGIN=https://stack-check.invalid
@@ -25,30 +29,27 @@ finish() {
   status=$?
   [ $status = 0 ] || docker compose logs --tail 60 migrate api web || true
   docker compose down --volumes --timeout 5 >/dev/null 2>&1 || true
-  rm -rf .env .update.lock backups
+  docker image rm hangar-bay-check-api:installed hangar-bay-check-web:installed >/dev/null 2>&1 || true
+  rm -rf .env .update.lock .installing backups check-override.yml
   exit $status
 }
 trap finish EXIT
 
-# The tunnel needs a real token. restore.sh starts it anyway, and nothing here waits for it.
+# The tunnel needs a real token, so an idle container stands in for it.
+cat > check-override.yml <<OVERRIDE
+services:
+  cloudflared: { image: "caddy:2-alpine", command: sleep infinity }
+OVERRIDE
+export COMPOSE_FILE=compose.yml:check-override.yml
 export COMPOSE_PROGRESS=quiet
+
 site=http://127.0.0.1:8080
 expect() { # expect <status> <path>
   local got
   got=$(curl -s -o /dev/null -w '%{http_code}' "$site$2")
   [ "$got" = "$1" ] || { echo "$2 answered $got, expected $1" >&2; exit 1; }
 }
-wait_until_ready() {
-  for _ in $(seq 1 60); do
-    curl -fsS "$site/api/v1/ready" 2>/dev/null | grep '"db":"ok","cache":"ok"' && return
-    sleep 1
-  done
-  echo "the backend never became ready" >&2
-  exit 1
-}
-
-docker compose up --detach web
-wait_until_ready
+./update.sh
 expect 200 /
 expect 200 /contracts/123
 expect 404 /assets/missing.js
@@ -62,5 +63,4 @@ sql "CREATE TABLE restore_check AS SELECT 1 AS present"
 sql "DROP TABLE restore_check"
 ./restore.sh backups/check.dump --replace-everything
 [ "$(sql "SELECT present FROM restore_check")" = 1 ]
-wait_until_ready
 echo "the stack works"

@@ -2,3 +2,5 @@
 render-source.env
 backups/
 .update.lock
+.installing
+check-override.yml

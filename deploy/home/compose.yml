@@ -12,7 +12,10 @@ x-hardened: &hardened
     options: { max-size: 10m, max-file: "5" }
 
 x-api: &api
-  image: ghcr.io/scarson/hangar-bay-api:${HANGAR_BAY_VERSION:-release}
+  # A local tag that update.sh moves once a release's migrations have succeeded, so that `up` by hand
+  # never starts a version that was refused. API_IMAGE is how update.sh runs those migrations.
+  image: ${API_IMAGE:-${COMPOSE_PROJECT_NAME}-api:installed}
+  pull_policy: never
   user: "1000:1000"
   tmpfs: [/tmp]
   networks: [app, data]
@@ -48,13 +51,14 @@ services:
 
   web:
     <<: *hardened
-    image: ghcr.io/scarson/hangar-bay-web:${HANGAR_BAY_VERSION:-release}
+    image: ${COMPOSE_PROJECT_NAME}-web:installed
+    pull_policy: never
     # On the server itself only, for update.sh and for looking at the site without the tunnel.
     ports: ["127.0.0.1:8080:8080"]
     networks: [edge, app]
     depends_on: [api]
 
-  # Runs to completion before `api` starts. update.sh also runs it before replacing anything.
+  # Runs to completion before `api` starts. update.sh also runs it, before it replaces anything.
   migrate:
     <<: [*api, *hardened]
     restart: "no"

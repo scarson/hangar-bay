@@ -701,7 +701,7 @@ A shutdown does the same: `stop_scheduler` cancels the jobs that are still runni
 
 **Why It Matters:** The site goes down on exactly the release that should have been refused, and it stays down until somebody notices.
 
-**The Fix:** `deploy/home/update.sh` runs `docker compose run --rm migrate` on its own and calls `up` only if that succeeds. Do NOT merge the two into one `up`. The `depends_on` stays, for a start by hand.
+**The Fix:** `deploy/home/update.sh` runs `docker compose run --rm migrate` on its own and calls `up` only if that succeeds. Do NOT merge the two into one `up`. The containers use the local tag `installed`, which moves only after the migrations succeeded: if they used the downloaded tag, an `up` by hand after a refused release would do the same damage.
 
 **Where It Bit Us:** Not in production. Found while testing the self-hosted stack with an image whose migration raises an error (2026-12-28, Compose v5.8.1).
 

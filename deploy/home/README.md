@@ -13,7 +13,8 @@ visitor → Cloudflare → cloudflared → web (Caddy) ┬→ the React app
 A release needs no access to the server. When CI passes on `main`, `.github/workflows/images.yml`
 publishes two images. `update.sh`, run by a timer every five minutes, notices them, backs up the
 database, runs the migrations and then swaps the containers, with a few seconds of downtime. If a
-migration fails, the running version stays up.
+migration fails, the running version stays up. If the new version itself does not work, it stays
+installed and broken until you undo it, as described at the end.
 
 ## Set up
 
@@ -52,7 +53,8 @@ migration fails, the running version stays up.
    address. The Images workflow then waits for the server to run the new release, tests the live site,
    and fails if either goes wrong. Without the variable, a release that never arrives goes unnoticed.
 
-Signing in does not work on the test address, because EVE only returns people to the address
+Until the domain has moved, the site on Render gets no new versions by itself: run the Deploy workflow
+by hand if it should. Signing in does not work on the test address, because EVE only returns people to the address
 registered for the application. Check it after moving the domain.
 
 ## Copy the data from Render
@@ -71,22 +73,28 @@ searches, watchlists and expired contracts. `TOKEN_CIPHER_KEYS` must be the valu
    ```
 3. Copy and load it. This replaces everything in the database on this server:
    ```bash
+   umask 077          # the dump holds accounts
    mkdir -p backups
    docker run --rm --env-file render-source.env postgres:18-alpine pg_dump --format=custom > backups/render.dump
    ./restore.sh backups/render.dump --replace-everything
    rm render-source.env
    ```
-4. Remove your address from Render's access control again.
+4. Remove your address from Render's access control again. Copy the dump somewhere else if you want to
+   keep it: like every dump in `backups/`, it is deleted after 14 days.
 
 ## Move the domain
 
 1. In Cloudflare's DNS settings, delete the records of `hangarbay.app` that point to Render. The site is
    down from here until the next step is done.
 2. Add a second route to the tunnel: `hangarbay.app` to `http://web:8080`.
-3. Set `PUBLIC_ORIGIN=https://hangarbay.app` in `.env`, then run `docker compose up -d`.
+3. Set `PUBLIC_ORIGIN=https://hangarbay.app` in `.env`, and `DISCORD_DELIVERY_ENABLED` to what Render has.
+   Then run `docker compose up -d`.
 4. Change `SELF_HOSTED_ORIGIN` in GitHub to match, and sign in once to check that it works.
 
-Keep Render for a few days. To go back, delete the tunnel's route and restore the old DNS records.
+5. Suspend the `hangar-bay-api` service in Render. Left running, it would send every Discord alert twice.
+
+Keep Render's services for a few days. To go back, resume that service, delete the tunnel's route and
+restore the old DNS records.
 
 ## Look after it
 
@@ -96,14 +104,19 @@ Keep Render for a few days. To go back, delete the tunnel's route and restore th
 | See why an update failed | `journalctl -u hangar-bay-update` |
 | Read the logs | `docker compose logs --tail 200 api` |
 | Change a setting | edit `.env`, then `docker compose up -d` |
-| Roll back | run the Images workflow by hand with an older commit of `main` |
-| Stay on one commit | set `HANGAR_BAY_VERSION` to its full SHA in `.env`, then `./update.sh` |
+| Stop the site for a while | `systemctl stop hangar-bay-update.timer` first, or it is started again |
+| Undo a release without migrations | set `HANGAR_BAY_VERSION` to the full SHA before it in `.env`, then `./update.sh` |
 | Restore a backup | `./restore.sh backups/<file>.dump --replace-everything` |
-| Take changes to these files | `git -C /opt/hangar-bay pull --ff-only`, then `docker compose up -d` |
 
-- **Rolling back past a migration does not work**, on any host (DEPLOY-7 in
-  `docs/pitfalls/implementation-pitfalls.md`). Revert the code in a new commit, or restore the backup
-  that was made just before the update, `backups/before-<commit>.dump`.
+- **To undo a release with migrations**, set `HANGAR_BAY_VERSION` to the commit before it, then restore
+  the backup made just before the update, `backups/before-<commit>.dump`. Without the first step the
+  same migrations run again. Whatever happened after the update is lost. An older version cannot run on
+  the newer database (DEPLOY-7 in `docs/pitfalls/implementation-pitfalls.md`).
+- **After undoing a release**, the site stays on that commit until you set `HANGAR_BAY_VERSION=release`.
+  `journalctl -u hangar-bay-update` shows which commit was installed before which.
+- **A release that needs a changed `compose.yml` is not installed by itself.** The update fails, GitHub's
+  check fails too, and the journal shows the commands to run. If files in `systemd/` changed, copy them
+  again as in the setup.
 - **Backups stay on this VM** for 14 days, so they do not survive losing it. Schedule Proxmox backups
   of the VM to another disk or machine. Keep a copy of `.env` in your password manager: without
   `TOKEN_CIPHER_KEYS`, a restored database cannot use the stored EVE sign-ins or Discord webhooks.
