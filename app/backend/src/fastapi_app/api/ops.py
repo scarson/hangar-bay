@@ -87,7 +87,8 @@ async def ready(request: Request, response: Response):
     cache_ok, freshness = await _probe_cache(request)
     age, outcome = _freshness_fields(freshness)
     checks: dict[str, object] = {
-        "commit": os.environ.get("RENDER_GIT_COMMIT", "unknown"),
+        # The published images carry GIT_COMMIT; Render sets its own variable at runtime.
+        "commit": os.environ.get("GIT_COMMIT") or os.environ.get("RENDER_GIT_COMMIT") or "unknown",
         "db": "ok" if db_ok else "error",
         "cache": "ok" if cache_ok else "error",
         "last_ingest_age_seconds": age,
