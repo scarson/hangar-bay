@@ -44,6 +44,9 @@ the function on request. Later, the job stores results in their own table so the
   server errors, refused connections and slow answers itself, but not a connection that ESI closed.
 - **Task 1.5, 2026-12-27.** The measurement after a pull reads one `REPEATABLE READ` snapshot, so an
   ingestion commit cannot mix two sweeps in its counts. It may take at most 5 minutes.
+- **Tasks 1.4 and 1.5, 2026-12-27.** The time limits of the pull, its commit and the measurement use
+  `time_limit` (`services/job_limits.py`). A plain `asyncio.timeout` left the job stuck until a restart
+  when the database stopped answering (pitfall DEPLOY-9, one cancellation does not end such a query).
 - **Task 1.4, 2026-12-27.** Only the first run of a process is skipped for prices under an hour old.
   Applied to every run, the check would skip every second one.
 

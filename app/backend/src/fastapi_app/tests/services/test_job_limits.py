@@ -1,22 +1,20 @@
 # ABOUTME: Tests that a job's time limits hold even while the database does not answer.
-# ABOUTME: A small TCP proxy in front of the test database stands in for a frozen server.
+# ABOUTME: Runs the real jobs against a database that freezes while they write to it.
 import asyncio
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app.services import (
     background_aggregation,
     contract_enrichment,
     ingestion_backlog,
 )
-from fastapi_app.services.job_limits import JobLimits
-from fastapi_app.tests.conftest import TEST_DATABASE_URL
+from fastapi_app.services.job_limits import JobLimits, time_limit
+from fastapi_app.tests.freezing_database import FreezingDatabase
 from fastapi_app.tests.ingestion_double import (
     SESSION_USERS,
     EsiServer,
@@ -28,57 +26,6 @@ from fastapi_app.tests.ingestion_double import (
 pytestmark = pytest.mark.asyncio
 
 REGION = 10000002
-
-
-class _FreezingDatabase:
-    """A proxy to the test database that forwards everything until it is frozen."""
-
-    def __init__(self):
-        self.url = make_url(TEST_DATABASE_URL)
-        self.frozen = False
-        self._writers: list[asyncio.StreamWriter] = []
-        self._pumps: list[asyncio.Task] = []
-
-    async def _pump(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        while data := await reader.read(65536):
-            if self.frozen:
-                await asyncio.Event().wait()
-            writer.write(data)
-
-    async def _connect(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ):
-        db_reader, db_writer = await asyncio.open_connection(
-            self.url.host, self.url.port
-        )
-        self._writers += [writer, db_writer]
-        self._pumps += [
-            asyncio.create_task(self._pump(reader, db_writer)),
-            asyncio.create_task(self._pump(db_reader, writer)),
-        ]
-
-    @asynccontextmanager
-    async def sessions(self):
-        """A session factory whose connections all pass through the proxy."""
-        server = await asyncio.start_server(self._connect, "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
-        engine = create_async_engine(self.url.set(host="127.0.0.1", port=port))
-        tasks_before = asyncio.all_tasks()
-        try:
-            yield async_sessionmaker(engine, expire_on_commit=False)
-        finally:
-            for pump in self._pumps:
-                pump.cancel()
-            for writer in self._writers:
-                writer.close()
-            server.close()
-            await engine.dispose()
-            # Closing a connection that was dropped goes on waiting for the database. Left
-            # alone, those tasks are reported as errors in whichever test runs later.
-            left_over = asyncio.all_tasks() - tasks_before
-            for task in left_over:
-                task.cancel()
-            await asyncio.gather(*left_over, return_exceptions=True)
 
 
 @pytest.fixture
@@ -95,6 +42,23 @@ def short_limits(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         "fastapi_app.services.job_limits.UNWIND_SECONDS", 0.2, raising=False
     )
+
+
+async def test_restarting_a_limit_puts_off_both_cancellations(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr("fastapi_app.services.job_limits.UNWIND_SECONDS", 0.05)
+    async with time_limit(0.1) as limit:
+        limit.restart(5)
+        await asyncio.sleep(0.4)
+    assert not limit.expired()
+
+    with pytest.raises(TimeoutError):
+        async with time_limit(5) as limit:
+            limit.restart(0.1)
+            async with asyncio.timeout(2):
+                await asyncio.Event().wait()
+    assert limit.expired()
 
 
 @pytest.mark.parametrize("job", ["discovery", "enrichment"])
@@ -124,7 +88,7 @@ async def test_a_database_that_stops_answering_cannot_hold_a_job(
         if job == "enrichment":
             await jobs.discovery.run_discovery()
         healthy_sessions = module.AsyncSessionLocal
-        database = _FreezingDatabase()
+        database = FreezingDatabase()
         async with database.sessions() as sessions:
             monkeypatch.setattr(module, "AsyncSessionLocal", sessions)
             upsert = module.bulk_upsert
@@ -158,7 +122,7 @@ async def test_a_database_that_stops_answering_cannot_hold_the_backlog_measureme
     """Each job measures the backlog last, after its own time limit has ended."""
     monkeypatch.setattr(ingestion_backlog, "MEASUREMENT_TIMEOUT_SECONDS", 0.3)
     measure = ingestion_backlog.measure_enrichment_backlog
-    database = _FreezingDatabase()
+    database = FreezingDatabase()
 
     async def measure_in_a_frozen_database(session):
         await session.execute(text("SELECT 1"))

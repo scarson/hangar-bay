@@ -675,7 +675,7 @@ GitHub's Dependabot alerts cover `app/frontend/web/package-lock.json` but not th
 
 **The fix:** cancel a second time. SQLAlchemy then drops the connection without asking the server. For work with a time limit use `time_limit` (`services/job_limits.py`), which does this, and never a bare `asyncio.timeout`, around anything that uses the database.
 
-**How to test it:** a mock that raises, or a killed connection on its own, does not show it. Put a TCP proxy in front of the database and stop forwarding while a query runs, as `tests/services/test_job_limits.py` does.
+**How to test it:** a mock that raises, or a killed connection on its own, does not show it. Put a TCP proxy in front of the database and stop forwarding while a query runs: `FreezingDatabase` (`tests/freezing_database.py`) is that proxy, and `tests/services/test_job_limits.py` shows its use.
 
 A shutdown does the same: `stop_scheduler` cancels the jobs that are still running half way through its 10 s wait a second time. When connections died during a shutdown, about a fifth of the cancelled runs ended only then.
 

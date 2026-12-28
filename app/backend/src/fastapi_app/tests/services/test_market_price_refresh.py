@@ -21,6 +21,7 @@ from fastapi_app.core.scheduler import add_market_price_refresh_job, create_sche
 from fastapi_app.models import Contract, ContractItem, MarketTypePrice
 from fastapi_app.services.market_price_refresh import MarketPriceRefreshService
 from fastapi_app.services.scheduled_jobs import run_market_price_refresh_job
+from fastapi_app.tests.freezing_database import FreezingDatabase
 
 NOW = datetime(2026, 12, 27, 13, 0, tzinfo=timezone.utc)
 JITA = 60003760
@@ -403,6 +404,52 @@ async def test_a_pull_that_reaches_its_commit_in_time_is_not_reported_as_discard
     world.market.sell({587: 11})
     assert (await world.refresh())["success"] is True
     assert await world.prices() == {587: 11}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("freezes", ["while replacing", "at the commit", "while measuring"])
+async def test_a_database_that_stops_answering_cannot_hold_the_job(world, monkeypatch, freezes):
+    """The driver waits for the server to confirm a cancelled query, for ever if need be
+    (DEPLOY-9). The job would keep its only slot, and prices would age until a restart."""
+    world.market.sell({587: 10})
+    await world.refresh()
+    monkeypatch.setattr(settings, "MARKET_PRICE_REFRESH_INTERVAL_SECONDS", 2)
+    monkeypatch.setattr(refresh_mod, "COMMIT_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(refresh_mod, "COVERAGE_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr("fastapi_app.services.job_limits.UNWIND_SECONDS", 0.2)
+    world.market.sell({587: 11})
+    database = FreezingDatabase()
+    replace, measure = refresh_mod._replace_prices, refresh_mod._measure_appraisal_coverage
+
+    async def replace_and_freeze(*args):
+        database.frozen = freezes == "while replacing"
+        await replace(*args)
+        database.frozen = freezes == "at the commit"
+
+    async def freeze_and_measure(*args):
+        database.frozen = True
+        return await measure(*args)
+
+    with monkeypatch.context() as patched, capture_logs() as logs:
+        patched.setattr(refresh_mod, "_replace_prices", replace_and_freeze)
+        patched.setattr(refresh_mod, "_measure_appraisal_coverage", freeze_and_measure)
+        async with database.sessions() as sessions:
+            patched.setattr(refresh_mod, "AsyncSessionLocal", sessions)
+            async with asyncio.timeout(5):
+                await world.service.run_refresh()  # must not raise
+
+    outcomes = {log["event_name"]: log["success"] for log in logs if "event_name" in log}
+    if freezes == "while measuring":
+        assert outcomes == {"market_price_refresh": True, "market_appraisal_coverage": False}
+        assert await world.prices() == {587: 11}
+    else:
+        assert outcomes == {"market_price_refresh": False}
+        assert await world.prices() == {587: 10}
+
+    # The database is back, and so is the job.
+    world.market.sell({587: 12})
+    assert (await world.refresh())["success"] is True
+    assert await world.prices() == {587: 12}
 
 
 @pytest.mark.asyncio
