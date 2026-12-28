@@ -1,0 +1,121 @@
+# ABOUTME: The whole of Hangar Bay on one server, published through a Cloudflare Tunnel.
+# ABOUTME: Settings and secrets come from .env beside this file; see README.md for setup.
+name: hangar-bay
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: &logging
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
+
+x-api: &api
+  # A local tag that update.sh moves once a release's migrations have succeeded, so that `up` by hand
+  # never starts a version that was refused. HANGAR_BAY_MIGRATION_IMAGE is how update.sh runs those migrations.
+  image: ${HANGAR_BAY_MIGRATION_IMAGE:-${COMPOSE_PROJECT_NAME}-api:installed}
+  pull_policy: never
+  user: "1000:1000"
+  tmpfs: [/tmp]
+  networks: [app, data]
+  environment:
+    ENVIRONMENT: production
+    DB_RECREATE_ON_STARTUP: "false"
+    ALEMBIC_CONFIG: /app/src/alembic.ini
+    AGGREGATION_REGION_IDS: "[10000002]"      # a JSON array in a string (ENV-1)
+    AGGREGATION_DEV_CONTRACT_LIMIT: "0"       # 0 lifts the 100-contract limit meant for development
+    MARKET_PRICE_REFRESH_ENABLED: "true"
+    DATABASE_URL: postgresql+asyncpg://hangar_bay:${POSTGRES_PASSWORD:?set it in .env}@postgres:5432/hangar_bay
+    CACHE_URL: redis://valkey:6379/0
+    FRONTEND_ORIGIN: ${PUBLIC_ORIGIN:?set it in .env}
+    ESI_SSO_CALLBACK_URL: ${PUBLIC_ORIGIN}/api/v1/auth/sso/callback
+    ESI_USER_AGENT: ${ESI_USER_AGENT:?set it in .env}
+    # An empty token would leave /metrics open to anyone.
+    METRICS_TOKEN: ${METRICS_TOKEN:?set it in .env}
+    # In production the backend refuses to start without these three.
+    ESI_CLIENT_ID: ${ESI_CLIENT_ID:?set it in .env}
+    ESI_CLIENT_SECRET: ${ESI_CLIENT_SECRET:?set it in .env}
+    TOKEN_CIPHER_KEYS: ${TOKEN_CIPHER_KEYS:?set it in .env}
+    DISCORD_DELIVERY_ENABLED: ${DISCORD_DELIVERY_ENABLED:-false}
+
+services:
+  cloudflared:
+    <<: *hardened
+    image: cloudflare/cloudflared:2026.12.2
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set it in .env}
+    networks: [edge]
+    depends_on: [web]
+
+  web:
+    <<: *hardened
+    image: ${COMPOSE_PROJECT_NAME}-web:installed
+    pull_policy: never
+    # On the server itself only, for update.sh and for looking at the site without the tunnel.
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [edge, app]
+    depends_on: [api]
+
+  # Runs to completion before `api` starts. update.sh also runs it, before it replaces anything.
+  migrate:
+    <<: [*api, *hardened]
+    restart: "no"
+    command: python -m alembic upgrade head
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: [*api, *hardened]
+    # Shutdown first drains requests, then waits up to 10 s for the running jobs (DEPLOY-8).
+    stop_grace_period: 30s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    logging: *logging
+    command: postgres -c shared_buffers=512MB -c effective_cache_size=2GB
+    # Docker's 64 MB default is too little for the shared memory of parallel queries.
+    shm_size: 256mb
+    environment:
+      POSTGRES_USER: hangar_bay
+      POSTGRES_DB: hangar_bay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql      # the parent directory, on purpose (ENV-9)
+    networks: [data]
+    healthcheck:
+      # Over TCP: the image's first-run setup server listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hangar_bay", "-d", "hangar_bay"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  valkey:
+    image: valkey/valkey:7.2-alpine
+    restart: unless-stopped
+    logging: *logging
+    command: valkey-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - valkey_data:/data                      # sign-in sessions survive a restart
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+networks:
+  edge: {}
+  app: {}
+  data:
+    internal: true                             # no route in from, or out to, anything else
+
+volumes:
+  postgres_data: {}
+  valkey_data: {}

@@ -105,7 +105,30 @@ async def test_ready_ok_reports_db_cache_and_freshness(
     assert body["last_ingest_outcome"] == "success"
     assert body["last_ingest_age_seconds"] < 60
     assert body["data_stale"] is False
-    assert body["commit"]  # release identifier (RENDER_GIT_COMMIT or "unknown")
+    assert body["commit"]  # release identifier (see the commit test below)
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({"GIT_COMMIT": "a" * 40}, "a" * 40),
+        ({"RENDER_GIT_COMMIT": "b" * 40}, "b" * 40),
+        # The image declares GIT_COMMIT even when nobody passed it, so empty means absent.
+        ({"GIT_COMMIT": "", "RENDER_GIT_COMMIT": "b" * 40}, "b" * 40),
+        ({"GIT_COMMIT": ""}, "unknown"),
+        ({}, "unknown"),
+    ],
+)
+async def test_ready_reports_the_commit_from_the_image_or_from_render(
+    client: AsyncClient, test_app: FastAPI, monkeypatch: pytest.MonkeyPatch, env, expected
+):
+    _set_db_engine(monkeypatch, _FakeEngine())
+    _set_cache(test_app, monkeypatch, _OpsFakeCache())
+    for name in ("GIT_COMMIT", "RENDER_GIT_COMMIT"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert (await client.get("/ready")).json()["commit"] == expected
 
 
 async def test_ready_probes_db_on_a_dedicated_connection_not_a_request_session(
