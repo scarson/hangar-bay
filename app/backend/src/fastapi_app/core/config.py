@@ -68,10 +68,6 @@ class Settings(BaseSettings):
 
     # Aggregation
     AGGREGATION_SCHEDULER_INTERVAL_SECONDS: int = 3600
-    # The most of a run's time that ESI may take, waits included. A run never uses more
-    # than three quarters of the scheduler interval whatever this says, so that the rest is
-    # left for the database before the next run is due. Zero or less means no limit of its own.
-    AGGREGATION_RUN_BUDGET_SECONDS: int = 2700
     AGGREGATION_REGION_IDS: List[int] = Field(default_factory=lambda: [10000002])
     AGGREGATION_DEV_CONTRACT_LIMIT: int | None = Field(  # DO NOT REMOVE UNLESS INSTRUCTED BY USER
         default=100,

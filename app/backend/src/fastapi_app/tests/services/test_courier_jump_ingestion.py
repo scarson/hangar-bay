@@ -83,7 +83,7 @@ async def _stored_counts(db_session: AsyncSession) -> dict[int, tuple]:
 
 
 async def test_each_kind_of_route_stores_its_two_counts(db_session: AsyncSession):
-    await _service()._process_contracts(
+    await _service().ingest(
         db_session,
         [
             _courier(1, HOME_STATION, HUB_STATION),
@@ -114,7 +114,7 @@ async def test_only_couriers_get_counts_whatever_leads_the_batch(
     would drop them for every courier behind it."""
     sale = _courier(11, HOME_STATION, HUB_STATION, type="item_exchange")
 
-    await _service()._process_contracts(
+    await _service().ingest(
         db_session, [sale, _courier(12, HOME_STATION, HUB_STATION)]
     )
 
@@ -131,12 +131,12 @@ async def test_a_courier_stored_before_the_map_existed_gains_counts_when_next_se
         without_a_map.setattr(
             bg_agg, "solar_system_map", lambda: SolarSystemMap({}, {})
         )
-        await service._process_contracts(
+        await service.ingest(
             db_session, [_courier(21, HOME_STATION, HUB_STATION)]
         )
     assert await _stored_counts(db_session) == {21: (None, None)}
 
-    await service._process_contracts(
+    await service.ingest(
         db_session, [_courier(21, HOME_STATION, HUB_STATION)]
     )
     assert await _stored_counts(db_session) == {21: (2, 3)}
@@ -152,12 +152,12 @@ async def test_a_re_sighted_courier_never_keeps_a_count_for_another_route(
     """Both columns move together, to NULL included: a stale count would describe a route
     the contract does not have."""
     service = _service()
-    await service._process_contracts(
+    await service.ingest(
         db_session, [_courier(31, HOME_STATION, HUB_STATION)]
     )
     assert await _stored_counts(db_session) == {31: (2, 3)}
 
-    await service._process_contracts(db_session, [_courier(31, HOME_STATION, new_end)])
+    await service.ingest(db_session, [_courier(31, HOME_STATION, new_end)])
 
     assert await _stored_counts(db_session) == {31: expected}
 
@@ -175,7 +175,7 @@ async def test_ingestion_without_the_map_file_stores_unknown_and_says_so_once(
     route_graph.solar_system_map.cache_clear()
     try:
         with caplog.at_level(logging.WARNING):
-            persisted = await _service()._process_contracts(
+            persisted = await _service().ingest(
                 db_session,
                 [
                     _courier(41, HOME_STATION, HUB_STATION),

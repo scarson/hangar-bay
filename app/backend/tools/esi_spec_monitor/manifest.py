@@ -79,7 +79,7 @@ MANIFEST: tuple[Endpoint, ...] = (
             "contract_id": "background_aggregation._build_contract_rows -> Contract.contract_id (primary key)",
             "issuer_id": "background_aggregation._build_contract_rows -> Contract.issuer_id, and name resolution",
             "issuer_corporation_id": "background_aggregation._build_contract_rows -> Contract.issuer_corporation_id",
-            "type": "background_aggregation._build_contract_rows -> Contract.type; contract_enrichment.fetch_item_rows gates item enrichment on item_exchange/auction",
+            "type": "background_aggregation._build_contract_rows -> Contract.type; contract_service.live_item_bearing_contracts gates item enrichment on item_exchange/auction",
             "date_issued": "background_aggregation._build_contract_rows -> Contract.date_issued",
             "date_expired": "background_aggregation._build_contract_rows -> Contract.date_expired",
             "start_location_id": "background_aggregation._build_contract_rows -> Contract.start_location_id, and name resolution",
@@ -120,15 +120,15 @@ MANIFEST: tuple[Endpoint, ...] = (
         call_path="/v1/contracts/public/items/{contract_id}/",
         caller="core/esi_client_class.py ESIClient.get_contract_items",
         consumed_fields={
-            "record_id": "contract_enrichment.fetch_item_rows -> ContractItem.record_id (primary key)",
-            "type_id": "contract_enrichment.fetch_item_rows -> ContractItem.type_id; drives the /universe/types enrichment fan-out",
-            "quantity": "contract_enrichment.fetch_item_rows -> ContractItem.quantity",
-            "is_included": "contract_enrichment.fetch_item_rows -> ContractItem.is_included; enrich_items_and_find_ships lets only included items set the ship flag",
-            "is_blueprint_copy": "contract_enrichment.fetch_item_rows -> ContractItem.is_blueprint_copy; contract_service._has_blueprint_copy_item backs the is_bpc filter",
-            "runs": "contract_enrichment.fetch_item_rows -> ContractItem.runs; blueprint-copy display and the min_runs/max_runs filter (F008)",
-            "material_efficiency": "contract_enrichment.fetch_item_rows -> ContractItem.material_efficiency; blueprint display and the min_me/max_me filter (F008)",
-            "time_efficiency": "contract_enrichment.fetch_item_rows -> ContractItem.time_efficiency; blueprint display and the min_te/max_te filter (F008)",
-            "item_id": "contract_enrichment.fetch_item_rows -> ContractItem.item_id; the dynamic-item join key, absent on requested items (F008)",
+            "record_id": "contract_enrichment._item_row -> ContractItem.record_id (primary key)",
+            "type_id": "contract_enrichment._item_row -> ContractItem.type_id; drives the /universe/types enrichment fan-out",
+            "quantity": "contract_enrichment._item_row -> ContractItem.quantity",
+            "is_included": "contract_enrichment._item_row -> ContractItem.is_included; _look_up_items lets only included items set the ship flag",
+            "is_blueprint_copy": "contract_enrichment._item_row -> ContractItem.is_blueprint_copy; contract_service._has_blueprint_copy_item backs the is_bpc filter",
+            "runs": "contract_enrichment._item_row -> ContractItem.runs; blueprint-copy display and the min_runs/max_runs filter (F008)",
+            "material_efficiency": "contract_enrichment._item_row -> ContractItem.material_efficiency; blueprint display and the min_me/max_me filter (F008)",
+            "time_efficiency": "contract_enrichment._item_row -> ContractItem.time_efficiency; blueprint display and the min_te/max_te filter (F008)",
+            "item_id": "contract_enrichment._item_row -> ContractItem.item_id; the dynamic-item join key, absent on requested items (F008)",
         },
         consumed_response_headers={
             "X-Pages": "core/esi_client_class.py ESIClient.get_contract_items / _read_page",
@@ -136,12 +136,12 @@ MANIFEST: tuple[Endpoint, ...] = (
         known_absent_fields=(
             KnownAbsentField(
                 name="raw_quantity",
-                consumer="contract_enrichment.fetch_item_rows -> ContractItem.raw_quantity; kept but read by nothing — min_runs/max_runs now filter ContractItem.runs",
+                consumer="contract_enrichment._item_row -> ContractItem.raw_quantity; kept but read by nothing — min_runs/max_runs now filter ContractItem.runs",
                 consequence="always NULL under public ingestion; this field is on the AUTHENTICATED character/corporation item routes only (ESI-3), where the column fills in and its stack-vs-quantity distinction becomes readable",
             ),
             KnownAbsentField(
                 name="is_singleton",
-                consumer="contract_enrichment.fetch_item_rows -> ContractItem.is_singleton (non-null column, exposed as ContractItemSchema.is_singleton)",
+                consumer="contract_enrichment._item_row -> ContractItem.is_singleton (non-null column, exposed as ContractItemSchema.is_singleton)",
                 consequence="defaults to False on every row — same authenticated-route confusion as raw_quantity",
             ),
         ),
@@ -152,9 +152,9 @@ MANIFEST: tuple[Endpoint, ...] = (
         call_path="/v3/universe/types/{type_id}/",
         caller="core/esi_client_class.py ESIClient.get_universe_type",
         consumed_fields={
-            "name": "contract_enrichment.enrich_items_and_find_ships -> ContractItem.type_name (the searchable ship name)",
-            "group_id": "contract_enrichment.enrich_items_and_find_ships -> the /universe/groups fan-out that decides the ship flag, and ContractItem.group_id, which backs the group filter and the taxonomy option list",
-            "market_group_id": "contract_enrichment.enrich_items_and_find_ships -> ContractItem.market_group_id",
+            "name": "contract_enrichment._look_up_items -> ContractItem.type_name (the searchable ship name)",
+            "group_id": "contract_enrichment._look_up_items -> the /universe/groups fan-out that decides the ship flag, and ContractItem.group_id, which backs the group filter and the taxonomy option list",
+            "market_group_id": "contract_enrichment._look_up_items -> ContractItem.market_group_id",
         },
     ),
     Endpoint(
@@ -163,8 +163,8 @@ MANIFEST: tuple[Endpoint, ...] = (
         call_path="/v1/universe/groups/{group_id}/",
         caller="core/esi_client_class.py ESIClient.get_universe_group",
         consumed_fields={
-            "category_id": "contract_enrichment.enrich_items_and_find_ships -> compared against SHIP_CATEGORY_ID, which decides whether a contract is a ship contract (the product's default view), and ContractItem.category_id, which backs the category filter; upsert_taxonomy_names also stores it as EsiTaxonomyCache.parent_category_id and drives the /universe/categories fan-out",
-            "name": "contract_enrichment.upsert_taxonomy_names -> EsiTaxonomyCache row for kind='group'; the label of every group option in the taxonomy list",
+            "category_id": "contract_enrichment._look_up_items -> compared against SHIP_CATEGORY_ID, which decides whether a contract is a ship contract (the product's default view), and ContractItem.category_id, which backs the category filter; _fill_taxonomy_names also stores it as EsiTaxonomyCache.parent_category_id and drives the /universe/categories fan-out",
+            "name": "contract_enrichment._fill_taxonomy_names -> EsiTaxonomyCache row for kind='group'; the label of every group option in the taxonomy list",
         },
     ),
     Endpoint(
@@ -173,7 +173,7 @@ MANIFEST: tuple[Endpoint, ...] = (
         call_path="/v1/universe/categories/{category_id}/",
         caller="core/esi_client_class.py ESIClient.get_universe_category",
         consumed_fields={
-            "name": "contract_enrichment.upsert_taxonomy_names -> EsiTaxonomyCache row for kind='category'; the label of every category option in the taxonomy list, fetched cache-first so steady state calls this route zero times",
+            "name": "contract_enrichment._fill_taxonomy_names -> EsiTaxonomyCache row for kind='category'; the label of every category option in the taxonomy list, fetched cache-first so steady state calls this route zero times",
         },
     ),
     Endpoint(

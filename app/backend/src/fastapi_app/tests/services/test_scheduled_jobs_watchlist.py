@@ -1,5 +1,5 @@
 # ABOUTME: Thin tests for the matcher scheduler wiring — job registration args + wrapper error-swallow.
-# ABOUTME: The scheduler itself is not run (mirrors how add_aggregation_job is left unexercised).
+# ABOUTME: The scheduler itself is not run (mirrors how add_discovery_job is left unexercised).
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
