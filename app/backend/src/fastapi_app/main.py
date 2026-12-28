@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import math
 import structlog
@@ -15,8 +16,9 @@ from .core.config import settings
 from .core.cache import init_cache, close_cache
 from .core.http_client import init_http_client, close_http_client
 from .core.scheduler import (
-    add_aggregation_job,
     add_discord_delivery_job,
+    add_discovery_job,
+    add_enrichment_job,
     add_market_price_refresh_job,
     add_watchlist_matcher_job,
     create_scheduler,
@@ -28,6 +30,7 @@ from .db import async_engine, Base
 from .core.esi_client_class import ESIClient  # For manual ESI client creation
 from .core.esi_governor import EsiGovernor
 from .services.background_aggregation import ContractAggregationService  # For manual service creation
+from .services.contract_enrichment import ContractEnrichmentService
 from .services.watchlist_matcher import WatchlistMatcherService
 from .services.discord_delivery import DiscordDeliveryService
 from .services.discord_pause import DiscordPause
@@ -66,13 +69,23 @@ async def lifespan(app: FastAPI):
     # One for the whole process: ESI counts the errors of ingestion and of user requests
     # together, so both kinds of client must share what is known about them.
     app.state.esi_governor = EsiGovernor()
-    esi_client = ESIClient(settings=settings, governor=app.state.esi_governor)
+    # Each job has an ESI client of its own: a client keeps its connections and its run's
+    # deadline on itself, so two overlapping jobs would close each other's.
+    contract_write_lock = asyncio.Lock()
     aggregation_service = ContractAggregationService(
-        esi_client=esi_client,
+        esi_client=ESIClient(settings=settings, governor=app.state.esi_governor),
         settings=settings,
+        write_lock=contract_write_lock,
     )
-    add_aggregation_job(scheduler, aggregation_service, settings)
+    add_discovery_job(scheduler, aggregation_service, settings)
     matcher_service = WatchlistMatcherService(settings=settings)
+    enrichment_service = ContractEnrichmentService(
+        esi_client=ESIClient(settings=settings, governor=app.state.esi_governor),
+        settings=settings,
+        write_lock=contract_write_lock,
+        matcher=matcher_service,
+    )
+    add_enrichment_job(scheduler, enrichment_service, settings)
     add_watchlist_matcher_job(scheduler, matcher_service, settings)
     delivery_service = DiscordDeliveryService(settings, app.state.discord_pause)
     add_discord_delivery_job(scheduler, delivery_service, settings)
