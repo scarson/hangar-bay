@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Full commit SHA to publish. One on main becomes the release (an older one is a rollback).
+        description: Full SHA of a commit on main or dev. One on main becomes the release (an older one is a rollback).
         required: true
   pull_request:
     paths:
@@ -26,11 +26,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # Releases queue, so two of them never move the `release` tag at the same time.
-  group: images-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   images:
     # The branch filter above compares only the NAME of the branch, so a pull request from a fork's
@@ -40,6 +35,11 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
+    # On this job and not the workflow: a rollback must not wait for `verify` to give up on the broken
+    # release, and a run that the condition above skips must not push a waiting release out of the queue.
+    concurrency:
+      group: images-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -59,10 +59,19 @@ jobs:
           ref: ${{ env.SHA }}
           fetch-depth: 0
           persist-credentials: false
+      # GitHub also serves commits of forks under this repository, and what follows runs their code in a
+      # job that can publish.
+      - name: Require a commit of main or dev
+        if: github.event_name != 'pull_request'
+        run: |
+          git merge-base --is-ancestor "$SHA" origin/main || git merge-base --is-ancestor "$SHA" origin/dev
       - name: Build
         run: |
           set -euo pipefail
-          docker build --build-arg GIT_COMMIT="$SHA" -t "$API_IMAGE:$SHA" app/backend
+          # The server compares this with its own copy, and refuses a release that needs a different one.
+          compose=$(sha256sum deploy/home/compose.yml | cut -d' ' -f1)
+          docker build --build-arg GIT_COMMIT="$SHA" --label "hangar-bay.compose-sha256=$compose" \
+            -t "$API_IMAGE:$SHA" app/backend
           docker build --build-arg GIT_COMMIT="$SHA" -t "$WEB_IMAGE:$SHA" app/frontend/web
       - name: Start the stack
         working-directory: deploy/home
@@ -83,6 +92,11 @@ jobs:
           set -euo pipefail
           if ! git merge-base --is-ancestor "$SHA" origin/main; then
             echo "$SHA is not on main: published under its SHA only"
+            exit 0
+          fi
+          # CI can be run again for an old commit. Only a person may move the release backwards.
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ] && [ "$SHA" != "$(git rev-parse origin/main)" ]; then
+            echo "::notice::main has moved on from $SHA: published under its SHA only"
             exit 0
           fi
           for image in "$API_IMAGE" "$WEB_IMAGE"; do
@@ -115,13 +129,11 @@ jobs:
           exit 1
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.SHA }}
+          ref: main
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: app/frontend/web/package-lock.json
       - name: Smoke test
         working-directory: app/frontend/web
         run: |
