@@ -209,6 +209,33 @@ MANIFEST: tuple[Endpoint, ...] = (
         },
     ),
     Endpoint(
+        spec_path="/markets/{region_id}/orders",
+        method="get",
+        call_path="/v1/markets/{region_id}/orders/",
+        caller="core/esi_client_class.py ESIClient.get_region_sell_orders_page",
+        consumed_fields={
+            "order_id": "market_pricing.SellOrderBook.add_page -> counts an order once when it moves between pages during a pull",
+            "type_id": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.type_id (primary key)",
+            "location_id": "market_pricing.SellOrderBook.add_page -> keeps only orders at Jita 4-4",
+            "is_buy_order": "market_pricing.SellOrderBook.add_page -> keeps only sell orders",
+            "price": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.sell_levels",
+            "volume_remain": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.sell_levels and sell_volume",
+        },
+        consumed_response_headers={
+            "X-Pages": "core/esi_client_class.py ESIClient.get_region_sell_orders_page / _read_page",
+        },
+    ),
+    Endpoint(
+        spec_path="/markets/prices",
+        method="get",
+        call_path="/v1/markets/prices/",
+        caller="core/esi_client_class.py ESIClient.get_market_prices",
+        consumed_fields={
+            "type_id": "market_price_refresh -> matches an average to its MarketTypePrice row",
+            "average_price": "market_price_refresh -> MarketTypePrice.average_price, the reference that a Jita price must stay near to be used",
+        },
+    ),
+    Endpoint(
         spec_path="/universe/regions",
         method="get",
         call_path="/v1/universe/regions/",

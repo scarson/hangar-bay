@@ -15,18 +15,35 @@ LOCK_MARGIN_SECONDS = 60
 UNWIND_SECONDS = 10
 
 
+class TimeLimit:
+    """The time a block of work has left. Made by `time_limit`."""
+
+    def __init__(self, cut_off: asyncio.Timeout, second_cancellation: asyncio.Timeout):
+        self._cut_off = cut_off
+        self._second_cancellation = second_cancellation
+
+    def expired(self) -> bool:
+        return self._cut_off.expired()
+
+    def restart(self, seconds: float) -> None:
+        """Allow the rest of the block `seconds` from now, whatever was left."""
+        now = asyncio.get_running_loop().time()
+        self._second_cancellation.reschedule(now + seconds + UNWIND_SECONDS)
+        self._cut_off.reschedule(now + seconds)
+
+
 @asynccontextmanager
-async def time_limit(seconds: float) -> AsyncIterator[asyncio.Timeout]:
+async def time_limit(seconds: float) -> AsyncIterator[TimeLimit]:
     """End the block after `seconds` with a TimeoutError, whatever it is waiting for.
 
     One cancellation is not enough. When a query is cancelled, asyncpg waits for the server to
     confirm it, and a server that is gone or frozen never does (pitfall DEPLOY-9). A second
-    cancellation makes it drop the connection. Yields the timeout, whose `expired()` tells
-    this limit from a TimeoutError raised inside the block.
+    cancellation makes it drop the connection. Yields the limit, whose `expired()` tells
+    it from a TimeoutError raised inside the block.
     """
-    async with asyncio.timeout(seconds + UNWIND_SECONDS):
-        async with asyncio.timeout(seconds) as limit:
-            yield limit
+    async with asyncio.timeout(seconds + UNWIND_SECONDS) as second_cancellation:
+        async with asyncio.timeout(seconds) as cut_off:
+            yield TimeLimit(cut_off, second_cancellation)
 
 
 @dataclass(frozen=True)

@@ -87,6 +87,12 @@ class Settings(BaseSettings):
     DISCORD_DELIVERY_ENABLED: bool = False
     DISCORD_DELIVERY_INTERVAL_SECONDS: int = 60
 
+    # --- Jita market prices ---
+    # Off by default: a development backend drops its tables and restarts on every saved file
+    # (ENV-3), so it would start a pull of several hundred ESI pages each time.
+    MARKET_PRICE_REFRESH_ENABLED: bool = False
+    MARKET_PRICE_REFRESH_INTERVAL_SECONDS: int = 3600
+
     # Database + cache
     DATABASE_URL: str = Field(..., description="SQLAlchemy database connection string.")
     CACHE_URL: str = Field(..., description="Redis/Valkey cache connection string.")

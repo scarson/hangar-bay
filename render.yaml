@@ -33,6 +33,8 @@ services:
         value: "[10000002]"           # JSON array string — ENV-1
       - key: AGGREGATION_DEV_CONTRACT_LIMIT
         value: "0"                    # disable the silent 100-contract dev cap (spec §2)
+      - key: MARKET_PRICE_REFRESH_ENABLED
+        value: "true"                 # hourly pull of The Forge's sell orders; off by default in code
       - key: ALEMBIC_CONFIG
         value: /app/src/alembic.ini   # read by the preDeployCommand (alembic's -c is unusable there — see its comment)
       - key: DATABASE_URL

@@ -323,6 +323,241 @@
         "security": [],
         "server_cache_mode": "ttl-based"
       },
+      "GET /markets/prices": {
+        "call_path": "/v1/markets/prices/",
+        "caller": "core/esi_client_class.py ESIClient.get_market_prices",
+        "consumed_fields_absent_from_spec": [],
+        "consumers": {
+          "average_price": "market_price_refresh -> MarketTypePrice.average_price, the reference that a Jita price must stay near to be used",
+          "type_id": "market_price_refresh -> matches an average to its MarketTypePrice row"
+        },
+        "known_absent_fields": {},
+        "known_absent_fields_now_present": [],
+        "operation_compatibility_date": "2020-01-01",
+        "operation_id": "GetMarketsPrices",
+        "parameters": {
+          "header:Accept-Language": {
+            "enum": [
+              "de",
+              "en",
+              "es",
+              "fr",
+              "ja",
+              "ko",
+              "ru",
+              "zh"
+            ],
+            "required": false,
+            "type": "string"
+          },
+          "header:If-Modified-Since": {
+            "required": false,
+            "type": "string"
+          },
+          "header:If-None-Match": {
+            "required": false,
+            "type": "string"
+          },
+          "header:X-Compatibility-Date": {
+            "format": "date",
+            "required": true,
+            "type": "string"
+          },
+          "header:X-Tenant": {
+            "required": false,
+            "type": "string"
+          }
+        },
+        "present": true,
+        "request_body": null,
+        "response_fields": {
+          "[].adjusted_price": {
+            "format": "double",
+            "required": false,
+            "type": "number"
+          },
+          "[].average_price": {
+            "format": "double",
+            "required": false,
+            "type": "number"
+          },
+          "[].type_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          }
+        },
+        "response_statuses": [
+          "200",
+          "default"
+        ],
+        "security": [],
+        "server_cache_mode": "ttl-based"
+      },
+      "GET /markets/{region_id}/orders": {
+        "call_path": "/v1/markets/{region_id}/orders/",
+        "caller": "core/esi_client_class.py ESIClient.get_region_sell_orders_page",
+        "consumed_fields_absent_from_spec": [],
+        "consumers": {
+          "is_buy_order": "market_pricing.SellOrderBook.add_page -> keeps only sell orders",
+          "location_id": "market_pricing.SellOrderBook.add_page -> keeps only orders at Jita 4-4",
+          "order_id": "market_pricing.SellOrderBook.add_page -> counts an order once when it moves between pages during a pull",
+          "price": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.sell_levels",
+          "response-header:200:x-pages": "core/esi_client_class.py ESIClient.get_region_sell_orders_page / _read_page",
+          "type_id": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.type_id (primary key)",
+          "volume_remain": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.sell_levels and sell_volume"
+        },
+        "known_absent_fields": {},
+        "known_absent_fields_now_present": [],
+        "operation_compatibility_date": "2020-01-01",
+        "operation_id": "GetMarketsRegionIdOrders",
+        "parameters": {
+          "header:Accept-Language": {
+            "enum": [
+              "de",
+              "en",
+              "es",
+              "fr",
+              "ja",
+              "ko",
+              "ru",
+              "zh"
+            ],
+            "required": false,
+            "type": "string"
+          },
+          "header:If-Modified-Since": {
+            "required": false,
+            "type": "string"
+          },
+          "header:If-None-Match": {
+            "required": false,
+            "type": "string"
+          },
+          "header:X-Compatibility-Date": {
+            "format": "date",
+            "required": true,
+            "type": "string"
+          },
+          "header:X-Tenant": {
+            "required": false,
+            "type": "string"
+          },
+          "path:region_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "query:order_type": {
+            "enum": [
+              "all",
+              "buy",
+              "sell"
+            ],
+            "required": true,
+            "type": "string"
+          },
+          "query:page": {
+            "format": "int32",
+            "required": false,
+            "type": "integer"
+          },
+          "query:type_id": {
+            "format": "int64",
+            "required": false,
+            "type": "integer"
+          }
+        },
+        "present": true,
+        "request_body": null,
+        "response_fields": {
+          "[].duration": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].is_buy_order": {
+            "required": true,
+            "type": "boolean"
+          },
+          "[].issued": {
+            "format": "date-time",
+            "required": true,
+            "type": "string"
+          },
+          "[].location_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].min_volume": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].order_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].price": {
+            "format": "double",
+            "required": true,
+            "type": "number"
+          },
+          "[].range": {
+            "enum": [
+              "1",
+              "10",
+              "2",
+              "20",
+              "3",
+              "30",
+              "4",
+              "40",
+              "5",
+              "region",
+              "solarsystem",
+              "station"
+            ],
+            "required": true,
+            "type": "string"
+          },
+          "[].system_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].type_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].volume_remain": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].volume_total": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          }
+        },
+        "response_headers": {
+          "response-header:200:x-pages": {
+            "format": "int64",
+            "required": false,
+            "type": "integer"
+          }
+        },
+        "response_statuses": [
+          "200",
+          "default"
+        ],
+        "security": [],
+        "server_cache_mode": "ttl-based"
+      },
       "GET /universe/categories/{category_id}": {
         "present": false
       },
@@ -941,6 +1176,241 @@
             "required": false,
             "type": "string"
           },
+          "response-header:200:x-pages": {
+            "format": "int64",
+            "required": false,
+            "type": "integer"
+          }
+        },
+        "response_statuses": [
+          "200",
+          "default"
+        ],
+        "security": [],
+        "server_cache_mode": "ttl-based"
+      },
+      "GET /markets/prices": {
+        "call_path": "/v1/markets/prices/",
+        "caller": "core/esi_client_class.py ESIClient.get_market_prices",
+        "consumed_fields_absent_from_spec": [],
+        "consumers": {
+          "average_price": "market_price_refresh -> MarketTypePrice.average_price, the reference that a Jita price must stay near to be used",
+          "type_id": "market_price_refresh -> matches an average to its MarketTypePrice row"
+        },
+        "known_absent_fields": {},
+        "known_absent_fields_now_present": [],
+        "operation_compatibility_date": "2020-01-01",
+        "operation_id": "GetMarketsPrices",
+        "parameters": {
+          "header:Accept-Language": {
+            "enum": [
+              "de",
+              "en",
+              "es",
+              "fr",
+              "ja",
+              "ko",
+              "ru",
+              "zh"
+            ],
+            "required": false,
+            "type": "string"
+          },
+          "header:If-Modified-Since": {
+            "required": false,
+            "type": "string"
+          },
+          "header:If-None-Match": {
+            "required": false,
+            "type": "string"
+          },
+          "header:X-Compatibility-Date": {
+            "format": "date",
+            "required": true,
+            "type": "string"
+          },
+          "header:X-Tenant": {
+            "required": false,
+            "type": "string"
+          }
+        },
+        "present": true,
+        "request_body": null,
+        "response_fields": {
+          "[].adjusted_price": {
+            "format": "double",
+            "required": false,
+            "type": "number"
+          },
+          "[].average_price": {
+            "format": "double",
+            "required": false,
+            "type": "number"
+          },
+          "[].type_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          }
+        },
+        "response_statuses": [
+          "200",
+          "default"
+        ],
+        "security": [],
+        "server_cache_mode": "ttl-based"
+      },
+      "GET /markets/{region_id}/orders": {
+        "call_path": "/v1/markets/{region_id}/orders/",
+        "caller": "core/esi_client_class.py ESIClient.get_region_sell_orders_page",
+        "consumed_fields_absent_from_spec": [],
+        "consumers": {
+          "is_buy_order": "market_pricing.SellOrderBook.add_page -> keeps only sell orders",
+          "location_id": "market_pricing.SellOrderBook.add_page -> keeps only orders at Jita 4-4",
+          "order_id": "market_pricing.SellOrderBook.add_page -> counts an order once when it moves between pages during a pull",
+          "price": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.sell_levels",
+          "response-header:200:x-pages": "core/esi_client_class.py ESIClient.get_region_sell_orders_page / _read_page",
+          "type_id": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.type_id (primary key)",
+          "volume_remain": "market_pricing.SellOrderBook.add_page -> MarketTypePrice.sell_levels and sell_volume"
+        },
+        "known_absent_fields": {},
+        "known_absent_fields_now_present": [],
+        "operation_compatibility_date": "2020-01-01",
+        "operation_id": "GetMarketsRegionIdOrders",
+        "parameters": {
+          "header:Accept-Language": {
+            "enum": [
+              "de",
+              "en",
+              "es",
+              "fr",
+              "ja",
+              "ko",
+              "ru",
+              "zh"
+            ],
+            "required": false,
+            "type": "string"
+          },
+          "header:If-Modified-Since": {
+            "required": false,
+            "type": "string"
+          },
+          "header:If-None-Match": {
+            "required": false,
+            "type": "string"
+          },
+          "header:X-Compatibility-Date": {
+            "format": "date",
+            "required": true,
+            "type": "string"
+          },
+          "header:X-Tenant": {
+            "required": false,
+            "type": "string"
+          },
+          "path:region_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "query:order_type": {
+            "enum": [
+              "all",
+              "buy",
+              "sell"
+            ],
+            "required": true,
+            "type": "string"
+          },
+          "query:page": {
+            "format": "int32",
+            "required": false,
+            "type": "integer"
+          },
+          "query:type_id": {
+            "format": "int64",
+            "required": false,
+            "type": "integer"
+          }
+        },
+        "present": true,
+        "request_body": null,
+        "response_fields": {
+          "[].duration": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].is_buy_order": {
+            "required": true,
+            "type": "boolean"
+          },
+          "[].issued": {
+            "format": "date-time",
+            "required": true,
+            "type": "string"
+          },
+          "[].location_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].min_volume": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].order_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].price": {
+            "format": "double",
+            "required": true,
+            "type": "number"
+          },
+          "[].range": {
+            "enum": [
+              "1",
+              "10",
+              "2",
+              "20",
+              "3",
+              "30",
+              "4",
+              "40",
+              "5",
+              "region",
+              "solarsystem",
+              "station"
+            ],
+            "required": true,
+            "type": "string"
+          },
+          "[].system_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].type_id": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].volume_remain": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          },
+          "[].volume_total": {
+            "format": "int64",
+            "required": true,
+            "type": "integer"
+          }
+        },
+        "response_headers": {
           "response-header:200:x-pages": {
             "format": "int64",
             "required": false,

@@ -16,6 +16,7 @@ from fastapi_app.core.scheduler import (
     add_discord_delivery_job,
     add_discovery_job,
     add_enrichment_job,
+    add_market_price_refresh_job,
     add_watchlist_matcher_job,
     create_scheduler,
     stop_scheduler,
@@ -164,6 +165,7 @@ class _SlowToStopService:
     run_enrichment = _run
     run_matching = _run
     run_delivery = _run
+    run_refresh = _run
 
 
 def _add_delivery_job_now(scheduler, service, app_settings):
@@ -190,6 +192,7 @@ class _StopsOnTheSecondCancellation(_SlowToStopService):
     run_discovery = _run
     run_enrichment = _run
     run_matching = _run
+    run_refresh = _run
 
 
 class _CleansUpThroughEveryCancellation(_SlowToStopService):
@@ -219,10 +222,19 @@ def _add_enrichment_job_now(scheduler, service, app_settings):
     scheduler.modify_job("enrich_contracts", next_run_time=datetime.now())
 
 
+def _add_price_job_now(scheduler, service, app_settings):
+    turned_on = app_settings.model_copy(update={"MARKET_PRICE_REFRESH_ENABLED": True})
+    add_market_price_refresh_job(scheduler, service, turned_on)
+    scheduler.modify_job("refresh_market_prices", next_run_time=datetime.now())
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "add_job",
-    [add_discovery_job, _add_enrichment_job_now, _add_matcher_job_now, _add_delivery_job_now],
+    [
+        add_discovery_job, _add_enrichment_job_now, _add_matcher_job_now, _add_delivery_job_now,
+        _add_price_job_now,
+    ],
 )
 async def test_stopping_waits_for_a_running_job_to_clean_up(add_job):
     scheduler = create_scheduler(FastAPI(), settings)
@@ -248,7 +260,8 @@ async def test_stopping_with_no_job_running_does_not_wait():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "add_job", [add_discovery_job, _add_enrichment_job_now, _add_matcher_job_now]
+    "add_job",
+    [add_discovery_job, _add_enrichment_job_now, _add_matcher_job_now, _add_price_job_now],
 )
 async def test_stopping_cancels_again_a_job_that_one_cancellation_does_not_end(
     monkeypatch, caplog, add_job
