@@ -28,9 +28,13 @@ installed and broken until you undo it, as described at the end.
    ```bash
    sudo git clone --branch main https://github.com/scarson/hangar-bay.git /opt/hangar-bay
    ```
-4. **Make the images readable.** GitHub creates new packages as private. After the first run of the
-   Images workflow, open `hangar-bay-api` and `hangar-bay-web` under your GitHub packages, and change
-   the visibility of each to public.
+4. **Check that the images can be downloaded.** This should end without an error:
+   ```bash
+   sudo docker pull ghcr.io/scarson/hangar-bay-api:release
+   ```
+   A package that a workflow creates is as public as its repository. If this one is refused, set
+   `hangar-bay-api` and `hangar-bay-web` to public under your GitHub packages. If a package is ever
+   created again under another name, its first publication fails with `denied`; run the workflow again.
 5. **Create the tunnel** in the Cloudflare dashboard, under Networking > Tunnels. Copy only the long
    token out of the install command it shows; Compose runs `cloudflared` for you. Add a route of the
    type "Published application" with a test address such as `home.hangarbay.app` and the service URL

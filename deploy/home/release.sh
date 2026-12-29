@@ -14,11 +14,12 @@ lock_or_exit() { # lock_or_exit <exit status if something else holds the lock>
   flock -n 9 || { echo "another update or restore is running" >&2; exit "$1"; }
 }
 
-# Sets `commit`. Returns 1 if the two images do not belong together yet.
+# Sets `commit`. Returns 1 if the two images do not belong together yet, and ends the script if they
+# cannot be downloaded: bash ignores `set -e` in a function that is called as a condition.
 fetch_release() {
   if [ "${SKIP_PULL:-}" != yes ]; then
-    docker pull --quiet "$registry-api:$version" >/dev/null
-    docker pull --quiet "$registry-web:$version" >/dev/null
+    docker pull --quiet "$registry-api:$version" >/dev/null || exit 1
+    docker pull --quiet "$registry-web:$version" >/dev/null || exit 1
   fi
   commit=$(label "$registry-api:$version" org.opencontainers.image.revision)
   if [ -z "$commit" ] || [ "$commit" != "$(label "$registry-web:$version" org.opencontainers.image.revision)" ]; then
